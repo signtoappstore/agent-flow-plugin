@@ -27,6 +27,22 @@ body:
       description: Kèm thông báo lỗi chính xác nếu có.
     validations:
       required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Tiêu chí nghiệm thu
+      description: Hành vi đúng sau khi sửa, mỗi dòng một hành vi "Khi …, thì …" với kết quả cụ thể; thêm chỗ dễ vỡ lại.
+      value: |
+        - [ ] Khi ..., thì ...
+    validations:
+      required: true
+  - type: textarea
+    id: unchanged
+    attributes:
+      label: Hành vi không đổi
+      description: Phần đang chạy đúng KHÔNG được thay đổi khi sửa.
+    validations:
+      required: true
   - type: dropdown
     id: severity
     attributes:

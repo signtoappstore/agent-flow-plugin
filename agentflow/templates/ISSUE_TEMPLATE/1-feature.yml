@@ -8,7 +8,7 @@ body:
     id: problem
     attributes:
       label: Vấn đề và mục tiêu
-      description: Người dùng đang gặp vấn đề gì, tính năng giải quyết gì, đo thành công bằng gì.
+      description: Ai gặp vấn đề gì, lúc nào, hậu quả ra sao; sau khi có tính năng, người dùng làm được gì.
     validations:
       required: true
   - type: textarea
@@ -22,12 +22,17 @@ body:
     id: acceptance
     attributes:
       label: Tiêu chí nghiệm thu
-      description: Mỗi dòng một hành vi QC kiểm được — căn cứ duy nhất để pass hay trả về.
+      description: 'Mỗi dòng một hành vi "Khi …, thì …" với kết quả cụ thể (chữ hiển thị trong ngoặc kép, màn đích); phủ lỗi, rỗng, loading, nhập sai/giới hạn, quyền — không áp dụng thì ghi "Không áp dụng: <trạng thái> — <lý do>". Không dùng từ mơ hồ (nhanh, đẹp, hợp lý, hiển thị đúng…).'
       value: |
         - [ ] Khi ..., thì ...
         - [ ] Khi ..., thì ...
     validations:
       required: true
+  - type: textarea
+    id: unchanged
+    attributes:
+      label: Hành vi không đổi
+      description: Khi tính năng chạm màn có sẵn — phần người dùng đang thấy KHÔNG được thay đổi.
   - type: dropdown
     id: platform
     attributes:

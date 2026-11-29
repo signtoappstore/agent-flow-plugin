@@ -8,20 +8,21 @@ body:
     id: current
     attributes:
       label: Hiện trạng
-      description: Đang thế nào, đau ở đâu — kèm số đo nếu có (thời gian, số bước, tỉ lệ lỗi).
+      description: Đang thế nào, đau ở đâu (bước thừa, chỗ dễ nhầm, lỗi hay gặp).
     validations:
       required: true
   - type: textarea
     id: goal
     attributes:
       label: Mục tiêu
-      description: Sau khi làm thì đo bằng gì, đạt mức nào.
+      description: Sau khi làm, người dùng thấy hoặc làm được gì khác.
     validations:
       required: true
   - type: textarea
     id: acceptance
     attributes:
       label: Tiêu chí nghiệm thu
+      description: 'Mỗi dòng một hành vi "Khi …, thì …" với kết quả cụ thể (chữ hiển thị trong ngoặc kép, màn đích); phủ lỗi, rỗng, loading, nhập sai/giới hạn, quyền — không áp dụng thì ghi "Không áp dụng: <trạng thái> — <lý do>". Không dùng từ mơ hồ (nhanh, đẹp, hợp lý, hiển thị đúng…).'
       value: |
         - [ ] Khi ..., thì ...
     validations:

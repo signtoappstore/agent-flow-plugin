@@ -15,7 +15,14 @@ body:
     attributes:
       label: Tiêu chí nghiệm thu
       value: |
-        - [ ] ...
+        - [ ] Khi ..., thì ...
+    validations:
+      required: true
+  - type: textarea
+    id: unchanged
+    attributes:
+      label: Hành vi không đổi
+      description: Việc kỹ thuật không đổi hành vi người dùng thấy — ghi luồng, màn phải giữ nguyên.
     validations:
       required: true
   - type: textarea

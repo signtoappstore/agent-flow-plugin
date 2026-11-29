@@ -1238,6 +1238,88 @@ class Precheck(BoardCase):
         self.assertEqual((code, res["ok"], res["head"]), (1, False, SHA))
 
 
+class AcLint(BoardCase):
+    """The countable part of the AC standard (skills/task §4): errors block SA's DoR, warnings are ambiguities."""
+
+    GOOD = ("### Vấn đề và mục tiêu\nHội viên không tìm được lớp.\n### Tiêu chí nghiệm thu\n"
+            "- [ ] Khi hội viên gõ \"yoga\" vào ô tìm, thì danh sách chỉ còn lớp có \"yoga\" trong tên\n"
+            "- [ ] Khi không có lớp khớp, thì hiện chữ \"Không tìm thấy lớp nào\"\n"
+            "- [ ] Khi mất mạng lúc tìm, thì hiện thông báo \"Không có kết nối\" và nút \"Thử lại\"\n"
+            "- [ ] Khi đang tải kết quả, thì ô danh sách hiện khung chờ\n"
+            "- [ ] Khi gõ quá 50 ký tự, thì ô tìm không nhận thêm ký tự\n"
+            "Không áp dụng: quyền — mọi hội viên đã đăng nhập đều thấy\n### Ngoài phạm vi\nTìm theo huấn luyện viên.\n"
+            "<!-- agentflow:state\ndesign: abc\n-->")
+
+    def lint(self, body, kind="feature", lang="vi"):
+        return board.ac_lint(body, kind, lang)
+
+    def test_good_feature_is_clean(self):
+        res = self.lint(self.GOOD)
+        self.assertEqual((res["ac"], res["errors"], res["warnings"]), (5, [], []))
+
+    def test_hard_errors(self):
+        body = ("### Tiêu chí nghiệm thu\n- [ ] Khi kết quả hiện, thì danh sách hiển thị đúng và nhanh\n"
+                "- [ ] Khi bấm lớp, thì mở chi tiết; quay lại thì giữ từ khoá\n- [ ] Khi ..., thì ...\n"
+                "Chưa rõ: có tìm theo huấn luyện viên không?")
+        errors = " | ".join(self.lint(body)["errors"])
+        for part in ("`Chưa rõ:`", "AC1 có từ mơ hồ: \"nhanh\", \"hiển thị đúng\"", "AC2 gộp nhiều hành vi", "AC3 có từ mơ hồ: \"…\""):
+            self.assertIn(part, errors)
+
+    def test_no_ac(self):
+        self.assertEqual(self.lint("### Vấn đề\nx")["errors"], ["không có AC (`- [ ]`)"])
+
+    def test_perf_word_with_threshold_and_compound_words(self):
+        body = self.GOOD.replace("khung chờ", "khung chờ, nhanh trong 2 giây").replace("thì hiện chữ", "thì hiện nhanh chóng chữ")
+        errors = self.lint(body)["errors"]
+        self.assertEqual(errors, ['AC2 có từ mơ hồ: "nhanh chóng" — nói kết quả cụ thể'])  # AC4 has a number; not also "nhanh"
+
+    def test_warnings(self):
+        body = ("### Tiêu chí nghiệm thu\n- [ ] Khi bấm Lưu, thì hiện thông báo thành công\n- [ ] Danh sách lưu được\n"
+                + "".join("- [ ] Khi chọn mục %d, thì mục %d được chọn\n" % (i, i) for i in range(9)))
+        warnings = " | ".join(self.lint(body)["warnings"])
+        for part in ("AC1 nhắc chữ hiển thị", "AC2 không theo dạng", "11 AC > 10", "chưa phủ trạng thái: lỗi, rỗng, loading, nhập sai/giới hạn, quyền"):
+            self.assertIn(part, warnings)
+
+    def test_not_applicable_line_covers_states(self):
+        body = ("### Tiêu chí nghiệm thu\n- [ ] Khi bấm Lưu, thì hồ sơ đổi tên thành \"An\"\n"
+                "Không áp dụng: lỗi, rỗng, loading, nhập, quyền — màn chỉ đổi màu nút")
+        self.assertEqual(self.lint(body)["warnings"], [])
+
+    def test_unchanged_section_by_kind(self):
+        body = "### Tiêu chí nghiệm thu\n- [ ] Khi mở màn Lịch, thì tuần hiện tại được chọn\n### Hành vi không đổi\n_No response_"
+        for kind in ("improvement", "bug", "task"):
+            self.assertIn("thiếu mục \"Hành vi không đổi\" (phần người dùng đang thấy không được đổi)", self.lint(body, kind)["warnings"])
+        self.assertFalse(any("Hành vi không đổi" in w for w in self.lint(body, "feature")["warnings"]))
+        filled = body.replace("_No response_", "Lịch tháng giữ nguyên.")
+        self.assertEqual(self.lint(filled, "bug")["warnings"], [])  # bugs are not asked for state coverage
+
+    def test_english(self):
+        body = ("### Acceptance criteria\n- [ ] When the member saves, then the list loads quickly\n"
+                "Not applicable: error, empty, loading, input, permission — internal page\nUnclear: which roles?")
+        errors = " | ".join(self.lint(body, lang="en")["errors"])
+        self.assertIn("`Unclear:`", errors)
+        self.assertIn('AC1 có từ mơ hồ: "quickly"', errors)
+
+    def test_kind_from_config_prefix(self):
+        cfg = {"types": {"Tính năng": "feat", "Lỗi": "fix"}}
+        self.assertEqual((board._kind("Tính năng", cfg), board._kind("Lỗi", cfg), board._kind("Bug", {}), board._kind("Epic", cfg)),
+                         ("feature", "bug", "bug", ""))
+
+    def test_cli_issue_and_draft(self):
+        self.gh.on("GET", "/issues/42", {"body": self.GOOD, "type": {"name": "Feature"}, "labels": []})
+        self.gh.on("GET", "/issues/43", {"body": "### Tiêu chí nghiệm thu\n- [ ] Khi mở, thì đẹp", "labels": [{"name": "Bug"}]})
+        with mock.patch.object(afconfig, "load_config", return_value={"lang": "vi"}):
+            code, out = self.run_cmd("ac-lint", "o/r", "--issue", "42", "--issue", "43")
+        rows = [json.loads(line) for line in out.splitlines()[-2:]]
+        self.assertEqual((code, rows[0]["ok"], rows[1]["ok"], rows[1]["type"]), (1, True, False, "bug"))
+        with tempfile.NamedTemporaryFile("w", suffix=".md", delete=False, encoding="utf-8") as fh:
+            fh.write(self.GOOD)
+        self.addCleanup(os.unlink, fh.name)
+        with mock.patch.object(afconfig, "load_config", return_value={}):
+            code, out = self.run_cmd("ac-lint", "--body-file", fh.name, "--type", "Feature")
+        self.assertEqual((code, json.loads(out.splitlines()[-1])["warnings"]), (0, []))
+
+
 class Misc(BoardCase):
     def test_labels_create_or_update(self):
         self.gh.on("PATCH", "/labels/blocked", {}).on("POST", "/repos/o/r/labels", {})

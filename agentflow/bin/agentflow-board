@@ -49,6 +49,11 @@ Auth: the token `gh` uses ($GH_TOKEN, $GITHUB_TOKEN, else `gh auth token`). Neve
   precheck <owner/repo> --issue N [--pr M]  before DEV hands a PR to review: draft, base, conflict, `<git.link> #n`, AC
                                             checklist, sections of dev.md §6 + the repo's PR template, every e2e/api TC of
                                             `[AF:SA] design` named, the "Đỏ trước" line; one JSON line, exit 1 on a problem
+  ac-lint <owner/repo> --issue N [--issue M ...] | --body-file FILE|- [--type NAME]
+                                            AC of a ticket (or an unwritten draft) against skills/task §4: errors (no AC,
+                                            open "Chưa rõ", vague word, many behaviours on a line) and warnings (state not
+                                            covered, message not quoted, no "Hành vi không đổi", not "Khi …, thì …", > 10 AC);
+                                            one JSON line per ticket, exit 1 on an error
   doctor [--root DIR]                       check agentflow.yaml against GitHub
   preflight [--root DIR]                    before spawning: can this machine push to origin, which env is missing;
                                             one JSON line
@@ -1315,6 +1320,154 @@ def cmd_precheck(a):
     sys.exit(0 if res["ok"] else 1)
 
 
+# ── ac-lint: what a ticket's AC must hold before an agent can finish it (skills/task §4, sa.md DoR) ──────────────
+# Errors block (no AC, an open "Chưa rõ", a vague word, many behaviours on one line); warnings are what the ticket
+# leaves to guess (a state not covered, an unnamed message, no "unchanged" section): /task fixes them, SA treats them
+# as ambiguities of its clarify mode. Only words: what an AC means is still the rubric's job.
+AC_MAX = 10
+KINDS = {"feat": "feature", "improve": "improvement", "fix": "bug", "chore": "task"}
+LINT_WORDS = {
+    "vi": {
+        "ac_head": r"tiêu chí nghiệm thu", "unchanged_head": r"hành vi không đổi", "open": r"chưa rõ\s*:", "open_name": "Chưa rõ",
+        "na": r"^\s*[-*]?\s*không áp dụng\s*:", "when": r"\bkhi\b", "then": r"\bthì\b", "next": r"\bsau đó\b",
+        "vague": ["nhanh chóng", "nhanh", "mượt mà", "mượt", "đẹp", "hợp lý", "thân thiện", "dễ dùng", "dễ sử dụng",
+                  "dễ hiểu", "trực quan", "phù hợp", "tốt hơn", "tối ưu", "ổn định", "linh hoạt", "tương tự",
+                  "nếu cần", "khi cần", "v.v.", "vân vân", "như mong đợi", "như kỳ vọng", "hiển thị đúng",
+                  "hiển thị chính xác", "hoạt động đúng", "hoạt động bình thường", "xử lý đúng", "đúng cách", "cho đúng"],
+        "perf": ["nhanh chóng", "nhanh", "mượt mà", "mượt"],
+        "message": r"thông báo|báo lỗi|dòng chữ|nhãn|tiêu đề|lời nhắn|toast|popup|hộp thoại",
+        "design_ref": r"theo (design|thiết kế|figma|tài liệu)|figma\.com|node-id",
+        "states": {"lỗi": (r"lỗi|thất bại|không thành công|mất mạng|mất kết nối|không có mạng|hết thời gian|gián đoạn", r"lỗi"),
+                   "rỗng": (r"rỗng|danh sách trống|màn trống|trạng thái trống|chưa có|không tìm thấy|không có .{0,30}(dữ liệu|kết quả|khớp|nào)", r"rỗng|trống"),
+                   "loading": (r"đang tải|loading|đang xử lý|đang gửi|chờ tải", r"loading|đang tải"),
+                   "nhập sai/giới hạn": (r"nhập sai|không hợp lệ|sai định dạng|vượt|tối đa|tối thiểu|giới hạn|quá dài|bỏ trống", r"nhập|giới hạn"),
+                   "quyền": (r"vai trò|quyền|chưa đăng nhập|đăng xuất|không phải chủ|người khác|quản trị|admin|khách", r"quyền|vai trò")},
+        "form": "Khi …, thì …", "na_line": "Không áp dụng: <trạng thái> — <lý do>",
+    },
+    "en": {
+        "ac_head": r"acceptance criteria", "unchanged_head": r"unchanged behaviou?r", "open": r"unclear\s*:", "open_name": "Unclear",
+        "na": r"^\s*[-*]?\s*not applicable\s*:", "when": r"\b(when|given)\b", "then": r"\bthen\b", "next": r"\band then\b",
+        "vague": ["quickly", "quick", "fast", "smoothly", "smooth", "nice", "beautiful", "user-friendly", "user friendly",
+                  "intuitive", "appropriately", "appropriate", "properly", "correctly", "reasonable", "optimal", "better",
+                  "stable", "flexible", "similar", "as needed", "if needed", "etc", "and so on", "as expected",
+                  "works normally"],
+        "perf": ["quickly", "quick", "fast", "smoothly", "smooth"],
+        "message": r"message|toast|popup|dialog|label|title|error text|notification",
+        "design_ref": r"(as|per) (design|figma|spec)|figma\.com|node-id",
+        "states": {"error": (r"error|fail|offline|no connection|timeout|timed out|unavailable", r"error"),
+                   "empty": (r"empty|no results|no data|nothing yet|none yet", r"empty"),
+                   "loading": (r"loading|spinner|while waiting|in progress", r"loading"),
+                   "invalid input/limit": (r"invalid|exceed|maximum|minimum|limit|too long|required field|wrong", r"invalid|input|limit"),
+                   "permission": (r"role|permission|signed out|logged out|not the owner|another user|admin|guest|unauthori[sz]ed", r"permission|role")},
+        "form": "When …, then …", "na_line": "Not applicable: <state> — <reason>",
+    },
+}
+CHECKBOX = re.compile(r"^\s*[-*] \[[ xX]\]\s*(.*)$")
+QUOTE = re.compile(r"[\"“”«»‘’`']")
+EMPTY_SECTION = re.compile(r"^(—|-|_no response_|không có|none|n/?a)?$", re.I)
+
+
+def _word(phrase):
+    return re.compile(r"(?<!\w)%s(?!\w)" % re.escape(phrase), re.I)
+
+
+def _sections(body):
+    """`### heading` → its text, in order; text before the first heading under ''."""
+    out, head = {"": []}, ""
+    for line in body.splitlines():
+        m = re.match(r"^#{1,6}\s+(.+?)\s*#*$", line)
+        if m:
+            head = m.group(1).strip()
+            out.setdefault(head, [])
+        else:
+            out[head].append(line)
+    return {h: "\n".join(lines).strip() for h, lines in out.items()}
+
+
+def _kind(name, cfg):
+    """feature · improvement · bug · task · '' from a type (or label) name, through the prefix of cfg `types`."""
+    if not name:
+        return ""
+    prefix = str((cfg.get("types") or {}).get(name) or "")
+    return KINDS.get(prefix) or (name.lower() if name.lower() in KINDS.values() else "")
+
+
+def ac_lint(body, kind="", lang="vi"):
+    """Errors and warnings of a ticket body against the AC standard of skills/task §4."""
+    words = LINT_WORDS.get(lang)
+    body = re.sub(r"<!--.*?-->", "", body or "", flags=re.S)
+    body = re.sub(r"^```.*?^```", "", body, flags=re.S | re.M)
+    sections = _sections(body)
+    ac_text = next((t for h, t in sections.items() if words and re.search(words["ac_head"], h, re.I)), None)
+    acs = [m.group(1).strip() for m in map(CHECKBOX.match, (ac_text if ac_text is not None else body).splitlines()) if m]
+    res = {"type": kind or "?", "ac": len(acs), "errors": [], "warnings": []}
+    errors, warnings = res["errors"], res["warnings"]
+    if not acs:
+        errors.append("không có AC (`- [ ]`)")
+    if words is None:
+        warnings.append("lang %s: chỉ kiểm số AC, từ mơ hồ và độ phủ cần lang vi|en" % lang)
+        return res
+    if re.search(words["open"], body, re.I):
+        errors.append("còn mục `%s:` chưa chốt" % words["open_name"])
+    for i, ac in enumerate(acs, 1):
+        has_number = bool(re.search(r"\d", ac))
+        vague = [w for w in words["vague"] if _word(w).search(ac) and not (has_number and w in words["perf"])]
+        vague = [w for w in vague if not any(w != o and w in o for o in vague)]  # "nhanh" inside "nhanh chóng"
+        if "..." in ac or "…" in ac:
+            vague.append("…")
+        if vague:
+            errors.append("AC%d có từ mơ hồ: %s — nói kết quả cụ thể" % (i, ", ".join('"%s"' % w for w in vague)))
+        thens = len(re.findall(words["then"], ac, re.I))
+        if thens > 1 or ";" in ac or re.search(words["next"], ac, re.I):
+            errors.append("AC%d gộp nhiều hành vi — tách mỗi dòng một hành vi" % i)
+        if not (re.search(words["when"], ac, re.I) and thens):
+            warnings.append("AC%d không theo dạng \"%s\"" % (i, words["form"]))
+        if re.search(words["message"], ac, re.I) and not QUOTE.search(ac) and not re.search(words["design_ref"], ac, re.I):
+            warnings.append("AC%d nhắc chữ hiển thị mà không ghi chính xác (trong ngoặc kép, hoặc dẫn design)" % i)
+    if len(acs) > AC_MAX:
+        warnings.append("%d AC > %d: tách ticket" % (len(acs), AC_MAX))
+    if acs and kind in ("", "feature", "improvement"):
+        na = " ".join(line for line in body.splitlines() if re.search(words["na"], line, re.I))
+        joined = "\n".join(acs)
+        missing = [name for name, (in_ac, in_na) in words["states"].items()
+                   if not re.search(in_ac, joined, re.I) and not re.search(in_na, na, re.I)]
+        if missing:
+            warnings.append("chưa phủ trạng thái: %s — thêm AC hoặc dòng \"%s\"" % (", ".join(missing), words["na_line"]))
+    if kind in ("improvement", "bug", "task"):
+        unchanged = [t for h, t in sections.items() if re.search(words["unchanged_head"], h, re.I)]
+        if not unchanged or EMPTY_SECTION.match(unchanged[0].strip()):
+            warnings.append("thiếu mục \"Hành vi không đổi\" (phần người dùng đang thấy không được đổi)")
+    return res
+
+
+def _issue_kind(issue, cfg):
+    names = [(issue.get("type") or {}).get("name")] + [lb.get("name") for lb in issue.get("labels") or []]
+    return next((k for k in (_kind(n, cfg) for n in names) if k), "")
+
+
+def cmd_ac_lint(a):
+    cfg = afconfig.load_config(afconfig.repo_root() or ".") or {}
+    lang = str(cfg.get("lang") or "vi")
+    if a.body_file:
+        with (sys.stdin if a.body_file == "-" else open(a.body_file, encoding="utf-8")) as fh:
+            rows = [dict(issue=None, **ac_lint(fh.read(), _kind(a.type, cfg), lang))]
+    elif a.slug and a.issue:
+        rows = []
+        for n in a.issue:
+            try:
+                issue = http("GET", "/repos/%s/issues/%d" % (a.slug, n))
+            except RuntimeError as err:
+                rows.append({"issue": n, "error": str(err)[:300], "errors": ["không đọc được issue"], "warnings": []})
+                continue
+            rows.append(dict(issue=n, **ac_lint(issue.get("body"), _kind(a.type, cfg) or _issue_kind(issue, cfg), lang)))
+    else:
+        die("ac-lint: truyền <owner/repo> --issue N, hoặc --body-file FILE|-")
+    for row in rows:
+        row["ok"] = not row["errors"]
+        print(json.dumps(row, ensure_ascii=False))
+    sys.exit(0 if all(r["ok"] for r in rows) else 1)
+
+
 def cmd_group_sync(a):
     """Sub-issues of a group follow the Status of their parent, so the board shows where each one is."""
     cfg, ref = _group_cfg()
@@ -1741,6 +1894,8 @@ def main():
     s.add_argument("--summary", action="store_true", help="một dòng mỗi issue: pr + số mục chờ DEV")
     s = sub.add_parser("precheck"); s.add_argument("slug"); s.add_argument("--issue", type=int, required=True)
     s.add_argument("--pr", type=int, help="PR của ticket (mặc định state block `pr`)")
+    s = sub.add_parser("ac-lint"); s.add_argument("slug", nargs="?"); s.add_argument("--issue", type=int, action="append")
+    s.add_argument("--body-file", help="bản nháp chưa ghi (- = stdin)"); s.add_argument("--type", help="tên type/label (mặc định theo issue)")
     s = sub.add_parser("doctor"); s.add_argument("--root")
     s = sub.add_parser("preflight"); s.add_argument("--root")
     a = p.parse_args()
@@ -1748,7 +1903,7 @@ def main():
                "status-apply": cmd_status_apply, "ensure-field": cmd_ensure_field, "create": cmd_create,
                "platform-migrate": cmd_platform_migrate, "workflows": cmd_workflows, "dispatch": cmd_dispatch, "rerun": cmd_rerun, "cancel": cmd_cancel,
                "labels": cmd_labels, "repo": cmd_repo, "milestones": cmd_milestones, "issue-types": cmd_issue_types, "metrics": cmd_metrics, "checks": cmd_checks,
-               "feedback": cmd_feedback, "precheck": cmd_precheck, "group": cmd_group, "group-sync": cmd_group_sync, "doctor": cmd_doctor, "preflight": cmd_preflight}[a.cmd]
+               "feedback": cmd_feedback, "precheck": cmd_precheck, "ac-lint": cmd_ac_lint, "group": cmd_group, "group-sync": cmd_group_sync, "doctor": cmd_doctor, "preflight": cmd_preflight}[a.cmd]
     try:
         handler(a)
     except RuntimeError as err:

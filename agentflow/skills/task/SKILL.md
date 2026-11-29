@@ -1,6 +1,6 @@
 ---
 name: task
-description: Expert PO nắm thiết kế sản phẩm, cố vấn PO viết ticket trong session — vấn đề, giá trị, phạm vi, AC kiểm được; ý lấy từ PO, không code/kỹ thuật, chỉ dẫn tài liệu khi cần. PO chốt 1 ticket hay tách; ghi Backlog, hỏi chuyển Ready, chạy /agentflow:do. `#n` = hoàn thiện issue chưa vào pipeline.
+description: Expert PO nắm thiết kế sản phẩm, cố vấn PO viết ticket trong session — vấn đề, mục tiêu, phạm vi, AC đủ trạng thái, kết quả cụ thể, qua lint; ý lấy từ PO, không code/kỹ thuật, chỉ dẫn tài liệu khi cần. PO chốt 1 ticket hay tách; ghi Backlog, hỏi chuyển Ready, chạy /agentflow:do. `#n` = hoàn thiện issue chưa vào pipeline.
 argument-hint: "[<mô tả công việc> | #<số issue>]"
 disable-model-invocation: true
 ---
@@ -26,7 +26,7 @@ Bạn là **expert Product Owner** nắm rõ thiết kế sản phẩm của d�
 
 ## 3. Cố vấn tới khi đủ
 
-Thứ tự hỏi, dừng khi mục đã rõ: **vấn đề** (ai gặp, lúc nào, hậu quả, vì sao lúc này) → **giá trị + đo thành công** (chỉ số, ngưỡng) → **người dùng/vai trò** → **phạm vi** (trong / ngoài, bản nhỏ nhất vẫn có giá trị) → **AC** → **luật nghiệp vụ, trường hợp biên** → **phụ thuộc, giả định**.
+Thứ tự hỏi, dừng khi mục đã rõ: **vấn đề** (ai gặp, lúc nào, hậu quả, vì sao lúc này) → **mục tiêu** (sau khi làm, người dùng làm được gì) → **người dùng/vai trò** → **phạm vi** (trong / ngoài, bản nhỏ nhất vẫn có giá trị) → **AC** theo Chuẩn AC (§4) → **luật nghiệp vụ, trường hợp biên** → **hành vi không đổi** → **phụ thuộc, giả định**.
 
 - Chọn rời rạc (type, field board, mức độ, tần suất, assignee, milestone, trong/ngoài phạm vi) → AskUserQuestion ≤ 4 câu/lượt, option thật của board/form, gợi ý đầu kèm "(Recommended)". Nội dung mở → hỏi chữ ≤ 3 câu/lượt, kèm đề xuất.
 - Ưu tiên câu làm đổi AC; không hỏi điều mô tả/tài liệu đã có. Cố vấn: chỉ ra chỗ mơ hồ, mâu thuẫn, rủi ro sản phẩm, đề xuất phương án.
@@ -34,25 +34,26 @@ Thứ tự hỏi, dừng khi mục đã rõ: **vấn đề** (ai gặp, lúc nà
 - Type: lệch AC/design đã chốt → Bug · năng lực mới → Feature · làm tốt hơn cái đang đúng → Improvement · không đổi hành vi người dùng thấy → Task.
 
 **Checklist** (chỉ mục liên quan):
-- Field `required` của form. Feature: vấn đề, user story, chỉ số thành công. Improvement: hiện trạng có số đo, mục tiêu có ngưỡng, hành vi không đổi. Bug: bước tái hiện, mong đợi vs thực tế (text lỗi chính xác), mức độ, tần suất, môi trường/thiết bị, bằng chứng; không tái hiện, không bằng chứng → ghi rõ, gắn `needs_info`.
-- Khía cạnh người dùng: đường lỗi + trạng thái (mất mạng, lỗi, rỗng, loading, nhập sai, giới hạn) · ai dùng được (vai trò, chưa đăng nhập) · dữ liệu, người dùng bản cũ · thông báo, ngôn ngữ · tracking · tốc độ chấp nhận (ngưỡng) · dữ liệu nhạy cảm.
+- Field `required` của form. Feature: vấn đề, user story, mục tiêu. Improvement: hiện trạng (đau ở đâu), mục tiêu, hành vi không đổi. Task: mục tiêu, hành vi không đổi. Bug: bước tái hiện, mong đợi vs thực tế (text lỗi chính xác), mức độ, tần suất, môi trường/thiết bị, bằng chứng; không tái hiện, không bằng chứng → ghi rõ, gắn `needs_info`.
+- Khía cạnh người dùng: trạng thái của Chuẩn AC · ai dùng được (vai trò, chưa đăng nhập) · dữ liệu, người dùng bản cũ · chữ hiển thị chính xác, ngôn ngữ · phần đang chạy không được đổi · dữ liệu nhạy cảm. Ngưỡng tốc độ chỉ ghi khi PO nêu; không hỏi, không tự đặt.
 - Design khi có UI (thiếu state nào thì hỏi), Ngoài phạm vi, Hướng dẫn cho QC (dữ liệu, tài khoản, thiết bị).
 - Board: Priority (giá trị × khẩn cấp), Size (số AC, màn, vai trò; SA kiểm lại); **nền tảng** = một hoặc nhiều label `labels.platform` (multiSelect) theo nơi người dùng dùng (app → mobile, web → web), việc chỉ ở server không có màn → backend, issue từ form theo mục Nền tảng; SA bổ sung khi thiết kế; assignee (gợi ý login `get_me`); milestone khi có milestone mở (gợi ý gần hạn).
 
-Hỏi hết điểm mở trước khi soạn. **Nguồn**: mỗi ý trong body từ lời PO hoặc tài liệu; luật, con số, ngưỡng bạn tự đặt (cả đo thành công) chỉ nằm ở `Chưa rõ: <câu hỏi>` tới khi PO chọn, kể cả PO nói "xong".
+Hỏi hết điểm mở trước khi soạn. **Nguồn**: mỗi ý trong body từ lời PO hoặc tài liệu; luật, con số, ngưỡng bạn tự đặt chỉ nằm ở `Chưa rõ: <câu hỏi>` tới khi PO chọn, kể cả PO nói "xong".
 
-**Cấu trúc — PO chốt**: dấu hiệu (kể nhiều việc; Size option cuối hoặc > 7 AC, kể cả lộ ra lúc soạn; ≥ 2 lát giá trị giao riêng được) → AskUserQuestion, preview = tiêu đề + số AC từng ticket: **1 ticket** (Size option cuối thì kẹt §6) · **cha + sub-issue** (chung mục tiêu; cắt theo lát giá trị người dùng, không theo tầng; sub 3–7 AC; cha = mục tiêu + danh sách việc, ở Backlog khi giao riêng từng sub, sang Ready khi làm chung một PR (§6); mode `#n` thì #n làm cha) · **N ticket độc lập**. Không dấu hiệu → 1 ticket, không hỏi. Chưa trả lời → không tạo issue thứ hai. Chọn cha + sub → tạo cha (§4–§5), rồi từng sub qua §4–§8; phụ thuộc ghi `Bị chặn bởi #m`.
+**Cấu trúc — PO chốt**: dấu hiệu (kể nhiều việc; Size option cuối hoặc > 10 AC, kể cả lộ ra lúc soạn; ≥ 2 lát giá trị giao riêng được) → AskUserQuestion, preview = tiêu đề + số AC từng ticket: **1 ticket** (Size option cuối thì kẹt §6) · **cha + sub-issue** (chung mục tiêu; cắt theo lát giá trị người dùng, không theo tầng; sub 3–10 AC; cha = mục tiêu + danh sách việc, ở Backlog khi giao riêng từng sub, sang Ready khi làm chung một PR (§6); mode `#n` thì #n làm cha) · **N ticket độc lập**. Không dấu hiệu → 1 ticket, không hỏi. Chưa trả lời → không tạo issue thứ hai. Chọn cha + sub → tạo cha (§4–§5), rồi từng sub qua §4–§8; phụ thuộc ghi `Bị chặn bởi #m`.
 
 ## 4. Soạn
 
 Theo thứ tự section của issue form (heading `### <label của field>`). Không có form thì:
 
 ```
-### Vấn đề và bối cảnh (Feature/Improvement) | ### Các bước tái hiện / Kết quả mong đợi / Kết quả thực tế / Môi trường (Bug)
-### Giá trị và đo thành công (chỉ số + ngưỡng)
+### Vấn đề và mục tiêu (Feature/Improvement/Task) | ### Các bước tái hiện / Kết quả mong đợi / Kết quả thực tế / Môi trường (Bug)
 ### Tiêu chí nghiệm thu
-- [ ] Khi <bối cảnh + hành động của ai>, thì <kết quả người dùng/hệ thống ngoài quan sát được>
-- [ ] … (3–7 dòng, ít nhất một dòng cho đường lỗi)
+- [ ] Khi <bối cảnh + hành động của ai>, thì <kết quả quan sát được>
+- [ ] … (3–10 dòng)
+Không áp dụng: <trạng thái> — <lý do>
+### Hành vi không đổi (Improvement, Bug, Task; Feature khi chạm màn có sẵn)
 ### Ngoài phạm vi
 ### Ràng buộc và phụ thuộc (nếu có)
 ### Thiết kế (chỉ khi cần: Figma có node-id, ảnh, mục tài liệu `<path>#<anchor>`)
@@ -61,9 +62,18 @@ Theo thứ tự section của issue form (heading `### <label của field>`). Kh
 
 **Ngôn ngữ**: tên màn, vai trò, thuật ngữ như tài liệu sản phẩm. Nền tảng = nơi người dùng dùng (app, web). Không tên file/hàm, thư viện, service, tầng (backend…), endpoint, bảng/field DB, mã lỗi kỹ thuật, kiến trúc, link code/PR. Luật dài có sẵn trong tài liệu → dẫn mục thay vì chép, chỉ khi AC cần.
 
-Luật AC: mỗi dòng **một** hành vi kiểm được, kết quả quan sát được (hiệu năng có ngưỡng). AC chỉ kiểm được trên thiết bị thật, dịch vụ ngoài hay bằng cảm quan ⇒ đuôi `[tay]`. Tiêu đề: `<động từ> <đối tượng> <ngữ cảnh>`, không `[Type]`.
+**Chuẩn AC** — agent làm xong mà không phải đoán:
+- **Một hành vi mỗi dòng**, dạng `Khi …, thì …`. **Kết quả cụ thể**: màn đích, phần tử, dữ liệu, chữ hiển thị chính xác trong ngoặc kép (thông báo, nhãn, nút) hoặc dẫn design; có luật thì kèm ví dụ (vào → ra). Flow phải assert được từng dòng.
+- **Phủ trạng thái** (Feature/Improvement): đường chính · lỗi (mất mạng, lỗi hệ thống) · rỗng · loading · nhập sai/giới hạn · quyền/vai trò. Không áp dụng ⇒ dòng `Không áp dụng: <trạng thái> — <lý do>` ngoài checkbox. Bug: hành vi đúng + chỗ dễ vỡ lại.
+- **Không từ mơ hồ**: nhanh, mượt, đẹp, hợp lý, thân thiện, trực quan, phù hợp, tối ưu, tương tự, hiển thị đúng, như mong đợi, v.v., `…`. Hiệu năng chỉ khi PO nêu, kèm ngưỡng.
+- **Hành vi không đổi**: phần người dùng đang thấy không được đổi.
+- Chỉ kiểm được trên thiết bị thật, dịch vụ ngoài hay bằng cảm quan ⇒ đuôi `[tay]`.
 
-**Chấm trước khi trình** (một dòng ✓/✗ mỗi mục): vấn đề rõ · giá trị đo được · đúng vai trò · AC kiểm được · có đường lỗi · có Ngoài phạm vi · không code/thuật ngữ kỹ thuật · mỗi ý từ PO/tài liệu · chỉ dẫn tài liệu, khi cần · vừa cỡ (≤ 7 AC; ✗ → hỏi Cấu trúc) · độc lập hoặc ghi phụ thuộc. ✗ → đề xuất sửa.
+Tiêu đề: `<động từ> <đối tượng> <ngữ cảnh>`, không `[Type]`.
+
+**Lint** bản nháp: `agentflow-board ac-lint --type <type> --body-file - <<'EOF'` … `EOF` (mode `#n` sau khi ghi: `ac-lint <owner>/<repo> --issue <n>`). `errors` (không AC, còn `Chưa rõ`, từ mơ hồ, nhiều hành vi một dòng) ⇒ sửa; chỉ `Chưa rõ` được còn khi trình. `warnings` (thiếu trạng thái, chữ không chính xác, thiếu Hành vi không đổi, sai dạng, > 10 AC) ⇒ hỏi PO bổ sung hoặc thêm dòng Không áp dụng; báo nhầm ⇒ ghi lý do ở bảng chấm. Lint chỉ đếm chữ, nghĩa do bảng chấm.
+
+**Chấm trước khi trình** (một dòng ✓/✗ mỗi mục): vấn đề, mục tiêu rõ · đúng vai trò · lint sạch · AC phán được đúng/sai, kết quả cụ thể · đủ trạng thái · có Hành vi không đổi khi cần · có Ngoài phạm vi · không code/thuật ngữ kỹ thuật · mỗi ý từ PO/tài liệu · vừa cỡ (≤ 10 AC; ✗ → hỏi Cấu trúc) · độc lập hoặc ghi phụ thuộc. ✗ → đề xuất sửa.
 
 **Trình bản nháp**: tiêu đề, body, type, Priority/Size, label nền tảng, assignee, milestone, bảng chấm, mục `Chưa rõ`, cổng Ready (§6) đạt/thiếu gì → chờ PO duyệt hoặc sửa; chưa duyệt chưa ghi.
 
@@ -76,7 +86,7 @@ Luật AC: mỗi dòng **một** hành vi kiểm được, kết quả quan sát
 ## 6. Cổng Ready
 
 Chỉ chuyển sang `ready` khi đủ cả:
-- Field `required` có nội dung, không còn `Chưa rõ`, ≥ 1 dòng `- [ ]`, mọi AC phán được đúng/sai.
+- `agentflow-board ac-lint <owner>/<repo> --issue <n>` không `errors`; warning còn lại PO đã đồng ý lý do; field `required` có nội dung; mọi AC phán được đúng/sai.
 - Priority, Size có giá trị (field có trong config); Size không phải option cuối; ≥ 1 label `labels.platform` (khi config có).
 - Có assignee; có milestone khi repo có milestone mở.
 - Không `Bị chặn bởi #m` với #m còn mở; không `blocked`; `needs_info` chỉ khi câu hỏi đã được trả lời trong body (gỡ ở §7).

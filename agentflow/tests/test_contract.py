@@ -71,12 +71,15 @@ import afconfig  # noqa: E402
 # merge brought in, a design older than the base is checked against the files the base changed, and a reopened ticket
 # starts a new round (SYS reopened). ~0.3k each to sa, dev, protocol, ~0.55k to dispatch, ~0.75k to /do (orchestrator
 # only): one avoided SA spawn (~1–2M token-eq) or one conflict found before staging instead of at merge pays for years of it.
+# 3.15 also standardises a ticket's AC so an agent can finish it without guessing, and drops measurement from /task:
+# ~1.4k to the command (session only), ~0.3k to sa.md (DoR runs `agentflow-board ac-lint`, its warnings are ambiguities),
+# ~0.1k to clarify.md. The counting (vague words, states, one behaviour a line) is tested code, not prompt.
 BUDGETS = {
-    "agents/sa.md": 12450, "agents/dev.md": 15400,
+    "agents/sa.md": 12750, "agents/dev.md": 15400,
     "references/protocol.md": 15000, "references/dispatch.md": 11650, "references/design.md": 2600, "references/automation.md": 7850,
-    "references/engineering.md": 3250, "references/clarify.md": 6650,
+    "references/engineering.md": 3250, "references/clarify.md": 6750,
     "skills/init/SKILL.md": 11300, "skills/learn/SKILL.md": 5500, "skills/do/SKILL.md": 5100, "skills/doctor/SKILL.md": 2000,
-    "skills/run/SKILL.md": 2450, "skills/status/SKILL.md": 3000, "skills/task/SKILL.md": 10150, "skills/init/references/board-setup.md": 5550,
+    "skills/run/SKILL.md": 2450, "skills/status/SKILL.md": 3000, "skills/task/SKILL.md": 11550, "skills/init/references/board-setup.md": 5550,
     "agents/audit.md": 6450, "references/audit-qa.md": 6750, "references/audit-arch.md": 4800, "references/audit-product.md": 3850,
     "references/audit-ux.md": 6050, "skills/checklist/SKILL.md": 9250,
 }
@@ -86,7 +89,7 @@ BUDGETS = {
 # The auditor reads one lens a spawn: qa (its reference + automation.md) is the costliest.
 SPAWN_READS = {"sa": ["references/engineering.md"], "dev": ["references/engineering.md", "references/automation.md"],
                "audit": ["references/audit-qa.md", "references/automation.md"]}
-PER_SPAWN_LIMIT = {"sa": 30650, "dev": 41400, "audit": 35850}  # 3.15 group order: +0.2k protocol, +0.25k sa/dev; resume: +0.3k protocol, +0.3k sa/dev
+PER_SPAWN_LIMIT = {"sa": 30900, "dev": 41400, "audit": 35850}  # 3.15 group order: +0.2k protocol, +0.25k sa/dev; resume: +0.3k protocol, +0.3k sa/dev; AC lint: +0.25k sa
 DESCRIPTION_LIMIT = 700
 
 
@@ -432,6 +435,12 @@ class StateMachine(unittest.TestCase):
         ("references/dispatch.md", r"SA design giữ `ready` là đúng", "no-progress guard không chặn nhầm SA design"),
         ("skills/task/SKILL.md", r"\*\*Không đọc code\*\*", "PO không đưa kỹ thuật vào ticket"),
         ("skills/task/SKILL.md", r"gỡ luôn `labels.agent` để SA thiết kế lại", "AC đổi sau thiết kế thì SA thiết kế lại"),
+        # 3.15 Chuẩn AC: không đo lường ở ticket; phần đếm được nằm ở `agentflow-board ac-lint`
+        ("skills/task/SKILL.md", r"\*\*Chuẩn AC\*\*", "ticket có chuẩn AC để agent làm xong không phải đoán"),
+        ("skills/task/SKILL.md", r"ac-lint --type <type> --body-file -", "/task lint bản nháp trước khi trình"),
+        ("skills/task/SKILL.md", r"`agentflow-board ac-lint <owner>/<repo> --issue <n>` không `errors`", "cổng Ready cần lint không lỗi"),
+        ("agents/sa.md", r"`agentflow-board ac-lint <REPO> --issue <n>`.*có `errors`", "SA DoR chặn AC mơ hồ"),
+        ("agents/sa.md", r"`warnings` của ac-lint", "thiếu phủ trạng thái là điểm mơ hồ theo clarify, không kẹt ticket cũ"),
         ("skills/run/SKILL.md", r"dòng khớp \*\*đầu tiên\*\*", "--only không rơi xuống dòng sau của bảng"),
         # 3.0: SA thiết kế (rủi ro + test case) → DEV code + automation + staging → SA review → QC người khi cần
         ("agents/sa.md", r"\*\*Rủi ro\*\*", "SA đánh giá rủi ro lúc thiết kế"),
@@ -592,6 +601,14 @@ class StateMachine(unittest.TestCase):
         for rel, pattern, why in self.RULES:
             with self.subTest(why):
                 self.assertRegex(read(rel), pattern)
+
+    def test_ticket_flow_asks_no_measurement(self):
+        # 2026-11-29: a ticket says what the agent must make true, not how success is measured (/checklist keeps its lens).
+        files = ["skills/task/SKILL.md", "agents/sa.md", "references/clarify.md"] + sorted(
+            os.path.relpath(p, ROOT) for p in glob.glob(os.path.join(ROOT, "templates", "ISSUE_TEMPLATE", "*.yml")))
+        for rel in files:
+            with self.subTest(rel):
+                self.assertNotRegex(read(rel), r"(?i)đo thành công|chỉ số thành công|số đo|tracking|đo bằng gì")
 
     def test_feedback_mark_is_written_by_dev_only(self):
         # SYS writing fb when it triggers would hide feedback that lands while DEV works.
