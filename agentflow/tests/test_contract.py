@@ -224,6 +224,8 @@ class Manifest(unittest.TestCase):
         for tool in ("Bash", "Monitor", "Edit", "Write", "NotebookEdit", "Read", "Grep"):
             self.assertRegex(tool, "^(%s)$" % pre["matcher"])
         self.assertRegex("mcp__plugin_agentflow_github__merge_pull_request", "^(%s)$" % pre["matcher"])
+        for tool in ("Agent", "Task"):  # flow_allowed: agentflow agents only under the command of the turn
+            self.assertRegex(tool, "^(%s)$" % pre["matcher"])
         self.assertRegex("agentflow:dev", hooks["SubagentStop"][0]["matcher"])
 
     def test_every_script_a_hook_or_mcp_config_runs_exists(self):

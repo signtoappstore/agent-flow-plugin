@@ -190,6 +190,7 @@ class Session:
         self.cwd, self.here, self.here_known, self.role = cwd, cwd, True, role
         self.vars, self.hard_only, self.depth, self._scopes = {}, False, 0, {}
         self.stack, self.dirs, self.previous, self.branches = [], [], cwd, {}
+        self.transcript = None  # set by evaluate: gates AgentFlow to the person's own command (flow_allowed)
 
     def scope(self, path=None):
         path = path or self.here
@@ -1085,6 +1086,8 @@ def run_argv(argv, cmd, session):
             check_print(exe, args, cmd, session)
     if exe == "agentflow-settings":
         check_settings_tool(args, session)
+    if exe in FLOW_TOOLS:
+        check_flow_tool(exe, args, session)
     if exe == "agentflow-board":
         check_board_tool(args, session)
     if exe == "agentflow-base":
@@ -1219,12 +1222,95 @@ def check_write(path, ti, session, tool):
         block("không tắt hook qua settings.")
 
 
+SPAWN_TOOLS = ("Agent", "Task")
+# A turn that opens AgentFlow: a command typed (`/agentflow:do #12`, `claude -p "/agentflow:run"`), handed to
+# /loop, or the prompt a scheduled /loop firing hands back.
+FLOW_COMMAND = re.compile(r"<command-name>/agentflow:[\w-]+</command-name>|<command-name>/loop</command-name>\s*<command-args>[^<]*/agentflow:"
+                          r"|\A\s*/agentflow:[\w-]+")
+ANY_COMMAND = re.compile(r"<command-name>/[^<]+</command-name>")
+# Turn text Claude Code writes itself, in transcripts from before `origin` was recorded.
+NOT_A_TURN = ("<task-notification>", "<local-command-stdout>", "<local-command-stderr>", "<local-command-caveat>", "[Request interrupted")
+# Scripts that move the flow on (board events, ticket worktrees, audit); reads of the board stay open.
+FLOW_TOOLS = ("agentflow-board", "agentflow-base", "agentflow-audit")
+# run.sh of the evals drops this file into its temporary copy of the plugin: an eval spawns an agent straight away.
+DIRECT_SPAWN_MARK = os.path.join(os.path.dirname(os.path.abspath(__file__)), "allow-direct-spawn")
+
+
+def turn_text(entry):
+    """The text of an entry that opens a turn of the person's (a prompt, a command, /goal), else None."""
+    kind = entry.get("type")
+    if kind == "system":  # /goal is a local command: Claude Code records it as a system entry, then keeps working on it
+        content = entry.get("content")
+        is_goal = entry.get("subtype") == "local_command" and isinstance(content, str) and "<command-name>/goal</command-name>" in content
+        return content if is_goal else None
+    if kind != "user" or entry.get("isMeta") or entry.get("isCompactSummary"):  # a skill's body, a summary after /compact
+        return None
+    content = (entry.get("message") or {}).get("content")
+    if not isinstance(content, str):  # a tool result is a list
+        return None
+    if ((entry.get("origin") or {}).get("kind")) == "task-notification" or content.startswith(NOT_A_TURN):
+        return None
+    return content
+
+
+def flow_open(transcript):
+    """True while the person's turns are inside an /agentflow:* command: from the command, through the plain prompts that
+    follow it ("tiếp tục", "đã kết nối lại mạng"), until another command (/goal included) or /clear. False before any
+    command, None when the transcript cannot be read. A message typed while Claude works is an attachment, not a turn."""
+    is_open = False
+    try:
+        with open(transcript, encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if '"tool_use_id"' in line or ('"type":"user"' not in line and '"local_command"' not in line):
+                    continue
+                try:
+                    text = turn_text(json.loads(line))
+                except (ValueError, AttributeError):
+                    continue
+                if text is None:
+                    continue
+                if FLOW_COMMAND.search(text):
+                    is_open = True
+                elif ANY_COMMAND.search(text):
+                    is_open = False
+    except OSError:
+        return None
+    return is_open
+
+
+def flow_allowed(session):
+    """AgentFlow runs only inside an /agentflow:* command, never under /goal or a prompt outside one."""
+    if session.role or os.path.exists(DIRECT_SPAWN_MARK) or not session.transcript:  # an agentflow agent is already inside one
+        return True
+    return flow_open(session.transcript) is not False  # cannot tell: let it through rather than stop a run
+
+
+NOT_IN_COMMAND = ("chỉ chạy trong lệnh `/agentflow:*` người gõ (`/agentflow:do #n`, `/agentflow:run`, `/agentflow:checklist`…) — "
+                  "`/goal` hay prompt ngoài lệnh không chạy AgentFlow. Tự làm việc được giao, hoặc báo người lệnh phù hợp.")
+
+
+def check_spawn(ti, session):
+    kind = str(ti.get("subagent_type") or "")
+    if kind.startswith("agentflow:") and not flow_allowed(session):
+        block("`%s` %s" % (kind, NOT_IN_COMMAND))
+
+
+def check_flow_tool(exe, args, session):
+    is_read = exe == "agentflow-board" and bool(args) and args[0] in AUDIT_BOARD_READ
+    if not is_read and not flow_allowed(session):
+        block("`%s %s` %s" % (exe, " ".join(args[:1]), NOT_IN_COMMAND))
+
+
 def evaluate(data):
     tool = data.get("tool_name") or ""
     ti = data.get("tool_input") or {}
     cwd = data.get("cwd") or os.getcwd()
     session = Session(cwd, role_of(data))
 
+    session.transcript = data.get("transcript_path")
+    if tool in SPAWN_TOOLS:
+        check_spawn(ti, session)
+        return
     if tool in ("Bash", "Monitor"):
         check_bash(ti.get("command") or "", session)
         return

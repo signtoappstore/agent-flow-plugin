@@ -569,6 +569,79 @@ class GuardCase(unittest.TestCase):
                         guard.main()
                     self.assertEqual(caught.exception.code, code)
 
+    def transcript(self, lines):
+        with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False, encoding="utf-8") as fh:
+            for line in lines:
+                fh.write(json.dumps(line, ensure_ascii=False, separators=(",", ":")) + "\n")  # as Claude Code writes it
+        self.addCleanup(os.unlink, fh.name)
+        return fh.name
+
+    def spawn(self, lines, kind="agentflow:sa"):
+        payload = {"tool_name": "Agent", "tool_input": {"subagent_type": kind, "prompt": "x"}, "cwd": self.repo, "transcript_path": self.transcript(lines)}
+        return subprocess.run([sys.executable, "-I", GUARD], input=json.dumps(payload), capture_output=True, text=True, timeout=15).returncode
+
+    def flow_tool(self, lines, command, agent_type=None):
+        payload = {"tool_name": "Bash", "tool_input": {"command": command}, "cwd": self.repo, "transcript_path": self.transcript(lines)}
+        if agent_type:
+            payload["agent_type"] = agent_type
+        return subprocess.run([sys.executable, "-I", GUARD], input=json.dumps(payload), capture_output=True, text=True, timeout=15).returncode
+
+    @staticmethod
+    def user(content, **extra):
+        return dict({"type": "user", "message": {"role": "user", "content": content}}, **extra)
+
+    def test_agents_spawn_only_inside_an_agentflow_command(self):
+        user = self.user
+        human = {"origin": {"kind": "human"}}
+        typed = user("<command-message>agentflow:do</command-message>\n<command-name>/agentflow:do</command-name>\n<command-args>#12</command-args>", **human)
+        skill_body = user([{"type": "text", "text": "Base directory for this skill: …"}], isMeta=True)
+        looped = user("<command-message>loop</command-message>\n<command-name>/loop</command-name>\n<command-args>30m /agentflow:run</command-args>")
+        fired = user("/agentflow:run")  # a /loop firing hands the prompt back
+        plain = user("làm giúp tôi task #12 trên Jira", **human)
+        goal = {"type": "system", "subtype": "local_command",
+                "content": "<command-name>/goal</command-name>\n<command-message>goal</command-message>\n<command-args>xử lý hết ticket Ready</command-args>"}
+        goal_old = user("<command-name>/goal</command-name>\n<command-message>goal</command-message>\n<command-args>sửa lỗi</command-args>")
+        notified = user("<task-notification>\n<task-id>a1</task-id>\n</task-notification>", origin={"kind": "task-notification", "producer": "session-task"})
+        notified_old = user("<task-notification>\n<task-id>a1</task-id>\n</task-notification>")
+        summary = user("This session is being continued from a previous conversation…", isCompactSummary=True)
+        mention = user("chạy /agentflow:do #12 giúp tôi", **human)  # words, not a command: the person has not run it
+        echoed = user([{"type": "tool_result", "tool_use_id": "t1", "content": "<command-name>/agentflow:do</command-name>"}])
+        other = user("<command-message>review</command-message>\n<command-name>/review</command-name>", **human)
+        queued = {"type": "attachment", "attachment": {"type": "queued_command", "prompt": "nhớ dùng nhánh mới", "origin": {"kind": "human"}}}
+
+        self.assertEqual(self.spawn([plain, typed, skill_body]), 0)
+        self.assertEqual(self.spawn([typed, skill_body, notified, summary, notified_old, queued, echoed]), 0)  # the run goes on
+        self.assertEqual(self.spawn([looped]), 0)
+        self.assertEqual(self.spawn([looped, fired]), 0)
+        self.assertEqual(self.spawn([plain]), 2)
+        self.assertEqual(self.spawn([typed, plain]), 0)  # "tiếp tục nhé", "đã kết nối lại mạng": still the same run
+        self.assertEqual(self.spawn([typed, plain, goal, plain]), 2)  # /goal closes the run, a prompt after it stays closed
+        self.assertEqual(self.spawn([typed, other, plain]), 2)  # so does any other command
+        self.assertEqual(self.spawn([typed, goal, typed]), 0)
+        self.assertEqual(self.spawn([goal]), 2)
+        self.assertEqual(self.spawn([typed, goal, notified]), 2)
+        self.assertEqual(self.spawn([typed, goal_old]), 2)
+        self.assertEqual(self.spawn([mention, echoed, other]), 2)
+        self.assertEqual(self.spawn([plain], kind="Explore"), 0)  # other agents are not ours to gate
+        self.assertEqual(self.spawn([plain], kind="agentflow:dev"), 2)
+        payload = {"tool_name": "Agent", "tool_input": {"subagent_type": "agentflow:sa"}, "cwd": self.repo, "transcript_path": "/nonexistent/t.jsonl"}
+        res = subprocess.run([sys.executable, "-I", GUARD], input=json.dumps(payload), capture_output=True, text=True, timeout=15)
+        self.assertEqual(res.returncode, 0)  # cannot tell → let it through
+
+    def test_flow_scripts_run_only_inside_an_agentflow_command(self):
+        typed = self.user("<command-name>/agentflow:run</command-name>", origin={"kind": "human"})
+        plain = self.user("làm task #12", origin={"kind": "human"})
+        goal = {"type": "system", "subtype": "local_command", "content": "<command-name>/goal</command-name><command-args>x</command-args>"}
+        self.assertEqual(self.flow_tool([plain], "agentflow-board event 12 --sys started"), 2)
+        self.assertEqual(self.flow_tool([goal], "agentflow-base worktree 12 --branch b"), 2)
+        self.assertEqual(self.flow_tool([plain], "agentflow-audit scan"), 2)
+        self.assertEqual(self.flow_tool([plain], "agentflow-board whoami"), 0)  # reads stay open
+        self.assertEqual(self.flow_tool([plain], "agentflow-style master"), 0)
+        self.assertEqual(self.flow_tool([typed], "agentflow-audit scan"), 0)
+        self.assertEqual(self.flow_tool([typed, plain], "agentflow-base worktree 12 --branch b"), 0)
+        self.assertEqual(self.flow_tool([typed, goal], "agentflow-base worktree 12 --branch b"), 2)
+        self.assertEqual(self.flow_tool([plain], "agentflow-audit scan", agent_type="agentflow:audit"), 0)  # inside an agent of the run
+
     def test_block_message_reaches_claude(self):
         res = run("Bash", {"command": "gh pr merge 1"}, self.repo)
         self.assertIn("AgentFlow guard", res.stderr)

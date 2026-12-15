@@ -7,6 +7,7 @@ TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 cp -R "$SRC" "$TMP/agentflow"
 rm -rf "$TMP/agentflow/evals/results"
+touch "$TMP/agentflow/scripts/allow-direct-spawn"  # eval gọi thẳng agentflow:sa, không qua lệnh /agentflow:* (guard flow_allowed)
 python3 -I - "$TMP/agentflow/.claude-plugin/plugin.json" <<'PY'
 import json, sys
 with open(sys.argv[1], encoding="utf-8") as fh:
