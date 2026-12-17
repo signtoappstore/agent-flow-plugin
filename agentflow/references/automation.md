@@ -31,10 +31,10 @@ Viết từ AC, user flow, design và rủi ro — không từ code. Mỗi AC:
 ## Chạy
 
 - **Chọn flow liên quan**: flow của ticket (`tags: [af-<n>]`) + đúng mục **Regression** của `[AF:SA] design`. Diff thật chạm vùng thiết kế không nói ⇒ `agentflow-e2e select --diff origin/<base>...origin/<branch> --issue <n>`, thêm flow cần, ghi PR mục "Lệch thiết kế". Không chạy cả suite.
-- Flow mới chạy 1 lần khi viết/sửa; head cuối chạy thêm `--repeat 2` mới tính pass. Flow có sẵn 1 lần. Vòng sửa: chạy lại flow fail + flow liên quan phần vừa sửa.
-- **Web**: `url: ${STAGING_URL}`, value `staging.url`. **Mobile**: `run --install` build + cài `surfaces.<key>.install` (bản trỏ server staging) khi thiết bị chưa có đúng bản này; lúc chờ deploy chạy `run --install` không flow để build sớm. Thiếu key ⇒ dò cách build một lần theo `CLAUDE.md`/README, journal `slow` đề xuất key. `wait` báo `queued` = DEV khác đang giữ thiết bị, gọi lại; không chờ release mobile. Không có thiết bị, `maestro` hay `staging.url` ⇒ case đó thành QC tay, không phải fail.
+- Flow mới chạy 1 lần khi viết/sửa. Lượt nền ở head giao đi: flow của ticket `--repeat-own 2`, flow có sẵn 1 lần; pass hết ở đúng head đó mới tính pass.
+- **Web**: `url: ${STAGING_URL}`, value `staging.url`. **Mobile**: `run --install` build + cài `surfaces.<key>.install` (bản trỏ server staging; `$AF_DEVICE` = udid) khi thiết bị chưa có đúng bản này. Máy đang boot (`agentflow-e2e devices`) có bộ tài khoản riêng (`staging.notes`) ⇒ `--device <udid> --shard-env <file>` mỗi máy: flow chia đều, lần lặp sang máy khác. Thiếu key ⇒ dò cách build một lần theo `CLAUDE.md`/README, journal `slow` đề xuất key. `queued` = DEV khác đang giữ thiết bị; không chờ release mobile. Không có thiết bị, `maestro` hay `staging.url` ⇒ case đó thành QC tay, không phải fail.
 - **Đỏ trước** (trước khi giao review code): `agentflow-e2e run --baseline --issue <n> --dir "$WT/<surface path>" --name <key> <flow mới/đổi>` (cờ `--maestro`, `--env-file` như dưới) chạy trên bản chưa có thay đổi — web/API: staging hiện tại; mobile: bản đang cài trên thiết bị (không build). Lệnh tự trả `skipped` + lý do khi bản đó đã có commit của ticket (rework sau khi đã deploy) hay thiết bị chưa có bản cài. `wait` như dưới; mong đợi mọi flow fail ở bước assert thay đổi.
-- **Chạy**: ghi head staging (`git ls-remote origin <staging.branch>`), rồi `agentflow-e2e run --issue <n> --dir "$WT/<surface path>" --name <key> [--install] [--repeat 2] [--maestro="<cờ của surfaces.<key>.e2e>"] [--env-file <file>] <flows>` (trả ngay; web, mobile song song được; lần đầu mỗi lượt thêm `--reset`), rồi `agentflow-e2e wait --issue <n>` theo protocol §9. Chỉ đọc log của flow fail.
+- **Chạy**: `agentflow-e2e run --issue <n> --dir "$WT/<surface path>" --name <key> [--install] [--device … --shard-env …] [--maestro="<cờ của surfaces.<key>.e2e>"] [--env-file <file>] <flows>` (trả ngay; mỗi surface một lượt, song song; lượt đầu thêm `--reset`), rồi `agentflow-e2e wait --issue <n>` theo protocol §9. Chỉ đọc log của flow fail.
 
 ## Phân định fail
 
@@ -52,7 +52,7 @@ Flow `takeScreenshot: af-<n>-tc<j>` ở state cuối mỗi case UI (ảnh ở `o
 
 - Header: `appId: ${APP_ID}` (mobile) / `url: ${STAGING_URL}` (web), `name:`, `tags: [af-<n>]`, rồi `---`. Mobile mở đầu `launchApp` với `clearState: true`, `permissions: { all: allow }`.
 - App id, tài khoản test: file KEY=VALUE trong secret folder `staging.notes` của `<repo root>` (không phải worktree) ⇒ `--env-file`, không Read; folder không có file dạng đó thì đọc rồi `-e K=V`. Flow dùng `${VAR}`. Không ghi value vào file, PR, comment.
-- Nhiều thiết bị đang chạy ⇒ `--device <udid>`. Lặp = `--repeat`, không `repeat` trong flow.
+- Lặp = `--repeat`/`--repeat-own`, không `repeat` trong flow.
 
 ## Framework khác của repo
 
@@ -60,7 +60,7 @@ Surface đã dùng Playwright, Cypress, Detox… trong `e2e_dir` ⇒ theo đúng
 
 ## Kiểm chứng lại (mục của PR)
 
-- **QC tay** (chặn merge, QC người làm trên staging): `- [ ]` mỗi case `tay` và mỗi case không chạy được (thiếu thiết bị, công cụ, dữ liệu thật): bước + kỳ vọng + nơi test + link frame design nếu có.
+- **QC tay** (chặn merge, QC người làm trên staging): `- [ ]` mỗi case `tay` và mỗi case không chạy được (thiếu thiết bị, công cụ, dữ liệu thật): bước + `Kỳ vọng:` + nơi test + link frame design nếu có.
 - **Bản cài cho QC** (`qc_release`): ô build app chỉ cho mục QC tay phải làm trên app mà simulator không thay được — thiết bị thật (push, mua trong app, camera, vị trí, màn khoá/widget, chạy nền, cảm biến, hiệu năng, icon) hay người soát UI app; chỉ nền tảng đó. Còn lại `—`.
 - **Đề xuất kiểm chứng thêm** (không chặn): regression ở vùng rủi ro SA nêu và phần diff thật chạm mà flow không phủ, rủi ro còn lại, góp ý UX. Mỗi dòng: vùng → vì sao → cách kiểm.
 - Rework sau khi QC người báo fail (`qc_round` > 0) ⇒ QC tay **luôn** có `- [ ] Xác nhận lại lỗi QC đã báo: <bước của họ>`. Mục QC tay đã có chỉ bỏ khi flow phủ đúng case đó (ghi lý do).

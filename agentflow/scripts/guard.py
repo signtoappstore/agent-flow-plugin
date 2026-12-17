@@ -964,6 +964,16 @@ def check_board_tool(args, session):
         block("Status của sub-issue theo nhóm do orchestrator đồng bộ (`agentflow-board group-sync`).")
     if sub == "dispatch" and session.role == "dev" and "--qc" in args:
         block("bản build cho QC người (`--qc`) do orchestrator chạy khi ticket sang In QC — DEV ghi `qc_release` vào state lúc giao review.")
+    if sub == "transition" and session.role == "dev" and re.search(r"--draft(=|\s+)false", " ".join(args)):
+        block(MSG_UNDRAFT)
+    if sub == "finalize" and session.role:
+        block("chốt ticket khi head không đổi từ ✅ code do orchestrator chạy (`agentflow-board finalize`) — SA chốt bằng review, DEV không undraft.")
+
+
+def check_e2e_tool(args, session):
+    sub = next((a for a in args if not a.startswith("-")), "")
+    if sub == "stop" and session.role:
+        block("lượt chạy flow do orchestrator dừng (`agentflow-e2e stop`) khi SA trả code về — DEV chạy lượt mới với `--reset`.")
 
 
 def glob_hits_secret(pattern):
@@ -1092,6 +1102,8 @@ def run_argv(argv, cmd, session):
         check_board_tool(args, session)
     if exe == "agentflow-base":
         check_base_tool(args, session)
+    if exe == "agentflow-e2e":
+        check_e2e_tool(args, session)
     if not session.hard_only and exe not in ("git", "gh"):
         check_paths(exe, args, session)
         check_mutators(exe, args, session)

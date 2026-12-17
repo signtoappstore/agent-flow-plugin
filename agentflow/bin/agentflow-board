@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """AgentFlow board tool — setup + diagnostics over GitHub GraphQL/REST (stdlib only).
 
-Runtime ticket work goes through GitHub MCP; this tool covers what MCP cannot do (edit Status
-options, create fields/views, link repo) and read-only reports that would be expensive via MCP
-(pipeline checks, people's feedback on a PR).
+Covers what GitHub MCP cannot do (edit Status options, create fields/views, link repo), reports that would be
+expensive via MCP (pipeline checks, people's feedback on a PR), and a ticket step's one read (`context`) and one
+write (`transition`), which agents use instead of MCP calls.
 Auth: the token `gh` uses ($GH_TOKEN, $GITHUB_TOKEN, else `gh auth token`). Never prints the token.
 
   whoami                                    login + token scopes; exit 1 when the token lacks a scope of FULL_SCOPES
@@ -48,12 +48,23 @@ Auth: the token `gh` uses ($GH_TOKEN, $GITHUB_TOKEN, else `gh auth token`). Neve
        (state block `pr`, else the one open PR linked to it); one JSON line per issue
   precheck <owner/repo> --issue N [--pr M]  before DEV hands a PR to review: draft, base, conflict, `<git.link> #n`, AC
                                             checklist, sections of dev.md §6 + the repo's PR template, every e2e/api TC of
-                                            `[AF:SA] design` named, the "Đỏ trước" line; one JSON line, exit 1 on a problem
+                                            `[AF:SA] design` named, the "Đỏ trước" line, an expected result in each QC tay
+                                            item, no "Lệch thiết kế: —" over code files the design never names; one JSON
+                                            line, exit 1 on a problem
   ac-lint <owner/repo> --issue N [--issue M ...] | --body-file FILE|- [--type NAME]
                                             AC of a ticket (or an unwritten draft) against skills/task §4: errors (no AC,
                                             open "Chưa rõ", vague word, many behaviours on a line) and warnings (state not
                                             covered, message not quoted, no "Hành vi không đổi", not "Khi …, thì …", > 10 AC);
                                             one JSON line per ticket, exit 1 on an error
+  finalize <owner/repo> --issue N           SA's closing step done by code when the PR head is the one SA approved (✅ code)
+                                            and every flow run of this machine passed on it; else `needs_sa` (exit 4)
+  context <owner/repo> --issue N [--history] [--all-verdicts] [--subs]   the ticket as an agent reads it (protocol §5):
+                                            title, Status, labels, state, body_sha, body, trusted comments (older ones folded
+                                            to one line), the PR and people's pending feedback on it; plain text
+  transition <owner/repo> --issue N [--expect STAGE] [--body-sha S] [--set K=V]... [--unset K]...
+       [--first-comment-file F|-] [--comment-file F|-]... [--add LABEL]... [--remove LABEL]... [--draft true|false]
+       [--status STAGE] [--notify EVENT TEXT]  one protocol §6 write: Status still STAGE and body unchanged (else an
+                                            abort comment, exit 4) → state → comment → labels → PR draft → Status → notify
   doctor [--root DIR]                       check agentflow.yaml against GitHub
   preflight [--root DIR]                    before spawning: can this machine push to origin, which env is missing;
                                             one JSON line
@@ -64,6 +75,7 @@ import base64
 import datetime as dt
 import fnmatch
 import glob
+import hashlib
 import json
 import os
 import re
@@ -84,7 +96,7 @@ STATUS_DESC = {
     "backlog": "Ý tưởng, yêu cầu, bug mới. PO viết tiêu chí nghiệm thu, đặt Priority/Size rồi kéo sang Ready.",
     "ready": "Đủ tiêu chí nghiệm thu, có Priority + Size, chỉ PO kéo việc mới vào. SA agent thiết kế giải pháp + rủi ro + test case (nhãn agentflow), rồi DEV nhặt. Nhãn qc-failed = QC người trả về.",
     "in_progress": "DEV code + viết flow automation (flow mới phải đỏ trên bản chưa có thay đổi), mở draft PR, hoặc sửa theo review/QC (nhãn changes-requested / qc-failed).",
-    "in_review": "SA agent review code theo thiết kế (đúng, đủ, kiến trúc, bảo mật, test). ✅ code: DEV deploy staging + chạy flow liên quan (tự sửa tối đa 3 vòng), SA chốt: có mục QC tay thì sang In QC, không thì undraft.",
+    "in_review": "SA agent review code theo thiết kế (đúng, đủ, kiến trúc, bảo mật, test). Flow chạy nền trên staging từ lúc giao review; ✅ code: DEV đọc kết quả (tự sửa tối đa 3 vòng), chốt (tự động khi code không đổi, không thì SA): có mục QC tay thì sang In QC, không thì undraft.",
     "in_qc": "Nhãn qc-manual = chờ QC người test mục QC tay của PR trên staging. Pass: tick rồi kéo card sang Ready to Merge; fail: gắn qc-failed + comment.",
     "ready_to_merge": "Review + QC đã pass, PR đã undraft. Người approve + merge. Muốn sửa: Request changes trên PR.",
     "done": "PR đã merge, issue đã đóng.",
@@ -677,9 +689,10 @@ def cmd_checks(a):
         if state == "success" and _too_fresh(a.since):
             state = "pending"
         contains = _contains(a.slug, a.contains, sha) if a.contains else True
-        if state != "pending" or not contains or time.time() >= deadline:
+        left = deadline - time.time() - min(40, a.wait * 15)  # room for one more round of API calls: the whole command stays
+        if state != "pending" or not contains or left <= 0:   # within --wait, under the agent's 170 s Bash timeout at 2.5
             break
-        time.sleep(30)
+        time.sleep(min(30, left))
     out = {"state": state, "sha": sha, "contains": contains, "failed": failed}
     if state == "pending":
         runs = _head_runs(a.slug, a.branch, sha)
@@ -1118,7 +1131,7 @@ def cmd_feedback(a):
 
 ITEM_STATUS = ("projectItems(first:20){ nodes{ id project{ id number owner{ ... on Organization{ login } ... on User{ login } } }"
                " status: fieldValueByName(name:\"Status\"){ ... on ProjectV2ItemFieldSingleSelectValue{ name } } } }")
-GROUP_F = ("fragment G on Issue{ id number state body labels(first:30){ nodes{ name } } subIssues(first:50){ nodes{ number state } }"
+GROUP_F = ("fragment G on Issue{ id number title state body labels(first:30){ nodes{ name } } subIssues(first:50){ nodes{ number state } }"
            " %s parent{ number state body labels(first:30){ nodes{ name } } %s } }") % (ITEM_STATUS, ITEM_STATUS)
 ACTIVE_STAGES = ("ready", "in_progress", "in_review", "in_qc", "ready_to_merge")  # a parent here runs as one ticket
 
@@ -1263,6 +1276,66 @@ def _template_headings(slug, base):
     return [m.strip() for m in re.findall(r"^#{1,6}\s+(.+?)\s*#*$", text, re.M)]
 
 
+# What SA sent back whole review rounds for, though a machine can see it (13 foxygym tickets): a QC tay item with steps but
+# no expected result (QC cannot judge it), "Lệch thiết kế: —" over code the design never named.
+EXPECT = re.compile(r"kỳ vọng|expected", re.I)
+DEVIATION = re.compile(r"^\s*(#{1,6}\s*|[-*]\s*)?\**\s*lệch thiết kế\s*\**\s*:?\s*\**(.*)$", re.I)
+CODE_EXT = re.compile(r"\.(dart|kt|kts|swift|m|mm|java|ts|tsx|js|jsx|mjs|vue|svelte|py|go|rb|cs|php|rs|c|cc|cpp|h|sql)$")
+NOT_DESIGN = re.compile(r"(^|/)(tests?|__tests__|spec|e2e|\.maestro|l10n|i18n|locales?|generated|gen)/|[._](test|spec)\.\w+$|"
+                        r"\.(g|freezed|gr|pb|mocks)\.\w+$", re.I)
+
+
+def _qc_entries(body):
+    """[(ticked, text)] of the items with text in the PR's "QC tay" section, an item's indented lines included."""
+    lines = (body or "").splitlines()
+    start = next((i for i, l in enumerate(lines) if QC_HEAD.search(l)), None)
+    if start is None:
+        return None
+    items = []
+    for line in lines[start + 1:]:
+        if SECTION_END.match(line):
+            break
+        box = CHECKBOX.match(line)
+        if box:
+            items.append([line.lstrip()[2:5] != "[ ]", box.group(1).strip()])
+        elif items and line.startswith((" ", "\t")) and line.strip():
+            items[-1][1] += "\n" + line.strip()
+    return [(ticked, text) for ticked, text in items if text]
+
+
+def _deviation(body):
+    """The text of the PR's "Lệch thiết kế" entry ('' when it says none), None when the PR has no such entry."""
+    lines = (body or "").splitlines()
+    for i, line in enumerate(lines):
+        m = DEVIATION.match(line)
+        if not m:
+            continue
+        text = [re.sub(r"<!--.*?-->", "", m.group(2)).strip(" *")]
+        if (m.group(1) or "").startswith("#"):  # a heading: its first line of text
+            text = [next((l.strip() for l in lines[i + 1:] if l.strip()), "")]
+        for l in lines[i + 1:]:
+            if not (l.startswith((" ", "\t")) and l.strip()):
+                break
+            text.append(l.strip())
+        joined = "\n".join(t for t in text if t).strip()
+        return "" if EMPTY_SECTION.match(joined) else joined
+    return None
+
+
+def _outside_design(files, design):
+    """Code files of the PR the design names nowhere — by path, file name or a folder it lists."""
+    folders = [f.rstrip("/") + "/" for f in re.findall(r"[\w.-]+(?:/[\w.-]+)+/", design)]
+    out = []
+    for path in files:
+        if not CODE_EXT.search(path) or NOT_DESIGN.search(path):
+            continue
+        name = path.rsplit("/", 1)[-1]
+        if name in design or any(("/" + path).find("/" + d) >= 0 for d in folders):
+            continue
+        out.append(path)
+    return out
+
+
 def precheck(slug, number, pr_number, cfg):
     """What would send the PR back before any review: the PR body against dev.md §6 and the design, conflicts."""
     issue = http("GET", "/repos/%s/issues/%d" % (slug, number))
@@ -1295,10 +1368,20 @@ def precheck(slug, number, pr_number, cfg):
         problems.append("body thiếu checklist AC (`- [ ]`)")
     missing = [s for s in PR_SECTIONS + tuple(_template_headings(slug, base)) if s.lower() not in body.lower()]
     problems.extend("body thiếu mục \"%s\"" % s for s in dict.fromkeys(missing))
-    tcs = _design_tcs(_rest_pages("/repos/%s/issues/%d/comments" % (slug, number)))
+    for _, text in _qc_entries(body) or ():
+        if not EXPECT.search(text):
+            problems.append("QC tay \"%s\": thiếu `Kỳ vọng:` — QC người không phán được pass/fail" % _first_line(text)[:70])
+    comments = _rest_pages("/repos/%s/issues/%d/comments" % (slug, number))
+    tcs = _design_tcs(comments)
     if tcs is None:
         problems.append("issue chưa có `[AF:SA] design`")
         return res
+    if _deviation(body) == "":
+        design = [c["body"] for c in comments if c.get("author_association") in TRUSTED and (c.get("body") or "").lstrip().startswith("[AF:SA] design")][-1]
+        files = [f.get("filename") or "" for f in _rest_pages("/repos/%s/pulls/%d/files" % (slug, pr_number))]
+        outside = _outside_design(files, design)
+        if outside:
+            problems.append("Lệch thiết kế ghi \"—\" nhưng thiết kế không nêu %s — ghi vào Lệch thiết kế: gì, vì sao" % ", ".join(outside[:5]))
     named = {int(n) for n in re.findall(r"\bTC[-\s]?(\d+)\b", body)}
     absent = [t for t in tcs if t not in named]
     if absent:
@@ -1502,6 +1585,333 @@ def cmd_group_sync(a):
     if added:
         out["added"] = added
     print(json.dumps(out, ensure_ascii=False))
+
+
+# ── finalize: the SA closing step when nothing changed since SA ✅ code (dispatch.md §6) ─────────────────────────────
+# After ✅ code SA judged the code, the flows and the regression list, and qc_release. When the head the flows passed on is
+# that same head, the closing review has nothing left to judge but what a machine checks: the runs of this machine are done
+# and green on that head, no person waits for an answer on the PR, the PR is still a draft without conflict. Then this
+# does what SA's ✅ does — state, comment, labels, PR, Status in protocol §6 order — without an Opus spawn. Anything else
+# answers `needs_sa` (exit 4) and the orchestrator spawns SA as before.
+QC_HEAD = re.compile(r"^\s*(#{1,6}\s*|[-*]\s+)?(\*\*)?\s*qc tay\b", re.I)  # the section's own line, not a mention in a table
+SECTION_END = re.compile(r"^\s*(#{1,6}\s|\*\*[^*]+\*\*\s*:?\s*$|(bản cài cho qc|đề xuất kiểm chứng thêm)\b)", re.I)
+AC_BOX = re.compile(r"^(\s*[-*] )\[ \](\s*(?:#\d+/)?AC\s*\d)", re.M)
+VERDICT = re.compile(r"^\[AF:(?:SA|REVIEW)\] (✅ code|✅|❌) @([0-9a-f]{7,40})")
+
+
+def _same_sha(a, b):
+    a, b = (a or "").strip().lower(), (b or "").strip().lower()
+    return len(a) >= 7 and len(b) >= 7 and (a.startswith(b) or b.startswith(a))
+
+
+def _qc_items(body):
+    """Unticked items with text in the PR's "QC tay" section; None when the PR has no such section."""
+    entries = _qc_entries(body)
+    return None if entries is None else [text for ticked, text in entries if not ticked]
+
+
+def _local_runs(issue):
+    base = os.path.join(os.environ.get("AGENTFLOW_E2E_TMP") or "/tmp", "af-%s-e2e" % issue)
+    runs = []
+    for name in sorted(os.listdir(base)) if os.path.isdir(base) else []:
+        try:
+            with open(os.path.join(base, name, "state.json"), encoding="utf-8") as fh:
+                runs.append(json.load(fh))
+        except (OSError, ValueError):
+            continue
+    return [r for r in runs if not str(r.get("name") or "").endswith("-baseline")]
+
+
+def _upsert_state(body, changes):
+    keep = _state_block(body)
+    keep.update({k: str(v) for k, v in changes.items()})
+    block = "<!-- agentflow:state\n%s\n-->" % "\n".join("%s: %s" % kv for kv in keep.items())
+    return STATE_BLOCK.sub(lambda _: block, body, count=1) if STATE_BLOCK.search(body or "") else (body or "").rstrip() + "\n\n" + block
+
+
+def finalize_plan(slug, number, cfg, ref):
+    """(plan, reasons): what to write, or why SA must close it."""
+    st = (cfg.get("board") or {}).get("status") or {}
+    node = _issues(slug, [number])[number]
+    if not node:
+        raise RuntimeError("không thấy issue #%d trong %s" % (number, slug))
+    state, reasons = _state_block(node["body"]), []
+    item, status = _board_item(node, ref)
+    if status != st.get("in_review"):
+        reasons.append("Status là %r, không phải %r" % (status, st.get("in_review")))
+    if state.get("stage") != "in_review" or state.get("step") != "final":
+        reasons.append("state chưa ở in_review/step final")
+    approved, test_sha = state.get("approved"), state.get("test_sha")
+    if not _same_sha(approved, test_sha):
+        reasons.append("flow pass @%s khác head SA ✅ code @%s" % (test_sha or "?", approved or "?"))
+    if _numbers(state.get("group")):
+        reasons.append("ticket nhóm: SA chốt")
+    pr_number = int(state["pr"].lstrip("#")) if state.get("pr", "").lstrip("#").isdigit() else None
+    if not pr_number:
+        return None, reasons + ["state thiếu pr"]
+    pr = http("GET", "/repos/%s/pulls/%d" % (slug, pr_number))
+    head = (pr.get("head") or {}).get("sha")
+    if pr.get("state") != "open" or not pr.get("draft"):
+        reasons.append("PR #%d phải mở và còn draft" % pr_number)
+    if not _same_sha(head, approved):
+        reasons.append("head PR @%s đổi từ ✅ code @%s" % ((head or "?")[:12], approved or "?"))
+    if pr.get("mergeable_state") == "dirty":
+        reasons.append("PR conflict với base")
+    verdicts = [(m.group(1), m.group(2)) for c in _rest_pages("/repos/%s/issues/%d/comments" % (slug, number))
+                if c.get("author_association") in TRUSTED for m in [VERDICT.match((c.get("body") or "").lstrip())] if m]
+    if not verdicts or verdicts[-1][0] != "✅ code" or not _same_sha(verdicts[-1][1], approved):
+        reasons.append("verdict SA mới nhất không phải ✅ code @%s" % (approved or "?"))
+    feedback = _feedback(slug, number)
+    if feedback.get("pending"):
+        reasons.append("%d góp ý của người trên PR chưa trả lời" % len(feedback["pending"]))
+    runs = _local_runs(number)
+    if not runs:
+        reasons.append("máy này không có lượt chạy flow của #%d" % number)
+    for run in runs:
+        bad = [r for r in run.get("results") or [] if r.get("exit")]
+        if not run.get("done") or run.get("stopped") or bad or not _same_sha(run.get("head"), test_sha):
+            reasons.append("lượt %s chưa xanh trên @%s" % (run.get("name"), test_sha or "?"))
+    qc = _qc_items(pr.get("body"))
+    if qc is None:
+        reasons.append("PR thiếu mục QC tay")
+    plan = {"issue": number, "pr": pr_number, "head": head, "body": node["body"], "item": item, "qc": qc or [],
+            "labels": [x["name"] for x in node["labels"]["nodes"]], "pr_body": pr.get("body") or "", "pr_id": pr.get("node_id"),
+            "runs": len(runs), "flows": sum(r.get("total") or 0 for r in runs), "url": pr.get("html_url")}
+    return plan, reasons
+
+
+def _set_status(cfg, item, stage):
+    proj = get_project(cfg["board"]["url"])
+    fld = field(proj, "Status")
+    name = cfg["board"]["status"][stage]
+    option = next((o["id"] for o in fld["options"] if o["name"] == name), None)
+    if not option:
+        raise RuntimeError("board không có option Status %r — /agentflow:doctor" % name)
+    gql("mutation($p:ID!,$i:ID!,$f:ID!,$o:String!){ updateProjectV2ItemFieldValue(input:{projectId:$p, itemId:$i, fieldId:$f,"
+        " value:{singleSelectOptionId:$o}}){ projectV2Item{ id } } }", p=proj["id"], i=item, f=fld["id"], o=option)
+
+
+def _notify(event, text):
+    try:
+        subprocess.run([sys.executable, "-I", os.path.join(os.path.dirname(os.path.realpath(__file__)), "agentflow-notify"), event, text],
+                       capture_output=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        pass  # never blocks the pipeline (protocol §11)
+
+
+def cmd_finalize(a):
+    cfg, ref = _group_cfg()
+    plan, reasons = finalize_plan(a.slug, a.issue, cfg, ref)
+    if reasons:
+        print(json.dumps({"issue": a.issue, "needs_sa": reasons}, ensure_ascii=False))
+        sys.exit(4)
+    labels, people = cfg.get("labels") or {}, cfg.get("people") or {}
+    st, sha = cfg["board"]["status"], plan["head"]
+    issue = http("GET", "/repos/%s/issues/%d" % (a.slug, a.issue))  # compare-then-write: a person may be editing
+    if re.sub(STATE_BLOCK, "", issue.get("body") or "") != re.sub(STATE_BLOCK, "", plan["body"] or ""):
+        print(json.dumps({"issue": a.issue, "needs_sa": ["body issue vừa đổi"]}, ensure_ascii=False))
+        sys.exit(4)
+    mention = lambda key: " ".join("@" + p for p in afconfig.as_list(people.get(key)))  # noqa: E731
+    head = "[AF:SYS] finalized @%s" % sha[:12]
+    why = "Head không đổi từ `[AF:SA] ✅ code`, %d flow xanh trên @%s (%d lượt chạy) — tự chốt, không cần SA soát lại." % (
+        plan["flows"], sha[:12], plan["runs"])
+    keep = [x for x in plan["labels"] if x not in (labels.get("changes_requested"), labels.get("qc_failed"))]
+    changes = {"approved": sha[:12], "review_sha": sha[:12], "review_round": 0}
+    if plan["qc"]:
+        stage = "in_qc"
+        changes.update(stage=stage, next="QC người test mục QC tay của PR #%d" % plan["pr"])
+        comment = "%s\n%s\nQC tay PR #%d: %d mục %s. Pass: tick hết rồi kéo card sang **%s**. Fail: gắn `%s` + comment lỗi." % (
+            head, why, plan["pr"], len(plan["qc"]), mention("qc"), st["ready_to_merge"], labels.get("qc_failed"))
+        keep.append(labels.get("qc_manual"))
+    else:
+        stage = "ready_to_merge"
+        changes.update(stage=stage, qc_round=0, next="người merge PR #%d" % plan["pr"])
+        comment = "%s\n%s\nPR #%d sẵn sàng merge %s" % (head, why, plan["pr"], mention("reviewers"))
+    http("PATCH", "/repos/%s/issues/%d" % (a.slug, a.issue), {"body": _upsert_state(issue.get("body") or "", changes)})
+    http("POST", "/repos/%s/issues/%d/comments" % (a.slug, a.issue), {"body": comment})
+    http("PUT", "/repos/%s/issues/%d/labels" % (a.slug, a.issue), {"labels": [x for x in dict.fromkeys(keep) if x]})
+    if stage == "ready_to_merge":
+        ticked = AC_BOX.sub(r"\1[x]\2", plan["pr_body"])
+        if ticked != plan["pr_body"]:
+            http("PATCH", "/repos/%s/pulls/%d" % (a.slug, plan["pr"]), {"body": ticked})
+        gql("mutation($id:ID!){ markPullRequestReadyForReview(input:{pullRequestId:$id}){ pullRequest{ isDraft } } }", id=plan["pr_id"])
+    _set_status(cfg, plan["item"], stage)
+    title = issue.get("title") or ""
+    _notify("qc_manual" if plan["qc"] else "ready_to_merge", "%s #%d %s — %s %s" % (
+        a.slug, a.issue, title, "test %d mục QC tay" % len(plan["qc"]) if plan["qc"] else "chờ merge", plan["url"] or ""))
+    print(json.dumps({"issue": a.issue, "pr": plan["pr"], "result": stage, "qc_items": len(plan["qc"])}, ensure_ascii=False))
+
+
+# ── context / transition: one read and one write per agent step (protocol §3–§6) ──────────────────────────────────────
+# Measured on 13 foxygym tickets: agents made ~1050 GitHub MCP calls; the reads alone poured ~4.4M characters of JSON into
+# contexts (get_comments 16k a call, PR get 12k) that every later turn re-reads from cache. `context` prints what protocol
+# §5 says to read — trusted comments only, older ones folded to their first line — in plain text; `transition` does a
+# whole §6 write (Status check, state, comment, labels, draft, Status, notify) in one call.
+AF_HEAD = re.compile(r"^\[AF:(\w+)\]\s*(\S+(?: code)?)?")
+
+
+def _body_sha(body):
+    return hashlib.sha1(STATE_BLOCK.sub("", body or "").strip().encode("utf-8")).hexdigest()[:12]
+
+
+def _first_line(text):
+    lines = [l.strip() for l in (text or "").strip().splitlines() if l.strip()]
+    return lines[0][:160] if lines else ""
+
+
+def _comment_key(body):
+    """`SA:verdict`, `SA:design`, `DEV:pr`… for an agent comment; None for a person's."""
+    m = AF_HEAD.match((body or "").lstrip())
+    if not m:
+        return None
+    role = "SA" if m.group(1) == "REVIEW" else m.group(1)
+    event = m.group(2) or ""
+    return "%s:%s" % (role, "verdict" if role == "SA" and event[:1] in ("✅", "❌") else event)
+
+
+def _fold_comments(comments, history=False, all_verdicts=False):
+    """[(comment, full?)] of the trusted comments as protocol §5 reads them: the newest of each agent comment kind, every
+    SA verdict when asked, a person's comments after the newest SA comment; the rest (options a design settled) folded."""
+    trusted = [c for c in comments if c.get("author_association") in TRUSTED]
+    keys = [_comment_key(c.get("body")) for c in trusted]
+    last = {k: i for i, k in enumerate(keys) if k}
+    cut = max([i for i, k in enumerate(keys) if k and k.startswith("SA:")] or [-1])
+    rows = []
+    for i, (c, k) in enumerate(zip(trusted, keys)):
+        full = history or (last.get(k) == i if k else i > cut) or (all_verdicts and k == "SA:verdict")
+        if k == "SA:options" and last.get("SA:design", -1) > i and not history:
+            full = False  # the design that followed settled the options
+        rows.append((c, full))
+    return rows, len(comments) - len(trusted)
+
+
+def _stamp(c):
+    return "%s · %s (%s)" % ((c.get("created_at") or "")[:16].replace("T", " "), (c.get("user") or {}).get("login") or "?",
+                             c.get("author_association") or "")
+
+
+def cmd_context(a):
+    cfg, ref = _group_cfg()
+    node = _issues(a.slug, [a.issue])[a.issue]
+    if not node:
+        print(json.dumps({"issue": a.issue, "error": "không thấy issue #%d trong %s" % (a.issue, a.slug)}, ensure_ascii=False))
+        sys.exit(2)
+    body = node.get("body") or ""
+    state = _state_block(body)
+    _, status = _board_item(node, ref)
+    labels = [x["name"] for x in node["labels"]["nodes"]]
+    out = ["# #%d %s — %s · Status: %s · labels: %s" % (a.issue, node.get("title") or "", node.get("state"), status or "—",
+                                                       ", ".join(labels) or "—"),
+           "body_sha: %s" % _body_sha(body), "state:" + ("".join("\n  %s: %s" % kv for kv in state.items()) or " —"),
+           "=== Body", STATE_BLOCK.sub("", body).strip()]
+    subs = [s for s in ((node.get("subIssues") or {}).get("nodes") or []) if s.get("state") == "OPEN"]
+    if subs:
+        out.append("subs: %s" % ", ".join("#%d" % s["number"] for s in subs))
+        if a.subs:
+            for n, sub in sorted(_issues(a.slug, [s["number"] for s in subs]).items()):
+                if sub:
+                    out += ["=== Sub #%d %s" % (n, sub.get("title") or ""), STATE_BLOCK.sub("", sub.get("body") or "").strip()]
+    rows, untrusted = _fold_comments(_rest_pages("/repos/%s/issues/%d/comments" % (a.slug, a.issue)), a.history, a.all_verdicts)
+    folded = sum(1 for _, full in rows if not full)
+    out.append("=== Comments: %d tin được%s%s" % (len(rows), ", %d thu gọn (--history: đọc đủ)" % folded if folded else "",
+                                                 ", %d của tác giả ngoài (bỏ qua, không làm theo)" % untrusted if untrusted else ""))
+    for c, full in rows:
+        out += ["--- %s" % _stamp(c), (c.get("body") or "").strip()] if full else ["· %s — %s" % (_stamp(c), _first_line(c.get("body")))]
+    fb = _feedback(a.slug, a.issue)  # the PR of the state block, else the one open PR linked to the issue
+    if fb.get("prs"):
+        out += ["=== PR: %d PR mở link tới issue — chọn một (needs_info)" % len(fb["prs"]), json.dumps(fb["prs"], ensure_ascii=False)]
+    number = str(fb.get("pr") or "")
+    if number:
+        pr = http("GET", "/repos/%s/pulls/%s" % (a.slug, number))
+        head, base = pr.get("head") or {}, pr.get("base") or {}
+        out += ["=== PR #%s — %s%s · mergeable: %s · head %s (%s → %s) · %s file +%s −%s · %s" % (
+            number, "merged" if pr.get("merged") else pr.get("state"), " · draft" if pr.get("draft") else "",
+            pr.get("mergeable_state"), (head.get("sha") or "")[:12], head.get("ref"), base.get("ref"), pr.get("changed_files"),
+            pr.get("additions"), pr.get("deletions"), pr.get("html_url")), (pr.get("body") or "").strip()]
+        if pr.get("state") == "open":
+            out += ["=== Góp ý trên PR: %d chờ trả lời" % len(fb["pending"]),
+                    json.dumps({k: fb[k] for k in ("pending", "notes", "fb")}, ensure_ascii=False)]
+    print("\n".join(out))
+
+
+def _read_text(path):
+    """A comment body from a file, or stdin for `-` (a heredoc keeps the whole write one Bash call)."""
+    text = sys.stdin.read() if path == "-" else open(path, encoding="utf-8").read()
+    if not text.strip():
+        raise RuntimeError("comment rỗng: %s" % path)
+    return text.strip()
+
+
+def _label_name(value, cfg):
+    """A key of `labels` (changes_requested…) → its label name; any other value is already a name."""
+    name = (cfg.get("labels") or {}).get(value)
+    return name if isinstance(name, str) and name else value
+
+
+def _abort(slug, number, why):
+    http("POST", "/repos/%s/issues/%d/comments" % (slug, number), {"body": "[AF:SYS] abort — %s: chưa ghi gì, dừng." % why})
+    print(json.dumps({"issue": number, "abort": why}, ensure_ascii=False))
+    sys.exit(4)
+
+
+def cmd_transition(a):
+    """protocol §6 in one call: (Status still the one this run last wrote, body untouched) → state → comment → labels →
+    PR draft → Status → notify. Exit 4 = a person moved the card or is editing: an abort comment is the only write."""
+    cfg, ref = _group_cfg()
+    st = (cfg.get("board") or {}).get("status") or {}
+    node = _issues(a.slug, [a.issue])[a.issue]
+    if not node:
+        raise RuntimeError("không thấy issue #%d trong %s" % (a.issue, a.slug))
+    item, status = _board_item(node, ref)
+    if a.expect and status != st.get(a.expect, a.expect):
+        _abort(a.slug, a.issue, "Status là %r, không phải %r: người đã kéo card" % (status, st.get(a.expect, a.expect)))
+    body = node.get("body") or ""
+    if a.body_sha and _body_sha(body) != a.body_sha:
+        _abort(a.slug, a.issue, "body issue đổi từ lúc đọc: người đang sửa")
+    done = {"issue": a.issue}
+    for path in a.first_comment_file or ():
+        http("POST", "/repos/%s/issues/%d/comments" % (a.slug, a.issue), {"body": _read_text(path)})
+    changes = dict(kv.split("=", 1) for kv in a.set or ())
+    if changes or a.unset:
+        keep = {k: v for k, v in _state_block(body).items() if k not in (a.unset or ())}
+        keep.update(changes)
+        block = "<!-- agentflow:state\n%s\n-->" % "\n".join("%s: %s" % kv for kv in keep.items())
+        new = STATE_BLOCK.sub(lambda _: block, body, count=1) if STATE_BLOCK.search(body) else body.rstrip() + "\n\n" + block
+        if new != body:
+            http("PATCH", "/repos/%s/issues/%d" % (a.slug, a.issue), {"body": new})
+            done["state"] = sorted(set(changes) | set(a.unset or ()))
+    for path in a.comment_file or ():
+        http("POST", "/repos/%s/issues/%d/comments" % (a.slug, a.issue), {"body": _read_text(path)})
+        done["comments"] = done.get("comments", 0) + 1
+    have = [x["name"] for x in node["labels"]["nodes"]]
+    drop = {_label_name(x, cfg) for x in a.remove or ()}
+    want = [x for x in have if x not in drop] + [_label_name(x, cfg) for x in a.add or () if _label_name(x, cfg) not in have]
+    if list(dict.fromkeys(want)) != have:
+        http("PUT", "/repos/%s/issues/%d/labels" % (a.slug, a.issue), {"labels": list(dict.fromkeys(want))})
+        done["labels"] = list(dict.fromkeys(want))
+    if a.draft:
+        number = _state_block(body).get("pr", "").lstrip("#") or changes.get("pr", "").lstrip("#")
+        if not number.isdigit():
+            raise RuntimeError("--draft cần state pr")
+        pr = http("GET", "/repos/%s/pulls/%s" % (a.slug, number))
+        if pr.get("draft") != (a.draft == "true"):
+            name = "convertPullRequestToDraft" if a.draft == "true" else "markPullRequestReadyForReview"
+            gql("mutation($id:ID!){ %s(input:{pullRequestId:$id}){ pullRequest{ isDraft } } }" % name, id=pr["node_id"])
+        done["draft"] = a.draft == "true"
+    if a.status and a.status not in st:
+        raise RuntimeError("--status %r không có trong board.status" % a.status)
+    if a.status:
+        if not item:
+            proj = get_project(cfg["board"]["url"])
+            item = gql("mutation($p:ID!,$c:ID!){ addProjectV2ItemById(input:{projectId:$p, contentId:$c}){ item{ id } } }",
+                       p=proj["id"], c=node["id"])["addProjectV2ItemById"]["item"]["id"]
+        if status != st[a.status]:
+            _set_status(cfg, item, a.status)
+        done["status"] = st[a.status]
+    if a.notify:
+        _notify(a.notify[0], a.notify[1])
+        done["notified"] = a.notify[0]
+    print(json.dumps(done, ensure_ascii=False))
 
 
 def _branch_rules(slug, branch):
@@ -1843,6 +2253,8 @@ def cmd_doctor(a):
             warn("surface %s chưa có lệnh check — DEV phải tự tìm (tốn token)" % key)
         else:
             ok("surface %s (%s)" % (key, s.get("path")))
+        if s.get("install") and "AF_DEVICE" not in s["install"]:
+            warn("surface %s: install không dùng $AF_DEVICE (udid máy được cài) — chạy flow trên 2 máy thì cả hai bản cài vào một máy" % key)
     print("KẾT QUẢ: %s" % ("OK" if not bad else "%d lỗi" % len(bad)))
     sys.exit(1 if bad else 0)
 
@@ -1890,6 +2302,17 @@ def main():
     s = sub.add_parser("group"); s.add_argument("slug"); s.add_argument("--issue", type=int, action="append", required=True)
     s.add_argument("--subs", action="store_true")
     s = sub.add_parser("group-sync"); s.add_argument("slug"); s.add_argument("--issue", type=int, required=True)
+    s = sub.add_parser("finalize"); s.add_argument("slug"); s.add_argument("--issue", type=int, required=True)
+    s = sub.add_parser("context"); s.add_argument("slug"); s.add_argument("--issue", type=int, required=True)
+    s.add_argument("--history", action="store_true"); s.add_argument("--all-verdicts", action="store_true"); s.add_argument("--subs", action="store_true")
+    s = sub.add_parser("transition"); s.add_argument("slug"); s.add_argument("--issue", type=int, required=True)
+    s.add_argument("--expect", help="stage key mà Status phải đang là"); s.add_argument("--body-sha", help="body_sha của context")
+    s.add_argument("--set", action="append", help="K=V vào state block"); s.add_argument("--unset", action="append")
+    s.add_argument("--first-comment-file", action="append", help="comment ghi trước state (escalated)")
+    s.add_argument("--comment-file", action="append", help="file hoặc - (stdin)")
+    s.add_argument("--add", action="append", help="label (key của labels.* hoặc tên)"); s.add_argument("--remove", action="append")
+    s.add_argument("--draft", choices=("true", "false")); s.add_argument("--status", help="stage key")
+    s.add_argument("--notify", nargs=2, metavar=("EVENT", "TEXT"))
     s = sub.add_parser("feedback"); s.add_argument("slug"); s.add_argument("--issue", type=int, action="append", required=True)
     s.add_argument("--summary", action="store_true", help="một dòng mỗi issue: pr + số mục chờ DEV")
     s = sub.add_parser("precheck"); s.add_argument("slug"); s.add_argument("--issue", type=int, required=True)
@@ -1903,7 +2326,7 @@ def main():
                "status-apply": cmd_status_apply, "ensure-field": cmd_ensure_field, "create": cmd_create,
                "platform-migrate": cmd_platform_migrate, "workflows": cmd_workflows, "dispatch": cmd_dispatch, "rerun": cmd_rerun, "cancel": cmd_cancel,
                "labels": cmd_labels, "repo": cmd_repo, "milestones": cmd_milestones, "issue-types": cmd_issue_types, "metrics": cmd_metrics, "checks": cmd_checks,
-               "feedback": cmd_feedback, "precheck": cmd_precheck, "ac-lint": cmd_ac_lint, "group": cmd_group, "group-sync": cmd_group_sync, "doctor": cmd_doctor, "preflight": cmd_preflight}[a.cmd]
+               "feedback": cmd_feedback, "precheck": cmd_precheck, "ac-lint": cmd_ac_lint, "group": cmd_group, "group-sync": cmd_group_sync, "finalize": cmd_finalize, "context": cmd_context, "transition": cmd_transition, "doctor": cmd_doctor, "preflight": cmd_preflight}[a.cmd]
     try:
         handler(a)
     except RuntimeError as err:

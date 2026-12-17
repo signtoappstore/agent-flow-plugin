@@ -49,8 +49,16 @@ def _ts(value):
         return None
 
 
+def _has_tool_result(content):
+    return isinstance(content, list) and any(isinstance(b, dict) and b.get("type") == "tool_result" for b in content)
+
+
 def read_spawn(path):
-    """One subagent transcript → its role, ticket, MODE, usage and duration; None when it is not an agentflow spawn."""
+    """One subagent transcript → its role, ticket, MODE, usage and duration; None when it is not an agentflow spawn.
+
+    A reply with several content blocks (thinking, text, tool calls) is written as several lines that share one message id
+    and one usage: it is one request, counted once. Minutes leave out the time a person took to answer (a message relayed
+    to the agent that is not a tool result); `tool` is the share of those minutes spent waiting on tools (flows, pipeline)."""
     try:
         with open(path[:-len(".jsonl")] + ".meta.json", encoding="utf-8") as fh:
             role = str(json.load(fh).get("agentType") or "")
@@ -58,35 +66,50 @@ def read_spawn(path):
         return None
     if not role.startswith("agentflow:"):
         return None
-    spawn = {"role": role.split(":", 1)[1], "issue": None, "mode": "", "turns": 0, "peak": 0, "minutes": 0.0,
-             "tokens": dict.fromkeys(WEIGHTS, 0)}
-    stamps = []
+    spawn = {"role": role.split(":", 1)[1], "issue": None, "mode": "", "turns": 0, "fast_turns": 0, "peak": 0, "minutes": 0.0,
+             "human_minutes": 0.0, "tool_minutes": 0.0, "tokens": dict.fromkeys(WEIGHTS, 0)}
+    usages, stamps, calls = {}, [], {}
+    last = None
     with open(path, encoding="utf-8", errors="replace") as fh:
-        for line in fh:
+        for number, line in enumerate(fh):
             try:
                 entry = json.loads(line)
             except ValueError:
                 continue
             stamp = _ts(entry.get("timestamp")) if entry.get("timestamp") else None
-            if stamp:
-                stamps.append(stamp)
             message = entry.get("message") or {}
+            content = message.get("content")
             if entry.get("type") == "user" and spawn["issue"] is None:
-                content = message.get("content")
                 text = content if isinstance(content, str) else json.dumps(content, ensure_ascii=False)
                 found = ISSUE.search(text)
                 spawn["issue"] = int(found.group(1)) if found else 0
                 mode = MODE.search(text)
                 spawn["mode"] = mode.group(1) if mode else ""
-            usage = message.get("usage") if entry.get("type") == "assistant" else None
-            if usage:
-                spawn["turns"] += 1
-                for key in WEIGHTS:
-                    spawn["tokens"][key] += int(usage.get(key) or 0)
-                context = sum(int(usage.get(k) or 0) for k in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"))
-                spawn["peak"] = max(spawn["peak"], context)
+            elif entry.get("type") == "user" and stamp and last and not _has_tool_result(content):
+                spawn["human_minutes"] += (stamp - last).total_seconds() / 60
+            if entry.get("type") == "user" and stamp and isinstance(content, list):
+                for block in content:
+                    began = calls.pop(block.get("tool_use_id"), None) if isinstance(block, dict) else None
+                    if began:
+                        spawn["tool_minutes"] += (stamp - began).total_seconds() / 60
+            if entry.get("type") == "assistant":
+                for block in content if isinstance(content, list) else ():
+                    if isinstance(block, dict) and block.get("type") == "tool_use" and stamp:
+                        calls[block.get("id")] = stamp
+                if message.get("usage"):
+                    usages[message.get("id") or "line-%d" % number] = message["usage"]  # the last line of a reply holds its usage
+            if stamp:
+                stamps.append(stamp)
+                last = stamp
+    for usage in usages.values():
+        spawn["turns"] += 1
+        spawn["fast_turns"] += usage.get("speed") == "fast"  # Claude Code fast mode: same model, faster output, dearer tokens
+        for key in WEIGHTS:
+            spawn["tokens"][key] += int(usage.get(key) or 0)
+        context = sum(int(usage.get(k) or 0) for k in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"))
+        spawn["peak"] = max(spawn["peak"], context)
     if len(stamps) > 1:
-        spawn["minutes"] = (max(stamps) - min(stamps)).total_seconds() / 60
+        spawn["minutes"] = max(0.0, (max(stamps) - min(stamps)).total_seconds() / 60 - spawn["human_minutes"])
     spawn["eq"] = sum(spawn["tokens"][k] * w for k, w in WEIGHTS.items())
     spawn["start"] = min(stamps).isoformat() if stamps else None
     return spawn
@@ -111,9 +134,11 @@ def _median(values):
 def report(spawns):
     tickets = {}
     for s in spawns:
-        t = tickets.setdefault(s["issue"], {"issue": s["issue"], "eq": 0.0, "minutes": 0.0, "spawns": 0, "sa_reviews": 0, "steps": {}})
+        t = tickets.setdefault(s["issue"], {"issue": s["issue"], "eq": 0.0, "minutes": 0.0, "human_minutes": 0.0, "spawns": 0,
+                                            "sa_reviews": 0, "steps": {}})
         t["eq"] += s["eq"]
         t["minutes"] += s["minutes"]
+        t["human_minutes"] += s["human_minutes"]
         t["spawns"] += 1
         t["sa_reviews"] += s["role"] == "sa" and s["mode"] == "review"
         step = "%s/%s" % (s["role"], s["mode"] or "?")
@@ -124,15 +149,20 @@ def report(spawns):
         steps.setdefault("%s/%s" % (s["role"], s["mode"] or "?"), []).append(s)
     by_step = [{"step": k, "spawns": len(v), "share": round(sum(x["eq"] for x in v) / total, 3),
                 "eq_median": round(_median([x["eq"] for x in v])), "turns_median": _median([x["turns"] for x in v]),
-                "peak_median": round(_median([x["peak"] for x in v])), "minutes_median": round(_median([x["minutes"] for x in v]), 1)}
+                "peak_median": round(_median([x["peak"] for x in v])), "minutes_median": round(_median([x["minutes"] for x in v]), 1),
+                "minutes_sum": round(sum(x["minutes"] for x in v)),
+                "tool_share": round(sum(x["tool_minutes"] for x in v) / (sum(x["minutes"] for x in v) or 1), 2),
+                "fast_share": round(sum(x.get("fast_turns", 0) for x in v) / (sum(x["turns"] for x in v) or 1), 2)}
                for k, v in steps.items()]
     by_step.sort(key=lambda r: -r["share"])
     rows = sorted(tickets.values(), key=lambda t: -t["eq"])
-    return {"tickets": len(rows), "spawns": len(spawns),
+    return {"tickets": len(rows), "spawns": len(spawns), "minutes": round(sum(s["minutes"] for s in spawns)),
+            "human_minutes": round(sum(s["human_minutes"] for s in spawns)),
             "per_ticket": {"eq_median": round(_median([t["eq"] for t in rows])),
                            "sa_reviews_mean": round(sum(t["sa_reviews"] for t in rows) / len(rows), 2) if rows else 0,
                            "minutes_median": round(_median([t["minutes"] for t in rows]))},
-            "by_step": by_step, "top": [dict(t, eq=round(t["eq"]), minutes=round(t["minutes"])) for t in rows[:5]]}
+            "by_step": by_step, "top": [dict(t, eq=round(t["eq"]), minutes=round(t["minutes"]), human_minutes=round(t["human_minutes"]))
+                                        for t in rows[:5]]}
 
 
 def mega(value):
@@ -148,10 +178,12 @@ def print_text(res, days):
           % (res["tickets"], res["spawns"], days))
     print("Mỗi ticket: trung vị %s token-eq · %s lần SA review (trung bình) · %d phút agent (trung vị)"
           % (mega(pt["eq_median"]), pt["sa_reviews_mean"], pt["minutes_median"]))
+    print("Tổng: %d phút agent (không tính %d phút chờ người trả lời)" % (res["minutes"], res["human_minutes"]))
     for r in res["by_step"]:
-        print("  %-14s %3d%%  %3d spawn · trung vị %s · %d lượt · đỉnh context %dk · %.0f phút"
+        print("  %-14s %3d%%  %3d spawn · trung vị %s · %d lượt · đỉnh context %dk · %.0f phút · tổng %d phút, %d%% chờ tool"
               % (r["step"], round(r["share"] * 100), r["spawns"], mega(r["eq_median"]), r["turns_median"], r["peak_median"] // 1000,
-                 r["minutes_median"]))
+                 r["minutes_median"], r["minutes_sum"], round(r["tool_share"] * 100))
+              + (" · %d%% lượt fast mode" % round(r["fast_share"] * 100) if r["fast_share"] else ""))
     print("Tốn nhất: " + " · ".join("#%d %s (%d review)" % (t["issue"], mega(t["eq"]), t["sa_reviews"]) for t in res["top"]))
 
 

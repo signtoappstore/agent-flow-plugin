@@ -1,6 +1,6 @@
 ---
 name: do
-description: Xử lý MỘT issue chỉ định (#n) qua các stage agent làm được — SA thiết kế (giải pháp, rủi ro, test case) → DEV (code + flow automation) → SA review code → DEV (deploy staging, chạy flow, tự sửa ≤ 3 vòng) → SA chốt — tới cổng của người (Ready to Merge, QC tay, cần thông tin, bị chặn). Issue cha → đề xuất gộp mọi sub vào một PR.
+description: Xử lý MỘT issue chỉ định (#n) qua các stage agent làm được — SA thiết kế (giải pháp, rủi ro, test case) → DEV (code + flow automation) → SA review code → DEV (kết quả flow staging, tự sửa ≤ 3 vòng) → chốt — tới cổng của người (Ready to Merge, QC tay, cần thông tin, bị chặn). Issue cha → đề xuất gộp mọi sub vào một PR.
 argument-hint: "#<số issue>|<link issue> [--model sonnet|opus]"
 disable-model-invocation: true
 ---

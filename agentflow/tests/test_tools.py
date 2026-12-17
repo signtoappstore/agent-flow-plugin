@@ -389,11 +389,57 @@ e2e_map:
 run:
   max_regression: 3
 """
-FAKE_MAESTRO = """#!/bin/sh
-for a; do f=$a; done
-sleep 0.3
-case "$f" in *bad*) echo 'Assert that "Done" is visible... FAILED'; exit 1;; esac
-echo ok
+FAKE_MAESTRO = """#!/usr/bin/env python3
+# Maestro as the runner sees it: `maestro [--device D] test [flags] --format junit --output X --test-output-dir O -e K=V… FLOW…`.
+# A flow named *bad* fails its assert; *syntax* aborts the whole call before any flow (no report), like a YAML error;
+# *slow* takes 5 s; *lost* fails its first run with the simulator dropping the driver, as measured on two simulators.
+# Every call is appended to $FAKE_MAESTRO_LOG as one JSON line.
+import json, os, sys, time
+args = sys.argv[1:]
+device = args[args.index("--device") + 1] if "--device" in args else None
+args = args[args.index("test") + 1:]
+flows, env, out, i = [], {}, None, 0
+while i < len(args):
+    a = args[i]
+    if a in ("--format", "--test-output-dir"):
+        i += 2
+        continue
+    if a == "--output":
+        out = args[i + 1]
+        i += 2
+        continue
+    if a == "-e":
+        k, _, v = args[i + 1].partition("=")
+        env[k] = v
+        i += 2
+        continue
+    if not a.startswith("-"):
+        flows.append(a)
+    i += 1
+if os.environ.get("FAKE_MAESTRO_LOG"):
+    with open(os.environ["FAKE_MAESTRO_LOG"], "a") as fh:
+        fh.write(json.dumps({"device": device, "flows": flows, "account": env.get("ACCOUNT"),
+                             "no_reinstall": "--no-reinstall-driver" in sys.argv}) + "\\n")
+if any("syntax" in f for f in flows):
+    print("Unknown Property: timeout at " + next(f for f in flows if "syntax" in f))
+    sys.exit(1)
+cases, failed = [], 0
+for f in flows:
+    time.sleep(5 if "slow" in f else 0.3)
+    marker = os.environ.get("FAKE_MAESTRO_LOG", "/nonexistent") + "." + os.path.basename(f)
+    lost = "lost" in f and not os.path.exists(marker)
+    if lost:
+        open(marker, "w").close()
+    bad = "bad" in f or lost
+    failed += bad
+    why = "Device became unreachable while processing terminateApp" if lost else 'Assert that "Done" is visible... FAILED'
+    print(why if bad else "ok")
+    cases.append('<testcase id="%s" name="%s" file="%s" time="1.5" status="%s">%s</testcase>' % (
+        f, f, f, "ERROR" if bad else "SUCCESS", "<failure>%s</failure>" % why if bad else ""))
+if out:
+    with open(out, "w") as fh:
+        fh.write('<testsuites><testsuite name="Test Suite">%s</testsuite></testsuites>' % "".join(cases))
+sys.exit(1 if failed else 0)
 """
 
 
@@ -485,7 +531,7 @@ class E2E(RepoCase):
         with open(os.path.join(fake, "maestro"), "w") as fh:
             fh.write(FAKE_MAESTRO)
         os.chmod(os.path.join(fake, "maestro"), 0o755)
-        return dict(self.env, PATH=fake + ":/usr/bin:/bin")
+        return dict(self.env, PATH=fake + ":/usr/bin:/bin", FAKE_MAESTRO_LOG=os.path.join(self.out.name, "calls.jsonl"))
 
     def run_flows(self, *flows, extra=(), name="web"):
         env = self.maestro_env()
@@ -642,6 +688,110 @@ class E2E(RepoCase):
         res = tool("agentflow-e2e", "run", "--issue", "42", "--dir", os.path.join(self.repo, "web"), "--name", "web", "--install",
                    ".maestro/settings.yaml", cwd=self.repo, env=env)
         self.assertEqual(res.returncode, 3)  # web has no install command
+
+    def calls(self):
+        path = os.path.join(self.out.name, "calls.jsonl")
+        if not os.path.exists(path):
+            return []
+        with open(path) as fh:
+            return [json.loads(l) for l in fh if l.strip()]
+
+    def test_flows_of_a_device_go_to_maestro_in_one_call_and_the_driver_is_installed_once(self):
+        flows = [".maestro/settings.yaml", ".maestro/pay.yaml"]
+        env = self.start(42, "mobile", *flows, extra=("--repeat", "2"))
+        code, out = self.wait(env, "--issue", "42", "--max", "30")
+        self.assertEqual((code, out["runs"][0]["done"]), (0, 4))
+        calls = self.calls()
+        self.assertEqual([sorted(c["flows"]) for c in calls], [sorted(flows)] * 2)  # 2 calls for 4 runs, not 4
+        self.assertEqual([c["no_reinstall"] for c in calls], [False, True])
+        res = tool("agentflow-e2e", "run", "--issue", "43", "--dir", os.path.join(self.repo, "web"), "--name", "web",
+                   ".maestro/settings.yaml", ".maestro/pay.yaml", "--repeat", "2", cwd=self.repo, env=env)
+        self.assertEqual(self.wait(env, "--issue", "43", "--max", "30")[0], 0, res.stdout)
+        self.assertFalse(any(c["no_reinstall"] for c in self.calls()[2:]))  # web: no device driver
+
+    def test_a_broken_flow_does_not_hide_the_others(self):
+        self.write("web/.maestro/af-42-tc3-syntax.yaml", "url: x\n---\n")
+        res, env = self.run_flows(".maestro/settings.yaml", ".maestro/af-42-tc3-syntax.yaml", ".maestro/pay.yaml")
+        code, out = self.wait(env, "--issue", "42", "--max", "30")
+        run = out["runs"][0]
+        self.assertEqual((code, run["done"], [f["flow"] for f in run["failed"]]), (1, 3, [".maestro/af-42-tc3-syntax.yaml"]))
+        self.assertIn("Unknown Property", run["failed"][0]["step"])
+
+    def test_a_simulator_that_drops_its_driver_is_not_a_failed_flow(self):
+        self.write("mobile/.maestro/lost.yaml", "appId: x\n---\n- launchApp\n")
+        flows = [".maestro/lost.yaml", ".maestro/settings.yaml"]
+        env = self.start(42, "mobile", *flows)
+        code, out = self.wait(env, "--issue", "42", "--max", "30")
+        self.assertEqual((code, out["runs"][0]["failed"]), (0, []), out)
+        calls = self.calls()
+        self.assertEqual([c["flows"] for c in calls], [flows, [flows[0]]])  # the batch, then the lost flow alone
+        self.assertFalse(calls[1]["no_reinstall"])
+
+    def test_two_devices_share_the_flows_each_with_its_accounts_and_a_repeat_goes_to_the_other(self):
+        envs = []
+        for n in (1, 2):
+            path = os.path.join(self.out.name, "sim%d.env" % n)
+            with open(path, "w") as fh:
+                fh.write("ACCOUNT=sim%d@x\n" % n)
+            envs += ["--shard-env", path]
+        self.write("mobile/.maestro/af-42-tc1-new.yaml", "appId: x\ntags: [af-42]\n---\n- launchApp\n")
+        flows = [".maestro/af-42-tc1-new.yaml", ".maestro/settings.yaml", ".maestro/pay.yaml"]
+        env = self.start(42, "mobile", *flows, extra=("--device", "A", "--device", "B", "--repeat-own", "2", *envs))
+        code, out = self.wait(env, "--issue", "42", "--max", "30")
+        self.assertEqual((code, out["runs"][0]["done"], out["runs"][0]["total"]), (0, 4, 4))
+        calls = self.calls()
+        self.assertEqual({c["device"]: c["account"] for c in calls}, {"A": "sim1@x", "B": "sim2@x"})
+        own = [c["device"] for c in calls for f in c["flows"] if "af-42" in f]
+        self.assertEqual(sorted(own), ["A", "B"])  # the repeat ran on the other device
+        self.assertEqual(sorted(f for c in calls for f in c["flows"] if "af-42" not in f), sorted(flows[1:]))  # others once
+        self.assertFalse(any(c["no_reinstall"] for c in calls))  # two simulators share the host's ports: always a fresh driver
+        res = tool("agentflow-e2e", "run", "--issue", "42", "--dir", os.path.join(self.repo, "mobile"), "--name", "mobile",
+                   "--device", "A", "--device", "B", "--shard-env", envs[1], ".maestro/pay.yaml", cwd=self.repo, env=env)
+        self.assertEqual(res.returncode, 3)  # one account file per device
+
+    def fake_board(self, *answers):
+        """agentflow-board checks answering each call with the next JSON line (the last one repeats)."""
+        script = os.path.join(self.out.name, "board")
+        state = os.path.join(self.out.name, "board.n")
+        with open(script, "w") as fh:
+            fh.write("#!/usr/bin/env python3\nimport json, os, sys\nanswers = %r\nn = int(open(%r).read()) if os.path.exists(%r) else 0\n"
+                     "open(%r, 'w').write(str(n + 1))\nopen(%r, 'a').write(' '.join(sys.argv[1:]) + '\\n')\n"
+                     "print(json.dumps(answers[min(n, len(answers) - 1)]))\n" % (list(answers), state, state, state, script + ".args"))
+        self.write("agentflow.yaml", E2E_CONFIG + "staging:\n  branch: staging\n")
+        self.git("commit", "-q", "-am", "staging key")
+        self.git("remote", "add", "origin", "https://github.com/acme/shop.git")
+        return dict(self.maestro_env(), AGENTFLOW_E2E_BOARD=script)
+
+    def test_after_deploy_waits_for_the_pipeline_then_runs(self):
+        env = self.fake_board({"state": "pending", "contains": True}, {"state": "success", "contains": True, "failed": []})
+        res = tool("agentflow-e2e", "run", "--issue", "42", "--dir", os.path.join(self.repo, "web"), "--name", "web",
+                   "--after-deploy", "abc123", "--deploy-at", "2026-12-12T10:00:00Z", ".maestro/settings.yaml", cwd=self.repo, env=env)
+        self.assertEqual(json.loads(res.stdout)["after_deploy"], "abc123")
+        code, out = self.wait(env, "--issue", "42", "--max", "30")
+        run = out["runs"][0]
+        self.assertEqual((code, run["deploy"], run["done"], run["head"]), (0, "success", 1, self.rev()))
+        with open(env["AGENTFLOW_E2E_BOARD"] + ".args") as fh:
+            self.assertIn("checks acme/shop --branch staging --contains abc123 --since 2026-12-12T10:00:00Z", fh.read())
+
+    def test_a_red_pipeline_runs_no_flow(self):
+        env = self.fake_board({"state": "failure", "contains": True, "failed": [{"name": "deploy-web"}]})
+        tool("agentflow-e2e", "run", "--issue", "42", "--dir", os.path.join(self.repo, "web"), "--name", "web",
+             "--after-deploy", "abc123", ".maestro/settings.yaml", cwd=self.repo, env=env)
+        code, out = self.wait(env, "--issue", "42", "--max", "30")
+        run = out["runs"][0]
+        self.assertEqual((code, run["deploy"], run["done"], run["failed"][0]["flow"]), (1, "failure", 0, "deploy"))
+        self.assertIn("deploy-web", run["failed"][0]["step"])
+        self.assertEqual(self.calls(), [])
+
+    def test_stop_frees_the_device(self):
+        self.write("mobile/.maestro/slow.yaml", "appId: x\n---\n- launchApp\n")
+        env = self.start(42, "mobile", ".maestro/slow.yaml", ".maestro/settings.yaml")
+        res = tool("agentflow-e2e", "stop", "--issue", "42", cwd=self.repo, env=env)
+        self.assertEqual(json.loads(res.stdout)["stopped"], ["mobile"])
+        code, out = self.wait(env, "--issue", "42", "--max", "5")
+        self.assertEqual((code, out["done"], out["runs"][0]["stopped"]), (1, True, True))
+        env = self.start(43, "mobile", ".maestro/settings.yaml")
+        self.assertEqual(self.wait(env, "--issue", "43", "--max", "30")[0], 0)  # the lock went with the stopped runner
 
     def test_wait_log_until_exit_line(self):
         log = os.path.join(self.out.name, "build.log")
@@ -1601,7 +1751,7 @@ class Metrics(unittest.TestCase):
     def test_per_ticket_and_step(self):
         big = {"input_tokens": 0, "cache_read_input_tokens": 10_000_000, "cache_creation_input_tokens": 0, "output_tokens": 0}
         self.spawn("a1", "agentflow:dev", "REPO: o/r\nISSUE: #42\nMODE: new", [big, dict(big, output_tokens=200_000)], minutes=30)
-        self.spawn("a2", "agentflow:sa", "REPO: o/r\nISSUE: #42\nMODE: review", [big])
+        self.spawn("a2", "agentflow:sa", "REPO: o/r\nISSUE: #42\nMODE: review", [dict(big, speed="fast")])
         self.spawn("a3", "agentflow:sa", [{"type": "text", "text": "ISSUE: #43\nMODE: review"}], [big])
         self.spawn("a4", "general-purpose", "ISSUE: #42", [big])  # not an agentflow spawn
         res = self.metrics()
@@ -1610,7 +1760,30 @@ class Metrics(unittest.TestCase):
         self.assertEqual((top["issue"], top["eq"], top["sa_reviews"], top["minutes"]), (42, 4_000_000, 1, 40))
         steps = {r["step"]: r for r in res["by_step"]}
         self.assertEqual((steps["dev/new"]["turns_median"], steps["dev/new"]["peak_median"], steps["dev/new"]["share"]), (2, 10_000_000, 0.6))
+        self.assertEqual((steps["sa/review"]["fast_share"], steps["dev/new"]["fast_share"]), (0.5, 0))  # which requests ran in fast mode
         self.assertEqual(self.metrics("--issue", "43")["tickets"], 1)
+
+    def test_one_reply_written_as_many_lines_is_one_request_and_a_persons_answer_is_not_agent_time(self):
+        usage = {"input_tokens": 0, "cache_read_input_tokens": 1_000_000, "cache_creation_input_tokens": 0, "output_tokens": 100}
+        lines = [
+            {"type": "user", "timestamp": "2026-11-26T10:00:00Z", "message": {"content": "ISSUE: #42\nMODE: design"}},
+            {"type": "assistant", "timestamp": "2026-11-26T10:01:00Z", "message": {"id": "m1", "usage": dict(usage, output_tokens=10),
+             "content": [{"type": "thinking", "thinking": "…"}]}},
+            {"type": "assistant", "timestamp": "2026-11-26T10:01:00Z", "message": {"id": "m1", "usage": usage,
+             "content": [{"type": "tool_use", "id": "t1", "name": "Bash", "input": {}}]}},
+            {"type": "user", "timestamp": "2026-11-26T10:05:00Z", "message": {"content": [{"type": "tool_result", "tool_use_id": "t1"}]}},
+            {"type": "assistant", "timestamp": "2026-11-26T10:06:00Z", "message": {"id": "m2", "usage": usage, "content": []}},
+            {"type": "user", "timestamp": "2026-11-26T10:36:00Z", "message": {"content": "The coordinator sent a message: 1A 2A"}},
+            {"type": "assistant", "timestamp": "2026-11-26T10:37:00Z", "message": {"id": "m3", "usage": usage, "content": []}},
+        ]
+        with open(os.path.join(self.folder, "d1.meta.json"), "w") as fh:
+            json.dump({"agentType": "agentflow:sa"}, fh)
+        with open(os.path.join(self.folder, "d1.jsonl"), "w") as fh:
+            fh.write("\n".join(json.dumps(l) for l in lines) + "\n")
+        res = self.metrics()
+        step = res["by_step"][0]
+        self.assertEqual((step["turns_median"], res["top"][0]["eq"]), (3, 301_500))  # 3 requests, not 4 lines
+        self.assertEqual((res["minutes"], res["human_minutes"], step["tool_share"]), (7, 30, 0.57))
 
     def test_nothing_yet(self):
         res = tool("agentflow-metrics", "--project", self.repo, cwd=self.repo, env={"CLAUDE_CONFIG_DIR": os.path.join(self.home, "nope")})

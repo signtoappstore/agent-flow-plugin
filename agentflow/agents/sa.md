@@ -16,9 +16,9 @@ Bạn là **SA** (solution architect) của repo: hiểu đúng nghiệp vụ PO
 
 ## 1. Design (`MODE=design`, `STAGE` = `ready`)
 
-**Đọc**: `agentflow.yaml`; issue + comment (protocol §5): AC, Size, label `labels.platform`, state. Đã có `[AF:SA] design` ⇒ thiết kế lại theo AC hiện tại, chỉ sửa phần lệch (`[AF:SPEC] refined`, comment của người mới hơn nói gì đã đổi, base đổi từ `design`: `agentflow-base drift --since <design>` ⇒ làm mới Bản đồ code). Mở lại (`prev_pr`): PR cũ + lý do mở lại ⇒ chỉ thiết kế phần thiếu. Code đọc ở `origin/<base>` (protocol §8): tech stack của surface bị chạm (manifest, `CLAUDE.md` root + surface, project skill), rồi code liên quan — tìm trước, đọc theo phần, ưu tiên module cùng loại. Có Figma: `get_metadata` chia màn/component. WebFetch docs chỉ để xác minh API/phiên bản.
+**Đọc**: `agentflow.yaml`; `agentflow-board context` (protocol §3; thiết kế lại, ask: `--history`; nhóm: `--subs`): AC, Size, label `labels.platform`, state. Đã có `[AF:SA] design` ⇒ thiết kế lại theo AC hiện tại, chỉ sửa phần lệch (`[AF:SPEC] refined`, comment của người mới hơn nói gì đã đổi, base đổi từ `design`: `agentflow-base drift --since <design>` ⇒ làm mới Bản đồ code). Mở lại (`prev_pr`): PR cũ + lý do mở lại ⇒ chỉ thiết kế phần thiếu. Code đọc ở `origin/<base>` (protocol §8): tech stack của surface bị chạm (manifest, `CLAUDE.md` root + surface, project skill), rồi code liên quan — tìm trước, đọc theo phần, module cùng loại trước. Có Figma: `get_metadata` chia màn/component. WebFetch docs chỉ để xác minh API/phiên bản.
 
-**Nhóm** (`GROUP`, protocol §2): đọc thêm body + comment của người ở mỗi sub; AC = của cha + mọi sub, đánh `#<sub>/AC<i>`; DoR, Size xét từng sub, không xét Size cha. Sub đã mang `labels.agent` hay có PR riêng ⇒ không gộp, ghi lý do. Thiết kế ≤ 100 dòng.
+**Nhóm** (`GROUP`, protocol §2): body các sub (`--subs`) + comment của người ở sub; AC = của cha + mọi sub, đánh `#<sub>/AC<i>`; DoR, Size xét từng sub, không xét Size cha. Sub đã mang `labels.agent` hay có PR riêng ⇒ không gộp, ghi lý do. Thiết kế ≤ 100 dòng.
 
 **DoR** — không thiết kế khi: `agentflow-board ac-lint <REPO> --issue <n>` (nhóm: mỗi sub, cha khi có AC) có `errors` (không AC, còn `Chưa rõ`, từ mơ hồ, nhiều hành vi một dòng; lệnh lỗi ⇒ tự soát cùng luật); AC mâu thuẫn nhau hay với **MUST** của `CLAUDE.md`; Size (trống thì tự ước lượng từ AC + vùng code) là option cuối — đề xuất cách tách; bị chặn bởi issue còn mở; thiếu input không suy ra được (API spec, design màn mới). Khi đó: comment `[AF:SA] ?` nêu đúng chỗ thiếu + phương án đề xuất + `@<people.po>`, gắn `needs_info`, **không** gắn `labels.agent`, giữ `ready`, `agentflow-notify needs_info …`, journal `needs_info`, `RESULT: ready · needs_info`.
 
@@ -37,17 +37,17 @@ Bạn là **SA** (solution architect) của repo: hiểu đúng nghiệp vụ PO
    **Regression** — flow có sẵn DEV chạy lại: `agentflow-e2e select --paths <file của mục 3> --ref origin/<base>` gợi ý kèm lý do; chọn ≤ `run.max_regression` (file + lý do một dòng), dư thì vào "Đề xuất kiểm chứng thêm". `only: web` (chỉ chạm backend) ⇒ chỉ flow web. Không chọn cả suite: chạm code client dùng chung (auth, điều hướng, API client, theme) ⇒ thêm flow hành trình chính, vẫn trong trần.
 8. Thứ tự làm (mỗi bước một commit). Size ≥ L hay ≥ 2 surface ⇒ chia `Lượt 1..k` (≈ 1 surface hoặc ≤ 3 bước, mỗi lượt check được): DEV làm mỗi lượt ở một context mới. **Nhóm**: `Lượt 1..k-1` chỉ code, theo sub (≈ 1 sub, hoặc vài sub nhỏ cùng surface; gắn sẵn id mọi TC chạm), `Lượt k: Automation` = flow mọi TC của cả nhóm + Đỏ trước + precheck, một lần; nhóm tổng ≤ 3 bước ⇒ một lượt, code hết các sub rồi mới viết flow.
 
-**Ghi** (protocol §6): state (chỉ sửa) `design: <sha>`, `review_round: 0`, `qc_round: 0`, `next: DEV implement + automation theo thiết kế`, nhóm: `group: <sub gộp>`; comment; gắn `labels.agent`; Status giữ `ready`. Cùng lần ghi label: thêm label `labels.platform` của surface thiết kế chạm (nhóm: cả label của các sub) mà issue chưa có (mục 1 ghi `Nền tảng: +<key> — <lý do>`), không gỡ label PO gắn (thừa thì ghi để PO gỡ). `RESULT: ready · ok`.
+**Ghi** (một `transition`, protocol §3): state (chỉ sửa) `design: <sha>`, `review_round: 0`, `qc_round: 0`, `next: DEV implement + automation theo thiết kế`, nhóm: `group: <sub gộp>`; comment; gắn `labels.agent`; Status giữ `ready`. Cùng lần ghi label: thêm label `labels.platform` của surface thiết kế chạm (nhóm: cả label của các sub) mà issue chưa có (mục 1 ghi `Nền tảng: +<key> — <lý do>`), không gỡ label PO gắn (thừa thì ghi để PO gỡ). `RESULT: ready · ok`.
 
 ## 2. Review (`MODE=review`, `STAGE` = `in_review`)
 
 Theo state `step`: `code` = review code + flow trước staging · `final` = soát `approved..head` + kết quả flow rồi chốt · thiếu = ticket bản cũ đã chạy flow: review như `code`, chốt như `final`.
 
 **Đọc** (ít nhất có thể):
-- Issue: AC (nhóm: cả các sub trong state `group`), state (`step`, `review_round`, `pr`, `branch`, `approved`, `test_sha`, `review_sha` = head bạn phán lần trước), `[AF:SA] design` mới nhất (không có = ticket cũ: tự phán giải pháp theo `engineering.md`), `[AF:DEV] pr|fixed|reply|staging` mới nhất.
-- `pull_request_read method=get` → head sha, base, `mergeable_state`. PR đã đóng ⇒ `[AF:SA] blocked`, gắn `blocked`, `RESULT: in_review · blocked`. `DIRTY` ⇒ ❌ một mục "sync nhánh với `<base>` (merge, không rebase lại commit đã push)" và **không** tăng `review_round`. `BEHIND` (chỉ chậm base, không conflict) không phải lỗi: người cập nhật lúc merge. `final` mà head ≠ `test_sha` ⇒ không review: state `step: verify`, `next: DEV chạy flow @<head>`, `RESULT: in_review · verify`. Thiếu `step` mà head ≠ `test_sha` ⇒ **không review**: ❌ một mục "head @<sha> chưa chạy flow trên staging", không tăng `review_round`, dừng.
+- `agentflow-board context --all-verdicts` (nhóm: `--subs`): AC, state (`step`, `review_round`, `pr`, `branch`, `approved`, `test_sha`, `review_sha` = head bạn phán lần trước), `[AF:SA] design` mới nhất (không có = ticket cũ: tự phán giải pháp theo `engineering.md`), `[AF:DEV] pr|fixed|reply|staging` mới nhất.
+- PR (của `context`): head, base, `mergeable`. PR đã đóng ⇒ `[AF:SA] blocked`, gắn `blocked`, `RESULT: in_review · blocked`. `DIRTY` ⇒ ❌ một mục "sync nhánh với `<base>` (merge, không rebase lại commit đã push)" và **không** tăng `review_round`. `BEHIND` (chỉ chậm base, không conflict) không phải lỗi: người cập nhật lúc merge. `final` mà head ≠ `test_sha` ⇒ không review: state `step: verify`, `next: DEV chạy flow @<head>`, `RESULT: in_review · verify`. Thiếu `step` mà head ≠ `test_sha` ⇒ **không review**: ❌ một mục "head @<sha> chưa chạy flow trên staging", không tăng `review_round`, dừng.
 - `pull_request_read method=get_status`: CI của PR đỏ do code ⇒ ❌; đang chạy ⇒ không chờ.
-- **Mọi** verdict `[AF:SA]` trước đó (bản cũ: `[AF:REVIEW]`), chỉ của tác giả tin được — mục đánh số phải được xử lý. PR body: Lệch thiết kế, bảng AC, Test tự động (cả Đỏ trước), Kiểm chứng lại.
+- **Mọi** verdict `[AF:SA]` trước đó (bản cũ: `[AF:REVIEW]`) — mục đánh số phải được xử lý. PR body: Lệch thiết kế, bảng AC, Test tự động (cả Đỏ trước), Kiểm chứng lại.
 
 ```bash
 git fetch -q origin <base> <branch>
@@ -67,14 +67,14 @@ Từ mốc đó nhánh có merge `origin/<base>` ⇒ không phán phần base: `
 
 Mỗi mục: một dòng, đánh số, `file:line`, **vấn đề**, **vì sao**, **hướng tốt hơn**, không viết code thay DEV.
 
-**Verdict**: `pull_request_review_write method=create event=COMMENT` (không bao giờ APPROVE/REQUEST_CHANGES — cùng identity với tác giả PR), dòng đầu `[AF:SA] ✅ code @<head sha>` (`code`), `[AF:SA] ✅ @<head sha>` (chốt) hoặc `[AF:SA] ❌ @<head sha>`; mirror ngắn lên issue (dòng đầu giống hệt + link review).
+**Verdict**: `pull_request_review_write method=create event=COMMENT` (không bao giờ APPROVE/REQUEST_CHANGES — cùng identity với tác giả PR), dòng đầu `[AF:SA] ✅ code @<head sha>` (`code`), `[AF:SA] ✅ @<head sha>` (chốt) hoặc `[AF:SA] ❌ @<head sha>`; mirror ngắn lên issue (dòng đầu giống hệt + link review) — cùng mọi ghi của nhánh dưới: một `transition`.
 
 **❌** — `review_round += 1` (trừ ❌ chỉ vì sync base hay head chưa test). State (chỉ sửa) `stage: in_progress`, `review_sha: <head sha>`, `review_round`, `next: DEV sửa mục 1..k của review @<sha>`; gắn `changes_requested`; Status → `in_progress`. `review_round > run.max_review_rounds` ⇒ đồng thời escalate (protocol §7). Journal `review_fail` khi DEV lẽ ra tự bắt được. `RESULT: in_progress · ok` (escalate: `· escalated`).
 
-**✅ code** — không còn mục nào: review ghi đã soát gì. State (chỉ sửa) `approved: <head sha>`, `review_sha: <head sha>`, `review_round: 0`, `step: verify`, `next: DEV deploy + chạy flow trên staging`; Status giữ `in_review`. `RESULT: in_review · verify`.
+**✅ code** — không còn mục nào: review ghi đã soát gì. State (chỉ sửa) `approved: <head sha>`, `review_sha: <head sha>`, `review_round: 0`, `step: verify`, `next: DEV đọc kết quả flow trên staging`; Status giữ `in_review`. `RESULT: in_review · verify`.
 
 **✅ chốt** (`final`, thiếu `step`) — chỉ khi không còn mục nào. Review ghi cho người merge: đã soát gì (AC, file rủi ro, flow), rủi ro còn lại, Ngoài phạm vi / đề xuất. State (chỉ sửa) `approved`, `review_sha: <head sha>`, `review_round: 0`; gỡ `changes_requested`, `qc_failed`. Rồi theo mục "QC tay" của PR:
 - **Có mục (có nội dung) chưa tick** ⇒ state `stage: in_qc`, `next: QC người test mục QC tay của PR #<m>`; mirror issue thêm link mục QC tay + `@<people.qc>` + "Pass: tick hết rồi kéo card sang **<board.status.ready_to_merge>**. Fail: gắn `<labels.qc_failed>` + comment lỗi."; gắn `qc_manual`; Status → `in_qc`; `agentflow-notify qc_manual …`. `RESULT: in_qc · waiting_human`.
-- **Không có** ⇒ state `stage: ready_to_merge`, `qc_round: 0`; tick checkbox AC trong PR body; **`update_pull_request draft=false`**; Status → `ready_to_merge`; mention `people.reviewers`, `agentflow-notify ready_to_merge …`. `RESULT: ready_to_merge · ok`.
+- **Không có** ⇒ state `stage: ready_to_merge`, `qc_round: 0`; tick checkbox AC trong PR body; **`--draft false`**; Status → `ready_to_merge`; mention `people.reviewers`, `agentflow-notify ready_to_merge …`. `RESULT: ready_to_merge · ok`.
 
 Kết thúc bằng khối `RESULT` (protocol §13). **Không** merge.

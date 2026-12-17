@@ -74,6 +74,14 @@ import afconfig  # noqa: E402
 # 3.15 also standardises a ticket's AC so an agent can finish it without guessing, and drops measurement from /task:
 # ~1.4k to the command (session only), ~0.3k to sa.md (DoR runs `agentflow-board ac-lint`, its warnings are ambiguities),
 # ~0.1k to clarify.md. The counting (vague words, states, one behaviour a line) is tested code, not prompt.
+# 3.15 also halves the wall time a ticket waits on tools (measured on 13 foxygym tickets: flows + pipeline waits were 47% of
+# the agent's wall, 41% in `agentflow-e2e wait` alone): DEV starts deploy + flows detached when it hands the code to review,
+# one maestro call per device and two devices, the runner waits on the pipeline, the orchestrator closes an unchanged head
+# (`agentflow-board finalize`) and gives small designs effort high. Pipeline waiting, sharding and closing are tested code,
+# so dev.md shrank ~0.35k; ~0.1k each to protocol, automation, dispatch (orchestrator only), budgets unchanged.
+# 3.15 also gives each agent step one read and one write (`agentflow-board context`, `transition`): protocol §3–§6 point
+# to the commands (−0.2k), sa.md/dev.md/dispatch name them instead of MCP calls; dev.md gains the self-review list SA's
+# ❌ rounds kept finding (+0.45k) — 15 ❌ + 12 reworks were 20% of the measured tokens, one avoided round pays for it.
 BUDGETS = {
     "agents/sa.md": 12750, "agents/dev.md": 15400,
     "references/protocol.md": 15000, "references/dispatch.md": 11650, "references/design.md": 2600, "references/automation.md": 7850,
@@ -395,11 +403,11 @@ class StateMachine(unittest.TestCase):
         ("references/protocol.md", r"Status write — cuối cùng, commit point", "Status ghi cuối cùng"),
         ("references/dispatch.md", r"\*done\*: Status → `done`", "PR đã merge thì ticket tới done"),
         ("references/dispatch.md", r"\*qc-manual-pass\*:.*`update_pull_request draft=false`", "QC người pass thì undraft"),
-        ("references/dispatch.md", r"\*feedback\*:.*`update_pull_request draft=true`", "feedback đưa PR về draft"),
+        ("references/dispatch.md", r"\*feedback\*:.*`--draft true`", "feedback đưa PR về draft"),
         ("references/protocol.md", r"`review_round > run.max_review_rounds`.*\*\*escalate\*\*", "hết lượt review thì escalate"),
         ("references/protocol.md", r"round đã tính, không tăng lần nữa", "chạy lại sau crash không tăng round"),
         ("references/protocol.md", r"`author_association`.*untrusted", "không tin comment của người ngoài"),
-        ("references/protocol.md", r"perPage=100", "phân trang comment"),
+        ("references/protocol.md", r"`agentflow-board context <REPO> --issue <n>` một lần đầu lượt", "đọc ticket một lần, phân trang trong lệnh"),
         ("references/protocol.md", r"không bao giờ merge staging vào nhánh ticket", "staging không chảy ngược vào PR"),
         ("agents/sa.md", r"gỡ `changes_requested`, `qc_failed`", "SA ✅ gỡ label rework, kể cả của QC người"),
         ("agents/dev.md", r"\*\*`draft=true`\*\*", "PR luôn draft"),
@@ -407,7 +415,7 @@ class StateMachine(unittest.TestCase):
         ("skills/do/SKILL.md", r"áp bảng dispatch §3", "/do đi qua cùng bảng hành động"),
         ("references/dispatch.md", r"agentflow-board feedback <owner/repo> --summary", "hàng đợi soát góp ý trên PR"),
         ("references/dispatch.md", r"`in_qc` · `in_review` \| `A` \+ `pending` > 0 \| SYS \*feedback\*", "góp ý ở In Review / In QC cũng về DEV"),
-        ("agents/dev.md", r"agentflow-board feedback <REPO> --issue <n>", "DEV đọc góp ý ở mọi MODE"),
+        ("agents/dev.md", r"`agentflow-board context <REPO> --issue <n>`.*góp ý của người: `pending`", "DEV đọc góp ý ở mọi MODE"),
         ("agents/dev.md", r"Mọi thread `pending`: `add_reply_to_pull_request_comment`", "mọi thread chờ đều được trả lời, không thì quay vòng"),
         ("agents/dev.md", r"`fb` \(của feedback", "DEV ghi fb sau khi xử lý"),
         ("agents/dev.md", r"agentflow-style origin/<base>`", "DEV soát biểu thức bị bẻ dòng"),
@@ -456,11 +464,11 @@ class StateMachine(unittest.TestCase):
         ("agents/sa.md", r"unit/mock test mới mà `CLAUDE.md` không bắt buộc", "plugin không viết mock test"),
         ("agents/sa.md", r"\*\*Có mục \(có nội dung\) chưa tick\*\* ⇒ state `stage: in_qc`", "còn QC tay thì chờ QC người"),
         ("agents/sa.md", r"gắn `qc_manual`; Status → `in_qc`", "SA gắn qc_manual khi giao QC người"),
-        ("agents/sa.md", r"\*\*Không có\*\* ⇒ state `stage: ready_to_merge`.*\*\*`update_pull_request draft=false`\*\*", "không có QC tay thì SA undraft"),
+        ("agents/sa.md", r"\*\*Không có\*\* ⇒ state `stage: ready_to_merge`.*\*\*`--draft false`\*\*", "không có QC tay thì SA undraft"),
         ("agents/dev.md", r"\|\| \{ echo MERGE_CONFLICT", "conflict dừng khối deploy"),
         ("agents/dev.md", r"Không bao giờ merge staging vào nhánh ticket", "DEV không đưa code ticket khác vào PR"),
-        ("agents/dev.md", r"--wait 2\.5", "chờ pipeline dưới 180 giây, vẫn trong TTL của prompt cache"),
-        ("agents/dev.md", r"--wait 2\.5` \(không chờ bản build QC\)", "không chờ release mobile của bản QC"),
+        ("agents/dev.md", r"Runner chờ pipeline, build app, chạy flow; lượt code giao review ngay", "agent không poll pipeline: runner nền chờ (người dùng chọn 2026-12-12)"),
+        ("references/automation.md", r"không chờ release mobile", "không chờ release mobile của bản QC"),
         ("agents/dev.md", r'merge --no-ff --no-edit -m "af: deploy <branch> \[skip ci\]"', "push staging không tự chạy CI"),
         ("agents/dev.md", r"không bật ô build app \(flow mobile dùng bản build trên máy, QC người: `qc_release`", "flow của DEV không chờ build app trên CI"),
         ("agents/dev.md", r"Ô `wipe` \(kèm `--issue <n>`\).*exit 5.*dispatch không wipe", "wipe bị từ chối thì không xoá dữ liệu người khác"),
@@ -476,9 +484,11 @@ class StateMachine(unittest.TestCase):
         ("agents/sa.md", r"\*\*Regression\*\* — flow có sẵn DEV chạy lại.*≤ `run.max_regression`", "SA chốt flow regression có trần"),
         ("agents/sa.md", r"`only: web` \(chỉ chạm backend\) ⇒ chỉ flow web", "diff chỉ chạm backend thì regression chỉ trên web"),
         ("references/automation.md", r"đúng mục \*\*Regression\*\* của `\[AF:SA\] design`", "DEV chạy đúng danh sách SA chốt"),
-        ("references/automation.md", r"head cuối chạy thêm `--repeat 2`", "flow mới chạy 1 lần khi sửa, thêm 2 lần ở head cuối"),
+        ("references/automation.md", r"Flow mới chạy 1 lần khi viết/sửa\. Lượt nền ở head giao đi: flow của ticket `--repeat-own 2`", "flow mới chạy 1 lần khi sửa, thêm lần lặp ở head giao đi"),
         ("agents/sa.md", r"\*\*✅ code\*\*.*`RESULT: in_review · verify`", "phần chạy flow ở context mới"),
-        ("references/dispatch.md", r"RESULT `verify`.*spawn ngay DEV `MODE=verify`", "orchestrator nối lượt verify"),
+        ("references/dispatch.md", r"RESULT `verify` \(SA ✅ code\), dòng §3 DEV `MODE=verify` → như `deploying`", "lượt verify chỉ spawn khi flow nền xong (người dùng chọn 2026-12-12)"),
+        ("references/dispatch.md", r"`agentflow-board finalize <owner/repo> --issue <n>`.*exit 4/lỗi ⇒ SA", "head không đổi từ ✅ code thì tự chốt, còn lại SA (người dùng chọn 2026-12-12)"),
+        ("references/dispatch.md", r"SA ❌ → `agentflow-e2e stop --issue <n>`", "SA ❌ dừng flow nền, trả thiết bị"),
         ("references/protocol.md", r"`verify` = SA ✅ code, cần lượt DEV verify", "RESULT verify có nghĩa"),
         ("references/automation.md", r"không chờ release mobile", "mobile test bằng build local trỏ staging"),
         ("references/automation.md", r"Chỉ mở ảnh \(Read\) khi flow fail, cộng \*\*một\*\* ảnh cuối mỗi AC UI", "xem ảnh tiết kiệm token"),
@@ -559,13 +569,13 @@ class StateMachine(unittest.TestCase):
         ("agents/dev.md", r"agentflow-board dispatch <REPO>`.*tự bỏ qua.*`agentflow-board workflows <REPO>`.*`--on <ô>`", "DEV đọc ô của workflow rồi tự quyết theo task"),
         ("agents/dev.md", r"`qc_release: <ô \| —>` \(`automation.md` §Kiểm chứng lại\)", "DEV quyết bản cài cho QC tay"),
         # 3.12: deploy only what staging lacks, app for a person's QC only when an item needs the app, never the whole suite
-        ("agents/dev.md", r"khối §7 \(không có gì phải build ⇒ không deploy\)", "vòng sửa không deploy lại khi chỉ đổi flow, app, doc"),
+        ("agents/dev.md", r"Khởi chạy đủ bộ ở head mới \(không có gì phải build ⇒ không deploy\)", "vòng sửa không deploy lại khi chỉ đổi flow, app, doc"),
         ("references/automation.md", r"\*\*Bản cài cho QC\*\*.*thiết bị thật.*chỉ nền tảng đó\. Còn lại `—`", "bản app cho QC chỉ khi có mục phải làm trên app"),
         ("references/automation.md", r"ghi nơi test: web · app `<nền tảng>`", "case tay ghi nơi test"),
         ("agents/sa.md", r"\*\*Dữ liệu staging\*\*: giữ, hoặc wipe", "SA chốt có xoá dữ liệu staging không"),
         ("agents/sa.md", r"`qc_release` lệch mục QC tay", "SA soát bản cài QC DEV chọn"),
         ("agents/dev.md", r"`stalled` ⇒ `\[AF:DEV\] blocked`", "dispatch không chạy gì thì báo người, không chờ mãi"),
-        ("agents/dev.md", r"\*\*Chờ deploy\*\* khi state `deploy_wait` ≠ `false`", "lượt verify không chờ pipeline không có"),
+        ("agents/dev.md", r"`deploy_wait` ≠ `false` \(kể cả khi merge `Already up to date`\) ⇒ `--after-deploy", "lượt verify không chờ pipeline không có"),
         ("agents/sa.md", r"nhóm: `group: <sub gộp>`", "SA chốt tập sub của nhóm"),
         ("agents/sa.md", r"DoR, Size xét từng sub", "nhóm lớn vẫn qua DoR theo từng sub"),
         ("skills/task/SKILL.md", r"chỉ Ready khi PO chọn làm chung một PR", "cha chỉ vào pipeline khi PO chốt làm chung"),
@@ -579,13 +589,14 @@ class StateMachine(unittest.TestCase):
         ("agents/sa.md", r"`Lượt 1\.\.k-1` chỉ code, theo sub.*`Lượt k: Automation`", "SA chia lượt nhóm: code theo sub, automation cuối"),
         ("agents/dev.md", r"lượt code chỉ code \+ gắn id.*lượt `Automation` viết flow mọi TC của cả nhóm", "DEV không viết flow ở lượt code của nhóm"),
         # 3.13 (người dùng chọn 2026-11-26/27): SA review code trước staging, cổng chất lượng, DEV chia lượt, orchestrator chờ pipeline
-        ("agents/dev.md", r"§1–§6 rồi §8 giao review code, \*\*không\*\* deploy", "review code trước staging: ❌ không tốn deploy + verify"),
+        ("agents/dev.md", r"§1–§6, §7 \*\*Khởi chạy\*\*, §8 giao review code — không chờ flow", "deploy + flow nền song song SA review code (người dùng chọn 2026-12-12)"),
         ("agents/dev.md", r"\*\*Giao review code\*\*.*`step: code`", "DEV giao SA review code"),
         ("agents/sa.md", r"`final` mà head ≠ `test_sha` ⇒ không review: state `step: verify`", "SA không chốt head chưa chạy flow, không tính round"),
         ("agents/sa.md", r"Review lại và `final`: chỉ diff mới", "chốt chỉ soát phần đổi sau ✅ code"),
         ("references/dispatch.md", r"`in_review` \| `A` \+ state `step: verify`.*DEV `MODE=verify`", "verify chạy ở In Review sau ✅ code"),
         ("references/dispatch.md", r"DEV verify giữ `in_review`: state phải có `step: final`", "no-progress guard không chặn nhầm DEV verify"),
-        ("references/dispatch.md", r'effort=<"high" khi SA MODE=review', "SA review lại chỉ phần đổi ở effort high (người dùng chọn)"),
+        ("references/dispatch.md", r'effort=<"high" khi SA review mà `step: final`/`review_round` > 0', "SA review lại chỉ phần đổi ở effort high (người dùng chọn)"),
+        ("references/dispatch.md", r"SA design ticket nhỏ \(Size dưới 2 mức lớn nhất, ≤ 1 `labels\.platform`, không GROUP, không đụng auth", "SA thiết kế effort theo độ khó (người dùng chọn 2026-12-12)"),
         ("agents/dev.md", r"\*\*Đỏ trước\*\*.*`agentflow-e2e run --baseline`", "flow mới phải fail trên bản chưa có thay đổi"),
         ("references/automation.md", r"\*\*Đỏ trước\*\*.*`skipped`", "đỏ trước tự bỏ qua khi bản đó đã có thay đổi"),
         ("agents/dev.md", r"`agentflow-board precheck <REPO> --issue <n> --pr <m>` phải exit 0", "cổng máy móc trước review"),
@@ -595,7 +606,7 @@ class StateMachine(unittest.TestCase):
         ("agents/dev.md", r"`RESULT: in_progress · continue`", "DEV dừng sau mỗi lượt, context mới cho lượt kế"),
         ("references/dispatch.md", r"RESULT `continue`.*spawn ngay DEV `MODE=resume`", "orchestrator nối lượt kế"),
         ("agents/dev.md", r"`RESULT: in_review · deploying`", "DEV không ngồi chờ pipeline khi không build trên máy"),
-        ("references/dispatch.md", r"\*\*danh sách chờ deploy\*\*.*lấy slot kế trước ticket khác", "orchestrator chờ pipeline, ticket deploy xong được ưu tiên"),
+        ("references/dispatch.md", r"\*\*danh sách chờ flow\*\*.*lấy slot kế trước ticket khác", "orchestrator chờ flow nền, ticket có kết quả được ưu tiên"),
         ("agents/dev.md", r"Bỏ khối dưới khi state `deploy_sha` đã chứa head PR", "verify gọi lại sau deploying không deploy lại"),
     ]
 
