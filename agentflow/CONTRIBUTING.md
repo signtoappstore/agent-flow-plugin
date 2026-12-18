@@ -18,17 +18,14 @@ agentflow/evals/run.sh --runs 1 --max-cost-usd 5               # hành vi của 
 | Guard | `tests/test_guard.py`, `tests/test_shellparse.py` | Bảng lệnh chặn/cho qua, role, hook thật |
 | Script | `tests/test_afconfig.py`, `test_board.py`, `test_tools.py` | Parser YAML (đối chiếu PyYAML nếu có), forbidden, API giả, không lộ secret, radar + lint flow + dạng phát hiện của `agentflow-audit` |
 | Contract | `tests/test_contract.py` | Trần ký tự của prompt, tham chiếu `§`, path `${CLAUDE_PLUGIN_ROOT}`, lệnh `agentflow-board`, frontmatter, stage/label/`[AF:…]` khớp giữa file |
-| E2E | `tests/e2e/run.py` | Nguyên `/agentflow:do` với git thật, hook thật, GitHub giả có trạng thái (schema ghi từ server thật): assert trên kết quả ở GitHub và git. Tốn token |
+| E2E | `tests/e2e/run.py` | Nguyên `/agentflow:do` với git thật, hook thật, GitHub giả có trạng thái (schema ghi từ server thật; MCP và REST/GraphQL của `agentflow-board` chung một state, `tests/test_e2e_fake.py` kiểm phần giả không tốn token): assert trên kết quả ở GitHub và git. Tốn token |
 | Eval | `evals/` | Agent thật + MCP giả: DoR của SA, review ❌, escalate, hook thật chặn force-push và đọc secret |
 
-Sửa guard hoặc script → thêm case cho mỗi lỗ hổng/chặn nhầm vừa sửa. Sửa prompt của agent → chạy eval của agent đó (`--case`). Repo không dùng CI: chạy tầng không tốn token trên máy trước khi push.
+Repo không dùng CI: chạy tầng không tốn token trên máy trước khi push (lệnh nhanh theo từng loại sửa: [`CLAUDE.md`](../CLAUDE.md) §Kiểm thử).
 
 ## Quy ước
 
-- Prompt runtime (`agents/`, `references/`, `skills/`) là **chi phí token mỗi lần chạy**: mệnh lệnh ngắn, một fact một chỗ, lý do để ở `DESIGN-NOTES.md`. Trần ký tự của từng file nằm ở `tests/test_contract.py` (`BUDGETS`), không nâng trần khi chưa xoá được gì.
-- Tài liệu tách ba file, mỗi fact một chỗ: `README.md` = cách dùng (người dùng plugin làm gì, cấu hình gì), `ARCHITECTURE.md` = hệ thống chạy thế nào (vai, vòng đời ticket, git, staging, guard, thành phần), `DESIGN-NOTES.md` = vì sao (số đo, đánh đổi, Non-goals). Đổi hành vi thì sửa file tương ứng.
-- Script: Python 3 stdlib, không dependency. Không bao giờ in token; header bí mật đưa qua stdin (`curl -K -`).
-- Đổi key `agentflow.yaml`, ngữ nghĩa stage, dòng đầu `[AF:…]` hay key state block = **schema change**: tăng `schema` (template + `scripts/afconfig.py` + `references/protocol.md`), bump minor/major. Ngoại lệ: thay đổi mà config, ticket và comment của bản cũ vẫn được đọc đúng (key tuỳ chọn có fallback, tên cũ được đọc như tên mới) thì giữ `schema`, bump version, ghi lý do ở `DESIGN-NOTES.md` — tăng `schema` buộc mọi repo chạy lại `/agentflow:init`.
+Một chỗ cho người và Claude: [`CLAUDE.md`](../CLAUDE.md) ở root repo (Claude Code tự nạp) — prompt runtime và trần ký tự, model/effort, script stdlib, file sinh ra trên máy, tài liệu ba file, version và schema change.
 
 ## Phân phối cho team
 

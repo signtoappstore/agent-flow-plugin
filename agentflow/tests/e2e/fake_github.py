@@ -4,6 +4,8 @@ harness can read what the agents did; every call is logged there with its time. 
 GitHub. The seeded ticket (#42) lives at the top level of the state; more tickets (scenario multi) in state["more"], each
 {issue, status, status_history, pr}. Calls go to the ticket their issue number, PR number or item id names."""
 
+import contextlib
+import fcntl
 import json
 import os
 import re
@@ -23,11 +25,30 @@ def load():
         return json.load(fh)
 
 
-def save(state):
-    tmp = STATE + ".tmp"
+def save(state, path=None):
+    path = path or STATE
+    tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(state, fh, ensure_ascii=False, indent=1)
-    os.replace(tmp, STATE)
+    os.replace(tmp, path)
+
+
+@contextlib.contextmanager
+def locked(path=None):
+    """Load → change → save under one lock: the MCP server and agentflow-board's REST/GraphQL writes share the state."""
+    path = path or STATE
+    with open(path + ".lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        with open(path, encoding="utf-8") as fh:
+            state = json.load(fh)
+        yield state
+        save(state, path)
+
+
+def record(st, name, args):
+    """A write: logged as the MCP call it stands for (the harness reads one log), then applied."""
+    st["calls"].append({"tool": name, "args": args, "at": round(time.time(), 1)})
+    return call(name, args, st)
 
 
 def head_sha(branch):
@@ -188,16 +209,37 @@ def _gql_comment(c):
             "body": c.get("body", ""), "createdAt": c.get("created_at", "2026-10-31T00:00:00Z")}
 
 
+STATUSES = ("Backlog", "Ready", "In Progress", "In Review", "In QC", "Ready to Merge", "Done")
+
+
 def graphql(query, root, variables=None):
-    """The queries of `agentflow-board feedback` and `group`, answered from the same state the MCP side writes."""
+    """agentflow-board's queries and writes (context, transition, sys, feedback, group), on the state the MCP side uses.
+    A mutation changes the state: callers hold locked()."""
     variables = variables or {}
-    if "fragment G on Issue" in query:  # agentflow-board group / group-sync: the seeded tickets have no parent and no sub-issue
+    if "updateProjectV2ItemFieldValue" in query:
+        name = str(variables.get("o", "")).replace("O_", "", 1)
+        record(root, "projects_write", {"method": "update_project_item", "item_id": variables.get("i"), "updated_field": {"name": "Status", "value": name}})
+        return {"updateProjectV2ItemFieldValue": {"projectV2Item": {"id": variables.get("i")}}}
+    for name, draft in (("convertPullRequestToDraft", True), ("markPullRequestReadyForReview", False)):
+        if name in query:
+            record(root, "update_pull_request", {"pullNumber": num(variables.get("id")), "draft": draft})
+            return {name: {"pullRequest": {"isDraft": draft}}}
+    if "addProjectV2ItemById" in query:
+        return {"addProjectV2ItemById": {"item": {"id": "PVTI_%d" % num(variables.get("c"))}}}
+    if "shortDescription" in query:  # get_project: the board of the e2e agentflow.yaml
+        options = [{"id": "O_" + s, "name": s, "color": "GRAY", "description": ""} for s in STATUSES]
+        return {"organization": {"projectV2": {
+            "id": "PVT_1", "title": "E2E", "url": "https://github.com/orgs/acme/projects/3", "shortDescription": "", "closed": False,
+            "items": {"totalCount": len(tickets(root))}, "repositories": {"nodes": [{"nameWithOwner": "acme/app"}]}, "views": {"nodes": []},
+            "fields": {"nodes": [{"__typename": "ProjectV2SingleSelectField", "id": "F_STATUS", "name": "Status", "dataType": "SINGLE_SELECT", "options": options}]}}}}
+    if "fragment G on Issue" in query:  # the seeded tickets have no parent and no sub-issue
         nodes = {}
         for n in map(int, re.findall(r"i(\d+): issue\(number:", query)):
             t = ticket(root, issue=n)
-            nodes["i%d" % n] = {"id": "I_%d" % n, "number": n, "state": "OPEN", "body": t["issue"]["body"],
+            item = {"id": "PVTI_%d" % n, "project": {"id": "PVT_1", "number": 3, "owner": {"login": "acme"}}, "status": {"name": t["status"]}}
+            nodes["i%d" % n] = {"id": "I_%d" % n, "number": n, "title": t["issue"]["title"], "state": t["issue"]["state"].upper(), "body": t["issue"]["body"],
                                 "labels": {"nodes": [{"name": x["name"] if isinstance(x, dict) else x} for x in t["issue"].get("labels", [])]},
-                                "subIssues": {"nodes": []}, "projectItems": {"nodes": []}, "parent": None}
+                                "subIssues": {"nodes": []}, "projectItems": {"nodes": [item]}, "parent": None}
         return {"repository": nodes}
     st = ticket(root, issue=variables.get("n"), pr=variables.get("m"))
     pr = st.get("pr")
@@ -233,13 +275,11 @@ def main():
             result = {"tools": [{"name": t, "description": "GitHub: " + t, "inputSchema": schema} for t, schema in TOOLS.items()]}
         elif msg["method"] == "tools/call":
             name, args = msg["params"]["name"], msg["params"].get("arguments") or {}
-            st = load()
-            st["calls"].append({"tool": name, "args": args, "at": round(time.time(), 1)})
-            try:
-                text, error = json.dumps(call(name, args, st), ensure_ascii=False), False
-            except (ValueError, AttributeError, KeyError, TypeError) as exc:  # the agent must see it, not a dead connection
-                text, error = "%s: %s" % (type(exc).__name__, exc), True
-            save(st)
+            with locked() as st:
+                try:
+                    text, error = json.dumps(record(st, name, args), ensure_ascii=False), False
+                except (ValueError, AttributeError, KeyError, TypeError) as exc:  # the agent must see it, not a dead connection
+                    text, error = "%s: %s" % (type(exc).__name__, exc), True
             result = {"content": [{"type": "text", "text": text}], "isError": error}
         print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}), flush=True)
 

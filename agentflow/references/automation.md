@@ -1,6 +1,6 @@
 # Automation test — SA lập test case, DEV viết flow và chạy trên staging
 
-Luật của repo thắng file này: `CLAUDE.md` của surface, test có sẵn trong `e2e_dir` (đặt tên, selector, subflow), project skill về test. Đọc vài flow có sẵn trước khi viết.
+Luật repo thắng file này: `CLAUDE.md` của surface, test có sẵn trong `e2e_dir` (đặt tên, selector, subflow), project skill về test. Đọc vài flow có sẵn trước khi viết.
 
 ## Test case
 
@@ -21,7 +21,7 @@ Viết từ AC, user flow, design và rủi ro — không từ code. Mỗi AC:
 
 - Mỗi case `e2e` ⇒ một flow trong `<surface>/<e2e_dir>`, tên có số issue + TC (vd `af-42-tc2-export-csv.yaml`), `tags: [af-<n>]`. Đi trọn luồng từ điểm vào thật (màn trước, deep link).
 - Case `api` ⇒ test chạy lại được trong `e2e_dir` (framework của repo; Maestro: `runScript` dùng `http`, kiểm bằng `assertTrue`): status + body + side effect. Surface không có `e2e_dir` ⇒ `curl` vào `staging.url`, ghi lệnh + kết quả vào PR, thêm vào "Đề xuất kiểm chứng thêm".
-- Assert điều người dùng thấy (nội dung, thông báo, trạng thái nút, màn kế tiếp).
+- Assert điều người dùng thấy (nội dung, thông báo, trạng thái nút, màn kế).
 - Độc lập, chạy lại được: dữ liệu tự tạo tiền tố `af-<n>-`, không phụ thuộc thứ tự flow hay dữ liệu người khác trên staging; dọn dữ liệu tự tạo, không thao tác hàng loạt.
 - Không chờ cố định: `extendedWaitUntil` (`visible:` + `timeout`), `assertVisible` / `assertNotVisible` sau mỗi hành động có kết quả; danh sách dài ⇒ `scrollUntilVisible`.
 - Dùng lại subflow, script, fixture sẵn có (`runFlow:` đăng nhập…); mới chỉ khi ≥ 2 flow dùng.
@@ -34,7 +34,7 @@ Viết từ AC, user flow, design và rủi ro — không từ code. Mỗi AC:
 - Flow mới chạy 1 lần khi viết/sửa. Lượt nền ở head giao đi: flow của ticket `--repeat-own 2`, flow có sẵn 1 lần; pass hết ở đúng head đó mới tính pass.
 - **Web**: `url: ${STAGING_URL}`, value `staging.url`. **Mobile**: `run --install` build + cài `surfaces.<key>.install` (bản trỏ server staging; `$AF_DEVICE` = udid) khi thiết bị chưa có đúng bản này. Máy đang boot (`agentflow-e2e devices`) có bộ tài khoản riêng (`staging.notes`) ⇒ `--device <udid> --shard-env <file>` mỗi máy: flow chia đều, lần lặp sang máy khác. Thiếu key ⇒ dò cách build một lần theo `CLAUDE.md`/README, journal `slow` đề xuất key. `queued` = DEV khác đang giữ thiết bị; không chờ release mobile. Không có thiết bị, `maestro` hay `staging.url` ⇒ case đó thành QC tay, không phải fail.
 - **Đỏ trước** (trước khi giao review code): `agentflow-e2e run --baseline --issue <n> --dir "$WT/<surface path>" --name <key> <flow mới/đổi>` (cờ `--maestro`, `--env-file` như dưới) chạy trên bản chưa có thay đổi — web/API: staging hiện tại; mobile: bản đang cài trên thiết bị (không build). Lệnh tự trả `skipped` + lý do khi bản đó đã có commit của ticket (rework sau khi đã deploy) hay thiết bị chưa có bản cài. `wait` như dưới; mong đợi mọi flow fail ở bước assert thay đổi.
-- **Chạy**: `agentflow-e2e run --issue <n> --dir "$WT/<surface path>" --name <key> [--install] [--device … --shard-env …] [--maestro="<cờ của surfaces.<key>.e2e>"] [--env-file <file>] <flows>` (trả ngay; mỗi surface một lượt, song song; lượt đầu thêm `--reset`), rồi `agentflow-e2e wait --issue <n>` theo protocol §9. Chỉ đọc log của flow fail.
+- **Chạy**: `agentflow-e2e run --issue <n> --dir "$WT/<surface path>" --name <key> [--install] [--device … --shard-env …] [--maestro="<cờ của surfaces.<key>.e2e>"] [--env-file <file>] <flows>` (trả ngay; mỗi surface một lượt, song song; lượt đầu thêm `--reset`), rồi `agentflow-e2e wait --issue <n>` (Bash `timeout: 170000`, gọi lại khi exit 2). Chỉ đọc log của flow fail.
 
 ## Phân định fail
 
@@ -57,7 +57,7 @@ Flow `takeScreenshot: af-<n>-tc<j>` ở state cuối mỗi case UI (ảnh ở `o
 
 ## Framework khác của repo
 
-Surface đã dùng Playwright, Cypress, Detox… trong `e2e_dir` ⇒ theo đúng framework đó với cùng nguyên tắc: chọn bằng test id (Playwright `getByTestId`), assert web-first, không `waitForTimeout`, dữ liệu riêng, nhắm `staging.url`, lặp như §Chạy (`--repeat-each`), lệnh dài theo protocol §9; Đỏ trước = chạy test mới nhắm staging trước khi deploy (staging đã có commit của ticket ⇒ bỏ qua).
+Surface đã dùng Playwright, Cypress, Detox… trong `e2e_dir` ⇒ theo đúng framework đó với cùng nguyên tắc: chọn bằng test id (Playwright `getByTestId`), assert web-first, không `waitForTimeout`, dữ liệu riêng, nhắm `staging.url`, lặp như §Chạy (`--repeat-each`), lệnh dài chờ bằng `agentflow-e2e wait --log`; Đỏ trước = chạy test mới nhắm staging trước khi deploy (staging đã có commit của ticket ⇒ bỏ qua).
 
 ## Kiểm chứng lại (mục của PR)
 

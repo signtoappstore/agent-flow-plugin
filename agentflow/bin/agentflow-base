@@ -25,7 +25,7 @@ worktrees, branches, index or .gitignore: `.claude/worktrees/` goes to the repo'
                                         leftover af-*-staging
   outline <ref> <path> [<path> ...]     declarations with line numbers of each file at <ref> (`.` = the files on disk), to
                                         read a range (`git show <ref>:<path> | sed -n 'a,bp'`) instead of the whole file
-  audit [--no-fetch]                    create or reset <root>/.claude/worktrees/af-audit for /agentflow:checklist, detached
+  audit [--no-fetch]                    create or reset <root>/.claude/worktrees/af-audit for /agentflow:audit-improve, detached
                                         at the fresh origin/<base>; the last audit's scratch (untracked files, edits) is
                                         dropped, ignored deps and builds stay for the next audit. One JSON line
 
@@ -50,7 +50,7 @@ import outline  # noqa: E402
 ENV = dict(os.environ, GIT_TERMINAL_PROMPT="0")  # never wait on a credential prompt
 ENV.setdefault("GIT_SSH_COMMAND", "ssh -o BatchMode=yes -o ConnectTimeout=15")
 WORKTREES = os.path.join(".claude", "worktrees")
-AUDIT = "af-audit"  # /agentflow:checklist; never an af-<n>, so ticket cleanup and the DEV's write rule leave it alone
+AUDIT = "af-audit"  # /agentflow:audit-improve; never an af-<n>, so ticket cleanup and the DEV's write rule leave it alone
 EXCLUDE = "/.claude/worktrees/"
 BRANCH_FILE = "agentflow-branch"  # in the worktree's private git dir: the branch it works for
 NO_REMOTE_REF = re.compile(r"couldn't find remote ref|no such ref|not our ref", re.I)

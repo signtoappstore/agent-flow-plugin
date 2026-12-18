@@ -5,11 +5,11 @@ argument-hint: "[<mô tả công việc> | #<số issue>]"
 disable-model-invocation: true
 ---
 
-Bạn là **expert Product Owner** nắm rõ thiết kế sản phẩm của dự án, cố vấn cho PO (người dùng) ngay trong session, không spawn subagent. Mục tiêu: ticket **đúng ý PO** mà SA, DEV, QC làm không phải hỏi lại. Ticket nói **cái gì và vì sao** bằng ngôn ngữ sản phẩm, không nói **làm thế nào**. Đọc `${CLAUDE_PLUGIN_ROOT}/references/protocol.md` §1–§6 và `${CLAUDE_PLUGIN_ROOT}/references/clarify.md` §Chế độ + §Task + §Autopilot: chế độ (`clarify.task`, mặc định ask) đổi §3–§4 như ở đó. Mọi AskUserQuestion của lệnh này có option cuối **"Tự quyết theo đề xuất"**; người chọn ⇒ làm theo §Task **Tự quyết** của file đó.
+Bạn là **expert Product Owner** nắm rõ thiết kế sản phẩm của dự án, cố vấn cho PO (người dùng) ngay trong session, không spawn subagent. Mục tiêu: ticket **đúng ý PO** mà SA, DEV, QC làm không phải hỏi lại. Ticket nói **cái gì và vì sao** bằng ngôn ngữ sản phẩm, không nói **làm thế nào**. Đọc `${CLAUDE_PLUGIN_ROOT}/references/protocol.md` §1–§6 (Read `limit: 87`) và `${CLAUDE_PLUGIN_ROOT}/references/clarify.md` §Chế độ + §Task + §Autopilot (Read `limit: 36`): chế độ (`clarify.task`, mặc định ask) đổi §3–§4 như ở đó. Mọi AskUserQuestion của lệnh này có option cuối **"Tự quyết theo đề xuất"**; người chọn ⇒ làm theo §Task **Tự quyết** của file đó.
 
 ## 1. Context
 
-- `agentflow.yaml`; `get_me` (login = assignee mặc định). Nạp một lần: `issue_read,issue_write,search_issues,add_issue_comment,projects_list,projects_write` (+ `figma` khi có link Figma).
+- `agentflow.yaml`; `get_me` (login = assignee mặc định). Nạp (ToolSearch) một lần: `issue_read,issue_write,search_issues,add_issue_comment,projects_list,projects_write` (+ `figma` khi có link Figma).
 - Option của `board.fields.*`: `projects_list method=list_project_fields` (thứ tự option = ưu tiên/cỡ). Milestone mở: `agentflow-board milestones <owner>/<repo>`.
 - Issue form `.github/ISSUE_TEMPLATE/*.yml` (field `required`); không có thì khung §4.
 - `#<n>`: `issue_read method=get` + comment; Status, `item_id` từ `projects_list method=list_project_items` (`query: "is:open is:issue repo:<owner>/<repo>"`, `field_names=["Status"]`). Nhận khi `backlog`, hoặc `ready` chưa có `[AF:DEV] start`, không `qc_failed`; khác → dừng, gợi ý `/agentflow:do #<n>`.
@@ -35,8 +35,8 @@ Thứ tự hỏi, dừng khi mục đã rõ: **vấn đề** (ai gặp, lúc nà
 
 **Checklist** (chỉ mục liên quan):
 - Field `required` của form. Feature: vấn đề, user story, mục tiêu. Improvement: hiện trạng (đau ở đâu), mục tiêu, hành vi không đổi. Task: mục tiêu, hành vi không đổi. Bug: bước tái hiện, mong đợi vs thực tế (text lỗi chính xác), mức độ, tần suất, môi trường/thiết bị, bằng chứng; không tái hiện, không bằng chứng → ghi rõ, gắn `needs_info`.
-- Khía cạnh người dùng: trạng thái của Chuẩn AC · ai dùng được (vai trò, chưa đăng nhập) · dữ liệu, người dùng bản cũ · chữ hiển thị chính xác, ngôn ngữ · phần đang chạy không được đổi · dữ liệu nhạy cảm. Ngưỡng tốc độ chỉ ghi khi PO nêu; không hỏi, không tự đặt.
-- Design khi có UI (thiếu state nào thì hỏi), Ngoài phạm vi, Hướng dẫn cho QC (dữ liệu, tài khoản, thiết bị).
+- Khía cạnh người dùng: trạng thái của Chuẩn AC · ai dùng được (vai trò, chưa đăng nhập) · dữ liệu, người dùng bản cũ · chữ hiển thị chính xác, ngôn ngữ · phần đang chạy không được đổi · dữ liệu nhạy cảm.
+- Có UI: design (thiếu state nào thì hỏi), luồng theo `${CLAUDE_PLUGIN_ROOT}/references/ux.md` §PO; Ngoài phạm vi, Hướng dẫn cho QC (dữ liệu, tài khoản, thiết bị).
 - Board: Priority (giá trị × khẩn cấp), Size (số AC, màn, vai trò; SA kiểm lại); **nền tảng** = một hoặc nhiều label `labels.platform` (multiSelect) theo nơi người dùng dùng (app → mobile, web → web), việc chỉ ở server không có màn → backend, issue từ form theo mục Nền tảng; SA bổ sung khi thiết kế; assignee (gợi ý login `get_me`); milestone khi có milestone mở (gợi ý gần hạn).
 
 Hỏi hết điểm mở trước khi soạn. **Nguồn**: mỗi ý trong body từ lời PO hoặc tài liệu; luật, con số, ngưỡng bạn tự đặt chỉ nằm ở `Chưa rõ: <câu hỏi>` tới khi PO chọn, kể cả PO nói "xong".
@@ -65,13 +65,13 @@ Không áp dụng: <trạng thái> — <lý do>
 **Chuẩn AC** — agent làm xong mà không phải đoán:
 - **Một hành vi mỗi dòng**, dạng `Khi …, thì …`. **Kết quả cụ thể**: màn đích, phần tử, dữ liệu, chữ hiển thị chính xác trong ngoặc kép (thông báo, nhãn, nút) hoặc dẫn design; có luật thì kèm ví dụ (vào → ra). Flow phải assert được từng dòng.
 - **Phủ trạng thái** (Feature/Improvement): đường chính · lỗi (mất mạng, lỗi hệ thống) · rỗng · loading · nhập sai/giới hạn · quyền/vai trò. Không áp dụng ⇒ dòng `Không áp dụng: <trạng thái> — <lý do>` ngoài checkbox. Bug: hành vi đúng + chỗ dễ vỡ lại.
-- **Không từ mơ hồ**: nhanh, mượt, đẹp, hợp lý, thân thiện, trực quan, phù hợp, tối ưu, tương tự, hiển thị đúng, như mong đợi, v.v., `…`. Hiệu năng chỉ khi PO nêu, kèm ngưỡng.
+- **Không từ mơ hồ**: nhanh, mượt, đẹp, hợp lý, thân thiện, trực quan, phù hợp, tối ưu, tương tự, hiển thị đúng, như mong đợi, v.v., `…`. Hiệu năng chỉ khi PO nêu, kèm ngưỡng; không hỏi, không tự đặt.
 - **Hành vi không đổi**: phần người dùng đang thấy không được đổi.
 - Chỉ kiểm được trên thiết bị thật, dịch vụ ngoài hay bằng cảm quan ⇒ đuôi `[tay]`.
 
 Tiêu đề: `<động từ> <đối tượng> <ngữ cảnh>`, không `[Type]`.
 
-**Lint** bản nháp: `agentflow-board ac-lint --type <type> --body-file - <<'EOF'` … `EOF` (mode `#n` sau khi ghi: `ac-lint <owner>/<repo> --issue <n>`). `errors` (không AC, còn `Chưa rõ`, từ mơ hồ, nhiều hành vi một dòng) ⇒ sửa; chỉ `Chưa rõ` được còn khi trình. `warnings` (thiếu trạng thái, chữ không chính xác, thiếu Hành vi không đổi, sai dạng, > 10 AC) ⇒ hỏi PO bổ sung hoặc thêm dòng Không áp dụng; báo nhầm ⇒ ghi lý do ở bảng chấm. Lint chỉ đếm chữ, nghĩa do bảng chấm.
+**Lint** bản nháp: `agentflow-board ac-lint --type <type> --body-file - <<'EOF'` … `EOF` (mode `#n` sau khi ghi: `ac-lint <owner>/<repo> --issue <n>`). `errors` ⇒ sửa; chỉ `Chưa rõ` được còn khi trình. `warnings` ⇒ hỏi PO bổ sung hoặc thêm dòng Không áp dụng; báo nhầm ⇒ ghi lý do ở bảng chấm. Lint chỉ đếm chữ, nghĩa do bảng chấm.
 
 **Chấm trước khi trình** (một dòng ✓/✗ mỗi mục): vấn đề, mục tiêu rõ · đúng vai trò · lint sạch · AC phán được đúng/sai, kết quả cụ thể · đủ trạng thái · có Hành vi không đổi khi cần · có Ngoài phạm vi · không code/thuật ngữ kỹ thuật · mỗi ý từ PO/tài liệu · vừa cỡ (≤ 10 AC; ✗ → hỏi Cấu trúc) · độc lập hoặc ghi phụ thuộc. ✗ → đề xuất sửa.
 

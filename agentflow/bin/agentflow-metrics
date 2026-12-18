@@ -4,7 +4,7 @@
 Every agentflow subagent writes a transcript under <claude dir>/projects/<project>/<session>/subagents/. This reads the
 spawns of this repo and reports, per ticket and per role/MODE: spawns, turns, peak context, tokens, agent minutes and SA
 reviews, so a change to the plugin can be measured against the numbers before it. The main session of each /agentflow:
-command (the orchestrator of /do, /run, /audit-improve, and /task, /checklist) is counted apart, per command.
+command (the orchestrator of /do, /run, /audit-improve, and /task) is counted apart, per command.
 
   agentflow-metrics [--days N] [--issue N] [--project DIR] [--context] [--json]
 

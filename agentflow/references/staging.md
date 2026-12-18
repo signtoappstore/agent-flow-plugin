@@ -1,6 +1,6 @@
 # Staging không do ticket — DEV tự gỡ
 
-Đọc khi (dev.md §7): flow hay pipeline staging chặn ticket mà không do diff của ticket. Staging là việc của agent: gỡ, không tính vòng sửa, rồi Khởi chạy lại; ngoài tầm ⇒ `blocked` như dev.md §7. Mỗi việc một dòng ở comment `[AF:DEV] staging-fix` (gì, vì sao, bằng chứng); không đưa giá trị secret vào comment.
+Đọc khi (`dev-verify.md`): flow hay pipeline staging chặn ticket mà không do diff của ticket. Staging là việc của agent: gỡ, không tính vòng sửa, rồi Khởi chạy lại; ngoài tầm ⇒ `blocked` như dev.md §7. Mỗi việc một dòng ở comment `[AF:DEV] staging-fix` (gì, vì sao, bằng chứng); không đưa giá trị secret vào comment.
 
 - **Dữ liệu** thiếu/bẩn: tạo/dọn qua API, UI với tài khoản test hay `agentflow-board ops <REPO> <tên>` (`staging.ops`, vd `seed`); dữ liệu mới tiền tố `af-<n>-`, dữ liệu ngoài tiền tố chỉ qua ops/wipe.
 - **Sập, kẹt** (health fail, 5xx/530, không kết nối, runner offline, run đứng hàng đợi): `agentflow-board ops <REPO> --list` → `restart` rồi `health`, ≤ 2 lần mỗi lượt; run cũ chặn hàng đợi ⇒ `agentflow-board cancel <REPO>`.

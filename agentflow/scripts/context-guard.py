@@ -3,9 +3,10 @@
 reads its whole context again, so what a tool prints is paid once per request that follows it.
 
 1. A whole source file printed by one Bash command (`git show <ref>:<path>`, `cat <path>`, optionally after `cd <dir> &&`)
-   longer than FILE_CAP characters reaches the agent as its outline and first lines, with the command for a range.
+   longer than FILE_CAP characters reaches the agent as its outline and first lines, with the command for a range. The
+   plugin's own files (protocol, procedures) are instructions, not code to search: they always reach the agent whole.
 2. DEV: once the spawn's context passes `run.context_budget` (default 180k tokens, 0 = off), a note asks it to checkpoint
-   at the next step boundary (dev.md §6), again every BUDGET_STEP tokens more. Read from the spawn's own transcript.
+   at the next step boundary (dev-code.md §6), again every BUDGET_STEP tokens more. Read from the spawn's own transcript.
 
 Only agentflow subagents; anything unexpected prints nothing, so the tool result stays as it was."""
 
@@ -20,6 +21,7 @@ import afconfig  # noqa: E402
 import outline  # noqa: E402
 
 FILE_CAP = 12000  # characters, ≈ 350 lines of code
+PLUGIN_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 HEAD_LINES = 40
 BUDGET_DEFAULT = 180000
 BUDGET_STEP = 40000
@@ -44,6 +46,9 @@ def shorten(command, stdout):
     if not target or len(stdout) <= FILE_CAP:
         return None
     ref, path = target
+    if not ref and (path.startswith(("${CLAUDE_PLUGIN_ROOT}", "$CLAUDE_PLUGIN_ROOT"))
+                    or os.path.isabs(path) and os.path.realpath(path).startswith(os.path.realpath(PLUGIN_ROOT) + os.sep)):
+        return None
     lines = stdout.splitlines()
     ranged = ("git show %s:%s | sed -n 'a,bp'" % (ref, path)) if ref else ("sed -n 'a,bp' %s" % path)
     note = ("[AF:context] %s dài %d dòng (%d ký tự): thay vì cả file, đây là dàn ý + %d dòng đầu (protocol §9). "
@@ -116,7 +121,7 @@ def reminder(data):
         return None
     return ("[AF:context] Context của lượt này ~%dk token, quá ngân sách `run.context_budget` %dk: mỗi request sau đọc lại cả "
             "khối này. Làm xong bước đang dở tới ranh giới gần nhất (commit + push, check của bước xanh) rồi checkpoint theo "
-            "dev.md §6 Checkpoint context — lượt sau chạy context mới. Đang chờ flow, đang verify hay sắp giao review thì làm nốt."
+            "dev-code.md §6 Checkpoint context — lượt sau chạy context mới. Đang chờ flow, đang verify hay sắp giao review thì làm nốt."
             % (tokens // 1000, limit // 1000))
 
 

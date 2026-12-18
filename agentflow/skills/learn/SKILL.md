@@ -42,15 +42,15 @@ Gộp entry cùng gốc thành **≤ 5 bài học**, mỗi bài một dòng: `ag
 
 | Bài học về… | File |
 |---|---|
-| Code, branch, PR, rework, deploy staging | `agents/dev.md` |
-| DoR, thiết kế, review | `agents/sa.md` |
+| Code, PR, rework · đọc flow staging | `references/dev-code.md` · `dev-verify.md` (`agents/dev.md`: worktree, deploy, handoff) |
+| DoR, thiết kế · review | `references/sa-design.md` · `sa-review.md` (`agents/sa.md`: chung) |
 | Chuẩn kỹ thuật chung SA + DEV | `references/engineering.md` |
 | Rủi ro, test case, flow, element id, chạy trên staging, test tay | `references/automation.md` |
 | Stage, label, board call, state block, comment, thứ tự ghi, escalation, git, token hygiene, journal | `references/protocol.md` |
 | Hàng đợi, thứ tự, model, song song, guard, SYS transition | `references/dispatch.md` |
 | Figma | `references/design.md` |
 | Hành vi một lệnh | `skills/<lệnh>/SKILL.md` |
-| Soát của `/checklist` | `agents/audit.md`, `references/audit-*.md` |
+| Soát của `/audit-improve` | `agents/audit.md`, `references/audit-*.md` |
 | Lệnh nguy hiểm lọt qua / chặn nhầm | `scripts/guard.py`, `scripts/shellparse.py` |
 | Setup / chẩn đoán board | `bin/agentflow-board`, `skills/init/…` |
 | Vì sao thiết kế như vậy | `DESIGN-NOTES.md` |

@@ -206,12 +206,23 @@ ROLES = [  # role, want, tool, input
     ("sa", "ALLOW", "Bash", {"command": "agentflow-board group o/r --issue 42 --issue 43"}),
     (None, "ALLOW", "Bash", {"command": "agentflow-board group-sync o/r --issue 42"}),
     ("dev", "BLOCK", "Bash", {"command": "agentflow-board finalize o/r --issue 42"}),
+    ("sa", "BLOCK", "Bash", {"command": "agentflow-board sys o/r --issue 42 done"}), ("dev", "BLOCK", "Bash", {"command": "agentflow-board sys o/r --issue 42 feedback"}),
+    (None, "ALLOW", "Bash", {"command": "agentflow-board sys o/r --issue 42 qc-manual-pass"}),
     ("sa", "BLOCK", "Bash", {"command": "agentflow-board finalize o/r --issue 42"}),
     (None, "ALLOW", "Bash", {"command": "agentflow-board finalize o/r --issue 42"}),
     (None, "ALLOW", "Bash", {"command": "agentflow-improve plan o/r --map /tmp/af-improve/map.json"}),
     (None, "ALLOW", "Bash", {"command": "agentflow-improve record o/r --feature auth --kind audit --sha abc"}),
     (None, "ALLOW", "Bash", {"command": "agentflow-improve schedule uninstall"}),
     (None, "BLOCK", "Bash", {"command": "agentflow-improve schedule install --every 60"}),
+    (None, "ALLOW", "Bash", {"command": "agentflow-autorun wake"}),
+    (None, "ALLOW", "Bash", {"command": "agentflow-autorun schedule status"}),
+    (None, "ALLOW", "Bash", {"command": "agentflow-autorun schedule uninstall"}),
+    (None, "ALLOW", "Bash", {"command": "agentflow-autorun claims"}),
+    (None, "BLOCK", "Bash", {"command": "agentflow-autorun schedule install --every 15"}),
+    (None, "BLOCK", "Bash", {"command": "agentflow-autorun tick"}),
+    (None, "BLOCK", "Bash", {"command": "agentflow-autorun watch --every 15"}),
+    (None, "BLOCK", "Bash", {"command": "agentflow-autorun claims --clear 42"}),
+    ("dev", "BLOCK", "Bash", {"command": "agentflow-autorun wake"}),
     ("audit", "ALLOW", "Bash", {"command": "agentflow-improve features --map /tmp/af-improve/map.json"}),
     ("audit", "BLOCK", "Bash", {"command": "agentflow-improve record o/r --feature auth --kind audit --sha abc"}),
     ("dev", "BLOCK", "Bash", {"command": "agentflow-improve pause o/r"}),
@@ -350,7 +361,7 @@ ROLES = [  # role, want, tool, input
     ("sa", "BLOCK", "Bash", {"command": "git branch -f feat/7-x HEAD"}), ("sa", "BLOCK", "Bash", {"command": "gh pr update-branch 57"}),
     ("sa", "BLOCK", "mcp__plugin_agentflow_github__update_pull_request_branch", {"pullNumber": 57}), ("dev", "ALLOW", "mcp__plugin_agentflow_github__update_pull_request_branch", {"pullNumber": 57}),
     ("sa", "BLOCK", "Bash", {"command": "gh api -X PUT repos/o/r/contents/a.ts -f branch=feat/7-x -f content=eA=="}), ("sa", "ALLOW", "Bash", {"command": "gh api repos/o/r/pulls/57/files"}),
-    # Audit (/agentflow:checklist): reads like the SA, writes scratch only in af-audit or outside the repo, changes nothing on GitHub
+    # Audit (/agentflow:audit-improve): reads like the SA, writes scratch only in af-audit or outside the repo, changes nothing on GitHub
     ("audit", "BLOCK", "Write", {"file_path": "web/src/app.ts"}),
     ("audit", "BLOCK", "Write", {"file_path": ".claude/worktrees/af-7/web/src/app.ts"}),
     ("audit", "ALLOW", "Write", {"file_path": ".claude/worktrees/af-audit/web/.maestro/_audit/checkout.yaml"}),
@@ -679,6 +690,106 @@ class GuardCase(unittest.TestCase):
         self.assertEqual(self.flow_tool([typed, plain], "agentflow-base worktree 12 --branch b"), 0)
         self.assertEqual(self.flow_tool([typed, goal], "agentflow-base worktree 12 --branch b"), 2)
         self.assertEqual(self.flow_tool([plain], "agentflow-audit scan", agent_type="agentflow:audit"), 0)  # inside an agent of the run
+
+    def by_spawn(self, role, prompt, reads, tool, ti):
+        """Exit code of the guard for a tool call of an agentflow spawn whose own transcript holds `prompt` then `reads`."""
+        home = tempfile.mkdtemp()
+        self.addCleanup(subprocess.run, ["rm", "-rf", home])
+        os.makedirs(os.path.join(home, "s", "subagents"))
+        with open(os.path.join(home, "s", "subagents", "agent-a1.jsonl"), "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(self.user(prompt)) + "\n")
+            for name, value in reads:
+                use = {"type": "tool_use", "id": "t", "name": name, "input": {"file_path" if name == "Read" else "command": value}}
+                fh.write(json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [use]}}) + "\n")
+        payload = {"tool_name": tool, "tool_input": ti, "cwd": self.repo, "agent_type": "agentflow:" + role, "agent_id": "a1",
+                   "transcript_path": os.path.join(home, "s.jsonl")}
+        return subprocess.run([sys.executable, "-I", GUARD], input=json.dumps(payload), capture_output=True, text=True, timeout=15)
+
+    def test_a_spawn_writes_only_after_reading_the_procedure_of_its_mode(self):
+        refs = "/p/agentflow/references/"
+        transition = ("Bash", {"command": "agentflow-board transition o/r --issue 7 --expect in_review --body-sha x"})
+        review = ("mcp__plugin_agentflow_github__pull_request_review_write", {"method": "create", "event": "COMMENT", "body": "x"})
+        commit = ("Bash", {"command": "git -C .claude/worktrees/af-7 commit -m x"})
+        sa_review, dev_new, dev_verify = "REPO: o/r\nISSUE: #7\nMODE: review", "ISSUE: #7\nMODE: new", "ISSUE: #7\nMODE=verify"
+        cases = [
+            ("BLOCK", "sa", sa_review, [], transition), ("BLOCK", "sa", sa_review, [], review),
+            ("BLOCK", "sa", sa_review, [("Read", refs + "sa-design.md")], review),  # another mode's file
+            ("ALLOW", "sa", sa_review, [("Read", refs + "protocol.md"), ("Read", refs + "sa-review.md")], review),
+            ("ALLOW", "sa", sa_review, [("Bash", "cat %sprotocol.md; cat %ssa-review.md" % (refs, refs))], transition),
+            ("BLOCK", "dev", dev_new, [("Read", refs + "protocol.md")], ("mcp__plugin_agentflow_github__add_issue_comment", {"body": "x"})),
+            ("BLOCK", "dev", dev_new, [("Read", refs + "dev-code.md")], commit),  # a commit needs engineering.md too
+            ("ALLOW", "dev", dev_new, [("Read", refs + "dev-code.md"), ("Read", refs + "engineering.md")], commit),
+            ("ALLOW", "dev", dev_verify, [("Read", refs + "dev-verify.md")], transition),
+            ("BLOCK", "dev", dev_verify, [("Read", refs + "dev-verify.md")], commit),  # verify that fixes code reads the code rules
+            ("ALLOW", "dev", dev_verify, [], ("Bash", {"command": "git -C %s commit --no-edit" % STAGING_WT})),  # a staging merge
+            ("ALLOW", "dev", dev_verify, [], ("mcp__plugin_agentflow_github__pull_request_read", {"method": "get"})),  # reads stay open
+            ("ALLOW", "sa", "ISSUE: #7", [], transition),  # no MODE in the prompt: cannot tell
+        ]
+        for want, role, prompt, reads, (tool, ti) in cases:
+            with self.subTest("%s %s %s %s" % (want, role, [r[1][-14:] for r in reads], tool)):
+                res = self.by_spawn(role, prompt, reads, tool, ti)
+                self.assertEqual(res.returncode, 2 if want == "BLOCK" else 0, res.stderr)
+                if want == "BLOCK":
+                    self.assertIn("references/", res.stderr)
+        payload = {"tool_name": "Bash", "tool_input": transition[1], "cwd": self.repo, "agent_type": "agentflow:sa", "agent_id": "a1",
+                   "transcript_path": "/nonexistent/s.jsonl"}
+        res = subprocess.run([sys.executable, "-I", GUARD], input=json.dumps(payload), capture_output=True, text=True, timeout=15)
+        self.assertEqual(res.returncode, 0)  # no transcript: let it through
+
+    def claim_hook(self, tool, tool_input, session, claims_dir, agent_type=None):
+        payload = {"tool_name": tool, "tool_input": tool_input, "cwd": self.repo, "session_id": session}
+        if agent_type:
+            payload["agent_type"] = agent_type
+        env = dict(os.environ, AGENTFLOW_CLAIMS_DIR=claims_dir)
+        return subprocess.run([sys.executable, "-I", GUARD], input=json.dumps(payload), capture_output=True, text=True, timeout=15, env=env)
+
+    def test_one_session_per_ticket(self):
+        # A scheduled tick (agentflow-autorun) and /agentflow:do typed by a person read the same board: without a claim
+        # both spawn a DEV on #42 — one branch, one worktree, one staging run.
+        with tempfile.TemporaryDirectory() as claims_dir:
+            def spawn(session, issue, kind="agentflow:dev"):
+                ti = {"subagent_type": kind, "prompt": "REPO: o/r\nISSUE: #%d\nITEM_ID: x\nSTAGE: ready\nMODE: new" % issue}
+                return self.claim_hook("Agent", ti, session, claims_dir)
+            board = lambda session, command, agent=None: self.claim_hook("Bash", {"command": command}, session, claims_dir, agent).returncode
+            self.assertEqual(spawn("tick", 42, "agentflow:sa").returncode, 0)
+            self.assertEqual(spawn("tick", 42).returncode, 0)  # the same session goes on with its chain
+            res = spawn("typed", 42)
+            self.assertEqual(res.returncode, 2)
+            self.assertIn("[AF:claim] #42", res.stderr)
+            self.assertEqual(board("typed", "agentflow-board transition o/r --issue 42 --expect in_review --status in_progress"), 2)
+            self.assertEqual(board("typed", "agentflow-board finalize o/r --issue=42"), 2)
+            self.assertEqual(board("typed", "agentflow-board sys o/r --issue 42 feedback"), 2)  # a SYS transition of another session
+            self.assertEqual(board("tick", "agentflow-board sys o/r --issue 42 feedback"), 0)
+            self.assertEqual(board("tick", "agentflow-board transition o/r --issue 42 --expect in_review --status in_progress"), 0)
+            self.assertEqual(board("typed", "agentflow-board context o/r --issue 42"), 0)  # reading is free
+            self.assertEqual(board("typed", "agentflow-board transition o/r --issue 43 --status ready"), 0)
+            self.assertEqual(spawn("typed", 43).returncode, 0)
+            self.assertEqual(spawn("typed", 42, "Explore").returncode, 0)  # not an agent of the flow
+            self.assertEqual(spawn("typed", 42, "agentflow:audit").returncode, 0)  # works on no ticket
+            sys.path.insert(0, os.path.dirname(GUARD))
+            import claims
+            with mock.patch.dict(os.environ, {"AGENTFLOW_CLAIMS_DIR": claims_dir}):
+                claims.release(self.repo, 42, "typed")  # not its claim: kept
+                self.assertEqual(claims.read(self.repo, 42)["session"], "tick")
+                claims.release(self.repo, 42, "tick")
+                self.assertIsNone(claims.read(self.repo, 42))
+            self.assertEqual(spawn("typed", 42).returncode, 0)
+
+    def test_a_claim_ends_with_its_session_or_its_ttl(self):
+        sys.path.insert(0, os.path.dirname(GUARD))
+        import claims
+        dead = subprocess.Popen([sys.executable, "-c", "pass"])
+        dead.wait()
+        with tempfile.TemporaryDirectory() as claims_dir, mock.patch.dict(os.environ, {"AGENTFLOW_CLAIMS_DIR": claims_dir}):
+            claims.take(self.repo, 7, "gone", "agentflow:dev", dead.pid)
+            self.assertIsNone(claims.holder(self.repo, 7, "other"))  # its Claude process ended
+            claims.take(self.repo, 7, "alive", "agentflow:dev", os.getpid())
+            self.assertEqual(claims.holder(self.repo, 7, "other")["session"], "alive")
+            self.assertIsNone(claims.holder(self.repo, 7, "alive"))
+            self.assertFalse(claims.live(dict(claims.read(self.repo, 7), at=time.time() - claims.TTL - 1)))
+            self.assertEqual([c["issue"] for c in claims.listing(self.repo)], [7])
+            self.assertTrue(claims.clear(self.repo, 7))
+            self.assertEqual(claims.listing(self.repo), [])
 
     def test_block_message_reaches_claude(self):
         res = run("Bash", {"command": "gh pr merge 1"}, self.repo)

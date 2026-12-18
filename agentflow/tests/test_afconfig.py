@@ -98,7 +98,6 @@ class Validate(unittest.TestCase):
             (lambda c: c["git"].update(base="staging"), "trùng git.base"),
             (lambda c: c["run"].update(parallel=0), "run.parallel"),
             (lambda c: c["run"].update(max_tasks="5"), "run.max_tasks"),
-            (lambda c: c["run"].update(models={"dev": {}}), "run.models.dev.default"),
             (lambda c: c["notify"].update(events=["x"]), "notify.events"),
             (lambda c: c.update(surfaces={"web": {}}), "surfaces.web"),
             (lambda c: c.update(surfaces={"web": {"path": "web/", "e2e_dir": "."}}), "surfaces.web.e2e_dir"),
@@ -135,6 +134,14 @@ class Validate(unittest.TestCase):
         warns = [m for level, m in afconfig.validate_config(cfg) if level == "warn"]
         self.assertTrue(any("oops" in m for m in warns))
         self.assertTrue(any("git.protected" in m for m in warns))
+
+    def test_models_are_the_plugins_not_the_repos(self):
+        cfg = filled_config()
+        self.assertNotIn("models", cfg["run"])
+        cfg["run"]["models"] = {"dev": {"default": "sonnet"}, "sa": "sonnet"}
+        self.assertEqual(self.problems(cfg), [])
+        warns = [m for level, m in afconfig.validate_config(cfg) if level == "warn"]
+        self.assertTrue(any("run.models" in m and "xoá được" in m for m in warns), warns)
 
     def test_agent_reads_the_inputs_of_the_workflow_itself(self):
         text = """name: staging

@@ -1,6 +1,6 @@
-# Chuẩn kỹ thuật — SA thiết kế và review, DEV code và tự review theo file này
+# Chuẩn kỹ thuật — SA thiết kế, review; DEV code, tự review theo file này
 
-Luật của repo thắng file này: `CLAUDE.md` (root + thư mục bị chạm), project skill, pattern repo đang dùng. Repo đã chọn cách khác thì theo repo, không "sửa" repo cho giống file này.
+Luật của repo thắng file này: `CLAUDE.md` (root + thư mục bị chạm), project skill, pattern repo đang dùng; không "sửa" repo theo file này.
 
 ## Kiến trúc
 
@@ -15,11 +15,12 @@ Luật của repo thắng file này: `CLAUDE.md` (root + thư mục bị chạm)
 
 - SOLID: một lý do để đổi mỗi lớp/hàm; mở rộng bằng thêm thay vì sửa chuỗi if-else; interface nhỏ theo nhu cầu; phụ thuộc abstraction, inject qua constructor.
 - Pattern chỉ khi giải đúng vấn đề của AC (Strategy cho nhánh hành vi, Repository cho nguồn dữ liệu, Adapter cho dịch vụ ngoài, Factory khi tạo phức tạp…), không để trang trí.
-- KISS, YAGNI, DRY: dùng lại tiện ích/component sẵn có trước khi viết mới; không trừu tượng hoá cho một chỗ dùng; không over-engineer so với AC.
+- KISS, YAGNI, DRY: dùng lại tiện ích/component/fixture sẵn có trước khi viết mới; không trừu tượng hoá cho một chỗ dùng; không over-engineer so với AC.
 - Tên nói ý định; hàm ngắn, một việc; guard clause thay lồng sâu; không số/chuỗi ma thuật (hằng có tên, token design).
 - Biểu thức ngắn bị formatter bẻ dòng (thân `=>`, điều kiện `&&`/`||`, ternary) ⇒ biến có tên, guard clause hoặc `if-else`. Vừa một dòng thì giữ.
 - Lỗi: không nuốt exception; thông báo người dùng biết cách xử lý; log đủ ngữ cảnh, không dữ liệu nhạy cảm.
 - Không code chết, log debug, TODO không có ticket, thay đổi ngoài scope.
+- Tài liệu: `CLAUDE.md` (mọi spawn nạp nguyên) chỉ thêm luật, lệnh, bản đồ + path; contract hành vi, mô tả tính năng ⇒ README/docs của module, `CLAUDE.md` trỏ tới.
 
 ## Bảo mật, hiệu năng
 
@@ -28,9 +29,8 @@ Luật của repo thắng file này: `CLAUDE.md` (root + thư mục bị chạm)
 
 ## Test
 
-- Kiểm chứng bằng automation chạy thật trên staging (`automation.md`). Không viết unit/integration test có mock, trừ khi `CLAUDE.md` bắt buộc; test có sẵn vẫn phải xanh.
-- Flow phải fail nếu bỏ thay đổi. Bug: flow tái hiện fail trước, pass sau.
+- Kiểm chứng bằng automation chạy thật trên staging (`automation.md`), không unit/integration test có mock trừ khi `CLAUDE.md` bắt buộc; test có sẵn vẫn phải xanh.
 
 ## Tự review
 
-`git diff origin/<base>...` một lượt theo các mục trên. Mỗi hàm, kiểu, contract bị đổi ⇒ Grep mọi nơi gọi, sửa hết hoặc giữ tương thích. AC đổi định dạng, đơn vị, chuỗi ⇒ Grep mọi nơi hiển thị/đọc giá trị đó (l10n, thông báo, giọng đọc), không chỉ chỗ thiết kế liệt kê. Helper, component, fixture mới ⇒ tìm cái sẵn có trước. Soát từng luật riêng của `CLAUDE.md`. Đổi state/vòng đời của một luồng ⇒ liệt kê mọi lối vào/ra (mở mới, tiếp tục, màn/tab khác, huỷ, đăng xuất, lỗi), kiểm từng lối. `agentflow-style` sạch.
+`git diff origin/<base>...` một lượt theo các mục trên. Mỗi hàm, kiểu, contract bị đổi ⇒ Grep mọi nơi gọi, sửa hết hoặc giữ tương thích. AC đổi định dạng, đơn vị, chuỗi ⇒ Grep mọi nơi hiển thị/đọc giá trị đó (l10n, thông báo, giọng đọc), không chỉ chỗ thiết kế liệt kê. Soát từng luật riêng của `CLAUDE.md`. Đổi state/vòng đời của một luồng ⇒ liệt kê mọi lối vào/ra (mở mới, tiếp tục, màn/tab khác, huỷ, đăng xuất, lỗi), kiểm từng lối. `agentflow-style` sạch.

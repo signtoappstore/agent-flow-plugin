@@ -10,8 +10,8 @@ of forbidden (secret) paths, no secret value in a tool call.
 Role rules apply inside an agentflow subagent, read from `agent_type` of the hook payload: SA reads and reviews, changes
 no file and pushes nothing; DEV writes only in its worktrees `af-<n>`, `af-<n>-fix` and `af-<n>-staging`, pushes
 staging only from that staging worktree and nothing else from it, never merges staging into its branch, never undrafts.
-Audit (/agentflow:checklist) reads like the SA, writes scratch only in its worktree `af-audit` or outside the repo, and
-changes nothing on GitHub: the checklist files tickets after the person picks them.
+Audit (/agentflow:audit-improve) reads like the SA, writes scratch only in its worktree `af-audit` or outside the repo, and
+changes nothing on GitHub: the command files the tickets (after the person picks them, or by `clarify.task: auto`).
 
 Active only for paths inside a repo that has agentflow.yaml at its root. Commands are parsed, wrappers and nested
 scripts unwrapped; what cannot be read statically (a script written and run later, `make deploy`, decoded payloads)
@@ -28,6 +28,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import afconfig  # noqa: E402
+import claims  # noqa: E402
 import shellparse  # noqa: E402
 
 LITERAL = shellparse.LITERAL_DOLLAR
@@ -158,6 +159,46 @@ AUDIT_BOARD_READ = {"whoami", "inspect", "items", "milestones", "metrics", "chec
 AUDIT_GH_READ = {"list", "view", "status", "diff", "checks"}
 
 
+# SA and DEV prompts are split by MODE (agents/<x>.md + references/<x>-<mode>.md, 3.23): a spawn writes nothing that lasts
+# (issue/PR write, board transition, commit) before it has read its MODE's procedure; a DEV commit also needs dev-code.md
+# and engineering.md (verify reads them only to fix). From the spawn's own transcript; cannot tell → let it through.
+PROCEDURE = {"sa": {"design": "sa-design.md", "review": "sa-review.md"},
+             "dev": {"new": "dev-code.md", "rework": "dev-code.md", "resume": "dev-code.md", "verify": "dev-verify.md"}}
+COMMIT_READS = ("dev-code.md", "engineering.md")
+GITHUB_WRITE = re.compile(r"(add_issue_comment|issue_write|pull_request_review_write|create_pull_request|update_pull_request"
+                          r"|add_reply_to_pull_request_comment|projects_write)$")
+PLUGIN_REFS = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "references")
+
+
+def unread_procedure(session, commit=False):
+    path, agent = str(session.transcript or ""), str(session.agent_id or "")
+    if session.role not in PROCEDURE or not path.endswith(".jsonl") or not re.match(r"^[\w-]+$", agent):
+        return []
+    need, read = None, set()
+    try:
+        with open(os.path.join(path[:-len(".jsonl")], "subagents", "agent-%s.jsonl" % agent), encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                entry = json.loads(line) if need is None or '"tool_use"' in line else {}
+                content = (entry.get("message") or {}).get("content")
+                if need is None and entry.get("type") == "user":
+                    text = content if isinstance(content, str) else " ".join(b.get("text", "") for b in content or [] if isinstance(b, dict))
+                    mode = re.search(r"\bMODE\s*[:=]\s*`?(\w+)", text)
+                    need = [PROCEDURE[session.role].get(mode.group(1) if mode else "")] + list(COMMIT_READS if commit else [])
+                for block_ in content if isinstance(content, list) else []:
+                    if isinstance(block_, dict) and block_.get("type") == "tool_use":
+                        read.update(re.findall(r"references/([\w-]+\.md)", json.dumps(block_.get("input"))))
+    except (OSError, ValueError, AttributeError):
+        return []
+    return [n for n in dict.fromkeys(need or []) if n and n not in read]
+
+
+def check_procedure(session, commit=False):
+    missing = unread_procedure(session, commit)
+    if missing:
+        block("chưa đọc quy trình của lượt này — Read cả file %s rồi làm lại bước đang dở theo đó (agents/%s.md)."
+              % (", ".join("`%s`" % os.path.join(PLUGIN_REFS, n) for n in missing), session.role))
+
+
 def role_of(data):
     kind = str(data.get("agent_type") or "")
     role = kind.split(":", 1)[1] if kind.startswith("agentflow:") else None
@@ -191,6 +232,8 @@ class Session:
         self.vars, self.hard_only, self.depth, self._scopes = {}, False, 0, {}
         self.stack, self.dirs, self.previous, self.branches = [], [], cwd, {}
         self.transcript = None  # set by evaluate: gates AgentFlow to the person's own command (flow_allowed)
+        self.session_id = None  # set by evaluate: whose claim a ticket is (scripts/claims.py)
+        self.agent_id = None  # set by evaluate: the spawn whose transcript says what it has read (check_procedure)
 
     def scope(self, path=None):
         path = path or self.here
@@ -514,6 +557,8 @@ def check_git(argv, session):
             block("`git %s` ghi thẳng lên remote, không qua kiểm tra của push. %s" % (sub, MSG_FORCE))
     if sub == "credential":
         block(MSG_TOKEN)
+    if sub == "commit" and session.role == "dev" and not session.in_staging_worktree(workdir):  # a staging merge is not new code
+        check_procedure(session, commit=True)
     if sub == "push":
         check_push(args, workdir, known, session, scope)
     if sub in ("switch", "checkout"):
@@ -648,7 +693,7 @@ def check_gh(args, session, scope, cmd):
     if head == ["pr", "update-branch"] and session.role in READ_ONLY:
         block("%s chỉ đọc — không đổi head của PR." % ROLE_NAME[session.role])
     if session.role == "audit" and head[:1] not in (["api"], ["search"]) and head != ["auth", "status"] and head[1:2] and head[1] not in AUDIT_GH_READ:
-        block("Audit chỉ đọc GitHub (`gh … list|view|status|diff|checks`, `gh search`, `gh api` GET) — ticket do /agentflow:checklist tạo sau khi người chọn.")
+        block("Audit chỉ đọc GitHub (`gh … list|view|status|diff|checks`, `gh search`, `gh api` GET) — ticket do /agentflow:audit-improve tạo.")
     if head == ["pr", "ready"] and session.role == "dev" and "--undo" not in args:
         block(MSG_UNDRAFT)
     if head == ["pr", "create"] and session.role == "dev" and "--draft" not in args and "-d" not in args:
@@ -947,7 +992,7 @@ def check_base_tool(args, session):
     if sub == "worktree" and session.role in READ_ONLY:
         block("%s chỉ đọc code ở origin/<ref> hoặc worktree audit — không tạo worktree ticket." % ROLE_NAME[session.role])
     if sub == "audit" and session.role:
-        block("worktree audit do /agentflow:checklist tạo (`agentflow-base audit`) trước khi spawn.")
+        block("worktree audit do /agentflow:audit-improve tạo (`agentflow-base audit`) trước khi spawn.")
     if sub == "clean" and session.role:
         block("worktree của ticket do orchestrator dọn (`agentflow-base clean`).")
 
@@ -968,6 +1013,8 @@ def check_board_tool(args, session):
         block("Audit chỉ đọc board (`agentflow-board %s`)." % "|".join(sorted(AUDIT_BOARD_READ)))
     if sub == "platform-migrate" and session.role:
         block("subagent không chuyển dữ liệu board — `/agentflow:init` làm, người duyệt.")
+    if sub == "sys" and session.role:
+        block("SYS transition do orchestrator chạy (`agentflow-board sys`) — agent ghi bằng `transition`.")
     if sub == "group-sync" and session.role:
         block("Status của sub-issue theo nhóm do orchestrator đồng bộ (`agentflow-board group-sync`).")
     if sub == "dispatch" and session.role == "dev" and "--qc" in args:
@@ -976,6 +1023,34 @@ def check_board_tool(args, session):
         block(MSG_UNDRAFT)
     if sub == "finalize" and session.role:
         block("chốt ticket khi head không đổi từ ✅ code do orchestrator chạy (`agentflow-board finalize`) — SA chốt bằng review, DEV không undraft.")
+    if sub == "transition":
+        check_procedure(session)
+    if sub in ("transition", "sys", "finalize", "group-sync") and not session.role:
+        check_claim(issue_flag(args), session.scope(), session, "không ghi gì lên nó")
+
+
+def issue_flag(args):
+    for i, arg in enumerate(args):
+        value = arg.split("=", 1)[1] if arg.startswith("--issue=") else (args[i + 1] if arg == "--issue" and i + 1 < len(args) else None)
+        if value and value.lstrip("#").isdigit():
+            return int(value.lstrip("#"))
+    return None
+
+
+def check_claim(issue, scope, session, doing):
+    """A ticket another Claude session works on now (a scheduled tick, /agentflow:do typed elsewhere) is off limits."""
+    held = claims.holder(scope.main, issue, session.session_id) if issue and scope and session.session_id else None
+    if held:
+        block("[AF:claim] #%d đang chạy ở session khác (%s) — bỏ ticket này khỏi lượt, %s (dispatch §5)." % (issue, claims.describe(held), doing))
+
+
+def check_autorun_tool(args, session):
+    sub = next((a for a in args if not a.startswith("-")), "")
+    if session.role:
+        block("agentflow-autorun là việc của người và của nhịp nền — subagent không gọi.")
+    if sub in ("tick", "watch") or (sub == "schedule" and "install" in args) or (sub == "claims" and any(a.startswith("--clear") for a in args)):
+        block("chạy nền do người bật/tắt (một nhịp mở session `claude -p` mới, xoá claim có thể làm hai agent chung một ticket): "
+              "gõ `! agentflow-autorun %s` trong prompt." % " ".join(args))
 
 
 def check_e2e_tool(args, session):
@@ -1114,6 +1189,8 @@ def run_argv(argv, cmd, session):
         check_e2e_tool(args, session)
     if exe == "agentflow-improve":
         check_improve_tool(args, session)
+    if exe == "agentflow-autorun":
+        check_autorun_tool(args, session)
     if not session.hard_only and exe not in ("git", "gh"):
         check_paths(exe, args, session)
         check_mutators(exe, args, session)
@@ -1218,7 +1295,7 @@ def check_mcp(tool, ti, session):
                 check_bash(ti[key], session)
     role = session.role
     if role == "audit" and low.startswith("mcp__") and not AUDIT_MCP_READ.search(low.rsplit("__", 1)[-1]):
-        block("Audit chỉ đọc (`get_*`, `list_*`, `search_*`, `*_read`) — /agentflow:checklist tạo ticket sau khi người chọn.")
+        block("Audit chỉ đọc (`get_*`, `list_*`, `search_*`, `*_read`) — /agentflow:audit-improve tạo ticket.")
     if any(k in low for k in ("create_or_update_file", "push_files", "delete_file")):
         if role in READ_ONLY:
             block("%s không ghi file lên GitHub." % ROLE_NAME[role])
@@ -1234,6 +1311,8 @@ def check_mcp(tool, ti, session):
         block("chỉ DEV mở PR.")
     if "create_pull_request" in low and role == "dev" and ti.get("draft") is not True:
         block(MSG_DRAFT)
+    if GITHUB_WRITE.search(low):
+        check_procedure(session)
 
 
 def check_write(path, ti, session, tool):
@@ -1307,7 +1386,7 @@ def flow_allowed(session):
     return flow_open(session.transcript) is not False  # cannot tell: let it through rather than stop a run
 
 
-NOT_IN_COMMAND = ("chỉ chạy trong lệnh `/agentflow:*` người gõ (`/agentflow:do #n`, `/agentflow:run`, `/agentflow:checklist`…) — "
+NOT_IN_COMMAND = ("chỉ chạy trong lệnh `/agentflow:*` người gõ (`/agentflow:do #n`, `/agentflow:run`, `/agentflow:audit-improve`…) — "
                   "`/goal` hay prompt ngoài lệnh không chạy AgentFlow. Tự làm việc được giao, hoặc báo người lệnh phù hợp.")
 
 
@@ -1315,6 +1394,13 @@ def check_spawn(ti, session):
     kind = str(ti.get("subagent_type") or "")
     if kind.startswith("agentflow:") and not flow_allowed(session):
         block("`%s` %s" % (kind, NOT_IN_COMMAND))
+    issue, scope = claims.issue_of(ti.get("prompt")), session.scope(session.cwd)
+    if kind in claims.SPAWNED and issue and scope and session.session_id:
+        check_claim(issue, scope, session, "không spawn agent cho nó")
+        try:
+            claims.take(scope.main, issue, session.session_id, kind, claims.session_pid())
+        except OSError:
+            pass
 
 
 def check_flow_tool(exe, args, session):
@@ -1330,6 +1416,8 @@ def evaluate(data):
     session = Session(cwd, role_of(data))
 
     session.transcript = data.get("transcript_path")
+    session.session_id = data.get("session_id")
+    session.agent_id = data.get("agent_id")
     if tool in SPAWN_TOOLS:
         check_spawn(ti, session)
         return

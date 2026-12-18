@@ -1,0 +1,609 @@
+#!/usr/bin/env python3
+"""AgentFlow autorun (stdlib only): keep the board moving with no /loop and no session that grows.
+
+A tick is cheap checks in code and, only when the board holds work an agent can do, a fresh `claude -p "/agentflow:run --tick"`
+session: every session starts with an empty context, and a board with nothing to do costs no token. State stays where it is
+(GitHub, the runner's files); this script keeps only its log and when to retry.
+
+  wake                                      what /agentflow:run would act on now, read from GitHub in code, one JSON line:
+                                            `work` (#n · stage · why), `flows` (staging flows still running here), `busy`
+                                            (another Claude session holds it, scripts/claims.py), `human` (waiting on a
+                                            person), `clean` (closed/Done tickets whose worktree is still on disk), `fp`
+                                            (fingerprint of the board's agent tickets). Exit 0 = work, 3 = none
+  tick [--max-sessions N] [--wait-flows MIN] [--retry MIN] [--session-timeout MIN] [--permission-mode MODE]
+       [--max-budget-usd N] [--plugin-dir DIR] [--run-args "…"] [--dry-run]
+                                            one tick: lock (one tick per repo) → wake → preflight → one fresh session per round
+                                            until no work, no progress (then wait --retry before the same board again), or N
+                                            sessions; flows still running are awaited here, never by a session; at the end
+                                            the worktrees of `clean` go (`agentflow-base clean`: unpushed work stays)
+  watch [--every MIN] [tick flags]          a tick every MIN minutes in the foreground (Linux, tmux; launchd is macOS)
+  schedule install|uninstall|status [--every MIN] [tick flags] [--print]
+                                            launchd job: a tick every MIN minutes (default 15) and at login; launchd never
+                                            starts a tick while one runs. The job runs the plugin Claude Code has installed
+                                            for this repo at that moment (or --plugin-dir), so plugin updates carry over
+  claims [--clear N]                        tickets a Claude session holds now (scripts/claims.py); --clear N frees one
+"""
+
+import argparse
+import datetime as dt
+import fcntl
+import hashlib
+import importlib.machinery
+import importlib.util
+import json
+import os
+import plistlib
+import re
+import shlex
+import signal
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, os.path.join(HERE, "..", "scripts"))
+import afconfig  # noqa: E402
+import claims  # noqa: E402
+
+ACTIVE = ("ready", "in_progress", "in_review", "in_qc", "ready_to_merge")
+CHUNK = 25  # issues per GraphQL query
+HOME = os.path.expanduser("~/.claude/agentflow")
+POLL = 30  # seconds between two looks at the runners' files while flows run
+
+
+def emit(obj, code=0):
+    print(json.dumps(obj, ensure_ascii=False))
+    sys.exit(code)
+
+
+def _load(name, file):
+    loader = importlib.machinery.SourceFileLoader(name, os.path.join(HERE, file))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+_MODULES = {}
+
+
+def board():
+    """agentflow-board as a module: its GitHub client and the ticket readers the prompts use, one implementation."""
+    if "board" not in _MODULES:
+        _MODULES["board"] = _load("agentflow_board", "agentflow-board")
+    return _MODULES["board"]
+
+
+def e2e():
+    if "e2e" not in _MODULES:
+        _MODULES["e2e"] = _load("agentflow_e2e", "agentflow-e2e")
+    return _MODULES["e2e"]
+
+
+def repo():
+    root = afconfig.repo_root() or "."
+    root = afconfig.main_root(root) or root
+    cfg = afconfig.load_config(root)
+    if not cfg or not (cfg.get("board") or {}).get("url"):
+        raise RuntimeError("%s: thiếu agentflow.yaml hoặc board.url — /agentflow:init" % root)
+    return cfg, os.path.realpath(root)
+
+
+def job_key(root):
+    return re.sub(r"[^A-Za-z0-9]+", "-", os.path.basename(root.rstrip("/")) or "repo").strip("-").lower()
+
+
+def files(root):
+    key = job_key(root)
+    return {"lock": os.path.join(HOME, "autorun-%s.lock" % key), "memo": os.path.join(HOME, "autorun-%s.json" % key),
+            "log": os.path.join(HOME, "autorun-%s.log" % key), "shim": os.path.join(HOME, "autorun-%s.py" % key),
+            "label": "com.agentflow.autorun." + key}
+
+
+# ── wake: what /agentflow:run would act on (dispatch §2–§3, in code) ──────────
+def labels_of(cfg):
+    bd = board()
+    return {k: bd._label_name(k, cfg) for k in afconfig.LABEL_KEYS}
+
+
+def classify(row, lab, me, flows_running=False, pr=None):
+    """(bucket, why) of one open ticket on the board: work (an agent acts now), flows (its staging flows still run here),
+    human (a person's move), skip (not the loop's). Mirrors dispatch §2–§3; when unsure it says work — a needless session
+    costs one boot, a missed one leaves a ticket waiting."""
+    have, stage, state = set(row["labels"]), row["stage"], row.get("state") or {}
+    agent = lab["agent"] in have
+    if lab["blocked"] in have:
+        return "skip", "blocked"
+    if row.get("in_group"):
+        return "skip", "đi theo nhóm #%d" % row["in_group"]
+    if lab["needs_info"] in have:
+        return ("work", "issue chờ đã đóng — gỡ needs_info") if row.get("unblock") else ("human", "needs_info")
+    if not agent and [a for a in row.get("assignees") or [] if a != me]:
+        return "skip", "ticket của người"
+    if stage == "ready":
+        return "work", "Ready — SA thiết kế / DEV nhặt" if not have & {lab["qc_failed"]} else "QC người trả về"
+    if not agent:
+        return "skip", "không nhãn agent"
+    if stage == "in_progress":
+        return "work", "DEV làm tiếp"
+    if stage == "in_review":
+        if state.get("step") == "verify" and flows_running:
+            return "flows", "flow staging đang chạy"
+        return "work", "SA review / DEV verify"
+    pending, pr_state = int((pr or {}).get("pending") or 0), (pr or {}).get("state")
+    if stage == "in_qc":
+        if lab["qc_failed"] in have:
+            return "work", "QC người fail"
+        if pending:
+            return "work", "góp ý trên PR"
+        if lab["qc_manual"] in have:
+            return "human", "chờ QC tay"
+        return "work", "ticket bản cũ — requeue"
+    if pr_state == "MERGED":
+        return "work", "PR đã merge — done"
+    if pr_state == "CLOSED":
+        return "work", "PR đóng mà chưa merge"
+    if lab["changes_requested"] in have or pending:
+        return "work", "góp ý trên PR"
+    if lab["qc_manual"] in have:
+        return "work", "QC tay pass — qc-manual-pass"
+    return "human", "chờ người merge"
+
+
+def runner_active(issue):
+    """A staging run of this ticket (agentflow-e2e run) still going on this machine."""
+    mod = e2e()
+    base = os.path.join(mod.TMP, "af-%s-e2e" % issue)
+    try:
+        names = os.listdir(base)
+    except OSError:
+        return False
+    for name in names:
+        folder = os.path.join(base, name)
+        state = mod.load_state(folder)
+        if state and not state.get("done") and mod.alive(state.get("pid"), folder):
+            return True
+    return False
+
+
+def worktrees(root):
+    """Ticket numbers that still have a worktree af-<n> or af-<n>-fix on disk (agentflow-base)."""
+    try:
+        names = os.listdir(os.path.join(root, ".claude", "worktrees"))
+    except OSError:
+        return set()
+    return {int(m.group(1)) for m in (re.fullmatch(r"af-(\d+)(?:-fix)?", x) for x in names) if m}
+
+
+def fingerprint(rows):
+    """What a session changes when it moves a ticket: stage, labels, state block."""
+    key = sorted((r["number"], r["stage"], sorted(r["labels"]), sorted((r.get("state") or {}).items())) for r in rows)
+    return hashlib.sha1(json.dumps(key, ensure_ascii=False).encode()).hexdigest()[:16]
+
+
+def wake(cfg, root):
+    bd = board()
+    slug = bd._origin_slug(root)
+    if not slug:
+        raise RuntimeError("không đọc được origin của %s" % root)
+    ref = bd.board_ref(cfg["board"]["url"])
+    lab = labels_of(cfg)
+    stage_of = {v: k for k, v in ((cfg.get("board") or {}).get("status") or {}).items() if isinstance(v, str)}
+    me = (bd.gql("query{ viewer{ login } }").get("viewer") or {}).get("login")
+    rows, closed, finished = [], [], set()
+    for item in bd.iter_items(cfg["board"]["url"], ["Status"]):
+        if item["type"] != "ISSUE" or (item["repo"] or "").lower() != slug.lower():
+            continue
+        stage = stage_of.get(item["fields"].get("Status"))
+        if item["state"] == "CLOSED" or stage == "done":
+            finished.add(item["number"])
+        if item["state"] == "OPEN" and stage in ACTIVE:
+            rows.append(dict(item, stage=stage))
+        elif item["state"] == "CLOSED" and stage != "done" and lab["agent"] in item["labels"] and lab["blocked"] not in item["labels"]:
+            closed.append(item)
+    nodes = {}
+    numbers = [r["number"] for r in rows]
+    for i in range(0, len(numbers), CHUNK):
+        nodes.update(bd._issues(slug, numbers[i:i + CHUNK]))
+    waits = {}
+    for r in rows:
+        node = nodes.get(r["number"]) or {}
+        r["state"] = bd._state_block(node.get("body"))
+        r["in_group"] = bd._group_row(cfg, ref, r["number"], node).get("in_group") if node else None
+        if lab["needs_info"] in r["labels"]:
+            waits[r["number"]] = bd._numbers(r["state"].get("waiting_on"))
+    blockers = sorted({m for ms in waits.values() for m in ms})
+    states = {}
+    for i in range(0, len(blockers), CHUNK):
+        states.update({n: (node or {}).get("state") for n, node in bd._issues(slug, blockers[i:i + CHUNK]).items()})
+    out = {"repo": slug, "work": [], "flows": [], "busy": [], "human": [], "errors": []}
+    for r in sorted(rows, key=lambda x: x["number"]):
+        n = r["number"]
+        r["unblock"] = bool(waits.get(n)) and all(states.get(m) == "CLOSED" for m in waits[n])
+        pr = None
+        have = set(r["labels"])
+        if lab["agent"] in have and lab["blocked"] not in have and lab["needs_info"] not in have and (
+                r["stage"] == "ready_to_merge" or (r["stage"] == "in_qc" and lab["qc_failed"] not in have)):
+            try:
+                res = bd._feedback(slug, n)
+                pr = {"state": res.get("state"), "pending": len(res.get("pending") or [])}
+            except RuntimeError as err:
+                out["errors"].append("#%d: %s" % (n, str(err)[:200]))
+        running = r["stage"] == "in_review" and runner_active(n)
+        bucket, why = classify(r, lab, me, running, pr)
+        held = claims.holder(root, n, None) if bucket in ("work", "flows") else None
+        if held:
+            bucket, why = "busy", claims.describe(held)
+        if bucket != "skip":
+            out[bucket].append({"issue": n, "stage": r["stage"], "why": why})
+    for item in closed:
+        if not claims.holder(root, item["number"], None):
+            out["work"].append({"issue": item["number"], "stage": "closed", "why": "issue đã đóng, card chưa Done"})
+    out["clean"] = sorted(n for n in finished & worktrees(root) if not claims.holder(root, n, None))
+    out["fp"] = fingerprint(rows + [dict(c, stage="closed", state={}) for c in closed])
+    return out
+
+
+def cmd_wake(a):
+    cfg, root = repo()
+    res = wake(cfg, root)
+    emit(res, 0 if res["work"] else 3)
+
+
+# ── tick ──────────────────────────────────────────────────────────────────────
+LOG_MAX = 1 << 20  # a tick every 15 min plus each session's report: keep the newest half once the log passes 1 MiB
+
+
+def log(f, text):
+    os.makedirs(os.path.dirname(f["log"]), exist_ok=True)
+    try:
+        if os.path.getsize(f["log"]) > LOG_MAX:
+            with open(f["log"], "rb") as fh:
+                fh.seek(-LOG_MAX // 2, os.SEEK_END)
+                tail = fh.read()
+            with open(f["log"], "wb") as fh:
+                fh.write(tail[tail.find(b"\n") + 1:])
+    except OSError:
+        pass
+    with open(f["log"], "a", encoding="utf-8") as fh:
+        fh.write("%s %s\n" % (dt.datetime.now().strftime("%Y-%m-%d %H:%M"), text))
+
+
+def memo(f, data=None):
+    if data is None:
+        try:
+            with open(f["memo"], encoding="utf-8") as fh:
+                return json.load(fh)
+        except (OSError, ValueError):
+            return {}
+    os.makedirs(os.path.dirname(f["memo"]), exist_ok=True)
+    with open(f["memo"] + ".tmp", "w", encoding="utf-8") as fh:
+        json.dump(data, fh, ensure_ascii=False)
+    os.replace(f["memo"] + ".tmp", f["memo"])
+    return data
+
+
+def brief(items):
+    return ", ".join("#%s %s" % (x["issue"], x["why"]) for x in items[:8]) + (" …" if len(items) > 8 else "")
+
+
+def preflight(root):
+    try:
+        out = subprocess.run([sys.executable, "-I", os.path.join(HERE, "agentflow-board"), "preflight", "--root", root],
+                             capture_output=True, text=True, timeout=120, cwd=root).stdout
+        return json.loads(out.strip().splitlines()[-1])
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError) as err:
+        return {"push": False, "push_error": "preflight không chạy được: %s" % err}
+
+
+def notify(root, text):
+    try:
+        subprocess.run([sys.executable, "-I", os.path.join(HERE, "agentflow-notify"), "blocked", text],
+                       capture_output=True, timeout=30, cwd=root)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def session_command(a):
+    prompt = "/agentflow:run --tick" + (" " + a.run_args.strip() if a.run_args and a.run_args.strip() else "")
+    cmd = [os.environ.get("AGENTFLOW_CLAUDE") or "claude", "-p", prompt, "--permission-mode", a.permission_mode]
+    if a.max_budget_usd:
+        cmd += ["--max-budget-usd", str(a.max_budget_usd)]
+    if a.plugin_dir:
+        cmd += ["--plugin-dir", os.path.realpath(a.plugin_dir)]
+    return cmd
+
+
+def run_session(a, root, f):
+    """One fresh Claude session of /agentflow:run --tick; its report goes to the log. Exit code (124 = timed out)."""
+    with open(f["log"], "a", encoding="utf-8") as out:
+        proc = subprocess.Popen(session_command(a), cwd=root, stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                start_new_session=True, env=dict(os.environ, AGENTFLOW_AUTORUN="1"))
+        try:
+            return proc.wait(timeout=a.session_timeout * 60)
+        except subprocess.TimeoutExpired:
+            for sig, grace in ((signal.SIGTERM, 30), (signal.SIGKILL, 10)):
+                try:
+                    os.killpg(proc.pid, sig)
+                    proc.wait(timeout=grace)
+                    break
+                except (OSError, subprocess.TimeoutExpired):
+                    continue
+            return 124
+
+
+def await_flows(issues, deadline):
+    """Sleep until a ticket's staging run ends or the deadline: reads the runners' files, no GitHub call, no token."""
+    while time.time() < deadline:
+        if not all(runner_active(n) for n in issues):
+            return True
+        time.sleep(max(1, min(POLL, deadline - time.time())))
+    return False
+
+
+def safe_wake(cfg, root, f):
+    """wake, or None after logging why (GitHub down, token gone: agentflow-board exits) — the next tick tries again."""
+    try:
+        return wake(cfg, root)
+    except (Exception, SystemExit) as err:
+        log(f, "wake lỗi: %s" % (err or type(err).__name__))
+        return None
+
+
+def clean_worktrees(root, numbers, f, mem):
+    """Worktrees of tickets that are over (closed or Done) go: they hold a whole checkout plus deps and builds. agentflow-base
+    keeps one with edits or commits nobody pushed; that one is logged once, not every tick."""
+    cmd = [sys.executable, "-I", os.path.join(HERE, "agentflow-base"), "clean"] + [x for n in numbers for x in ("--issue", str(n))]
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=300, cwd=root)
+        out = json.loads(res.stdout.strip().splitlines()[-1])
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError) as err:
+        log(f, "dọn worktree lỗi: %s" % err)
+        return
+    names = lambda paths: sorted(os.path.basename(p) for p in paths)
+    if out.get("removed"):
+        log(f, "dọn worktree của ticket đã xong: %s" % ", ".join(names(out["removed"])))
+    kept = names(out.get("kept") or [])
+    if kept and kept != mem.get("kept"):
+        log(f, "giữ worktree còn sửa dở hoặc commit chưa push: %s" % ", ".join(kept))
+    mem["kept"] = kept
+
+
+def tick(a, cfg, root):
+    f = files(root)
+    os.makedirs(HOME, exist_ok=True)
+    with open(f["lock"], "w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            log(f, "nhịp trước còn chạy — bỏ nhịp này")
+            return 0
+        return locked_tick(a, cfg, root, f)
+
+
+def locked_tick(a, cfg, root, f):
+    mem = memo(f)
+    sessions, flow_deadline = 0, time.time() + a.wait_flows * 60
+    state = last = safe_wake(cfg, root, f)
+    if state is None:
+        return 1
+    while True:
+        last = state
+        if state["errors"]:
+            log(f, "wake: %s" % "; ".join(state["errors"]))
+        if not state["work"]:
+            if state["flows"] and time.time() < flow_deadline:
+                log(f, "chờ flow staging: %s" % ", ".join("#%s" % x["issue"] for x in state["flows"]))
+                await_flows([x["issue"] for x in state["flows"]], flow_deadline)
+            else:
+                waiting = [("chờ người", state["human"]), ("session khác giữ", state["busy"]), ("flow còn chạy", state["flows"])]
+                log(f, "không có việc cho agent" + "".join(" · %s: %s" % (k, brief(v)) for k, v in waiting if v))
+                break
+        elif sessions >= a.max_sessions:
+            log(f, "đủ %d session trong nhịp — nhịp sau làm tiếp: %s" % (sessions, brief(state["work"])))
+            break
+        elif mem.get("stuck_fp") == state["fp"] and time.time() < float(mem.get("retry_after") or 0):
+            log(f, "board không đổi từ session không tiến triển trước — thử lại sau %s" %
+                dt.datetime.fromtimestamp(float(mem["retry_after"])).strftime("%H:%M"))
+            break
+        else:
+            pf = preflight(root)
+            if not pf.get("push"):
+                why = pf.get("push_error") or "push bị chặn"
+                log(f, "preflight: %s — không mở session" % why)
+                if mem.get("notified") != why:
+                    notify(root, "agentflow-autorun %s: %s" % (state.get("repo"), why))
+                    mem["notified"] = why
+                break
+            mem.pop("notified", None)
+            log(f, "session %d: %s" % (sessions + 1, brief(state["work"])))
+            if a.dry_run:
+                break
+            started = time.time()
+            code = run_session(a, root, f)
+            sessions += 1
+            log(f, "session %d xong: exit %s sau %d phút" % (sessions, code, (time.time() - started) // 60))
+            before = state["fp"]
+            state = safe_wake(cfg, root, f)
+            if state is None:
+                break
+            if state["fp"] == before:
+                mem.update(stuck_fp=before, retry_after=time.time() + a.retry * 60)
+                log(f, "session không đổi gì trên board (exit %s) — dừng nhịp, thử lại sau %d phút hoặc khi board đổi" % (code, a.retry))
+                if code != 0:
+                    notify(root, "agentflow-autorun %s: session exit %s, board không đổi — xem %s" % (state.get("repo"), code, f["log"]))
+                break
+            mem.pop("stuck_fp", None)
+            mem.pop("retry_after", None)
+            continue
+        state = safe_wake(cfg, root, f)
+        if state is None:
+            break
+    final = state or last  # the newest board read; wake fails ⇒ the one before
+    if final.get("clean") and not a.dry_run:
+        clean_worktrees(root, final["clean"], f, mem)
+    mem["last_tick"] = time.time()
+    memo(f, mem)
+    return 0
+
+
+def cmd_tick(a):
+    cfg, root = repo()
+    sys.exit(tick(a, cfg, root))
+
+
+def cmd_watch(a):
+    cfg, root = repo()
+    while True:
+        started = time.time()
+        tick(a, cfg, root)
+        time.sleep(max(60, a.every * 60 - (time.time() - started)))
+
+
+# ── schedule ──────────────────────────────────────────────────────────────────
+SHIM = '''#!/usr/bin/env python3
+# Written by `agentflow-autorun schedule install`. Runs the tick of the agentflow plugin Claude Code has installed for this repo
+# now (its folder changes on every plugin update), else the one this job was installed from.
+import json, os, sys
+ROOT, FALLBACK, PINNED, ARGS = %r, %r, %r, %r
+
+
+def installed():
+    try:
+        with open(os.path.expanduser("~/.claude/plugins/installed_plugins.json"), encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    found = {}
+    for name, entries in (data.get("plugins") or {}).items():
+        for entry in entries if name.split("@")[0] == "agentflow" and isinstance(entries, list) else []:
+            tool = os.path.join(entry.get("installPath") or "", "bin", "agentflow-autorun")
+            mine = os.path.realpath(entry.get("projectPath") or "") == os.path.realpath(ROOT)
+            if os.path.exists(tool) and (mine or entry.get("scope") == "user"):
+                found[0 if mine else 1] = tool
+    return found[min(found)] if found else None
+
+
+tool = FALLBACK if PINNED else (installed() or FALLBACK)
+os.chdir(ROOT)
+os.execv(sys.executable, [sys.executable, "-I", tool] + ARGS)
+'''
+
+
+def tick_args(a):
+    out = ["tick", "--max-sessions", str(a.max_sessions), "--wait-flows", str(a.wait_flows), "--retry", str(a.retry),
+           "--session-timeout", str(a.session_timeout), "--permission-mode", a.permission_mode]
+    if a.max_budget_usd:
+        out += ["--max-budget-usd", str(a.max_budget_usd)]
+    if a.plugin_dir:
+        out += ["--plugin-dir", os.path.realpath(a.plugin_dir)]
+    if a.run_args:
+        out += ["--run-args", a.run_args]
+    return out
+
+
+def shim_text(root, a):
+    pinned = bool(a.plugin_dir)
+    fallback = os.path.join(os.path.realpath(a.plugin_dir), "bin", "agentflow-autorun") if pinned else os.path.realpath(__file__)
+    return SHIM % (root, fallback, pinned, tick_args(a))
+
+
+def plist_for(root, a, f):
+    return {"Label": f["label"], "ProgramArguments": ["/bin/zsh", "-lc", "exec python3 -I %s" % shlex.quote(f["shim"])],
+            "StartInterval": int(a.every) * 60, "RunAtLoad": True, "ProcessType": "Background",
+            "StandardOutPath": f["log"], "StandardErrorPath": f["log"], "WorkingDirectory": root}
+
+
+def tail(path, n):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            return fh.read().splitlines()[-n:]
+    except OSError:
+        return []
+
+
+def cmd_schedule(a):
+    cfg, root = repo()
+    f = files(root)
+    agents = os.path.expanduser("~/Library/LaunchAgents")
+    path = os.path.join(agents, f["label"] + ".plist")
+    domain = "gui/%d" % os.getuid()
+    if a.action == "status":
+        out = subprocess.run(["launchctl", "print", "%s/%s" % (domain, f["label"])], capture_output=True, text=True)
+        mem = memo(f)
+        emit({"label": f["label"], "plist": path if os.path.exists(path) else None, "loaded": out.returncode == 0,
+              "log": f["log"], "retry_after": mem.get("retry_after"), "tail": tail(f["log"], 12)})
+    if a.action == "uninstall":
+        subprocess.run(["launchctl", "bootout", "%s/%s" % (domain, f["label"])], capture_output=True)
+        for p in (path, f["shim"]):
+            if os.path.exists(p):
+                os.remove(p)
+        emit({"label": f["label"], "removed": True})
+    data = plistlib.dumps(plist_for(root, a, f)).decode()
+    if a.print:
+        print(data)
+        print(shim_text(root, a))
+        return
+    os.makedirs(agents, exist_ok=True)
+    os.makedirs(HOME, exist_ok=True)
+    with open(f["shim"], "w", encoding="utf-8") as fh:
+        fh.write(shim_text(root, a))
+    subprocess.run(["launchctl", "bootout", "%s/%s" % (domain, f["label"])], capture_output=True)
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(data)
+    out = subprocess.run(["launchctl", "bootstrap", domain, path], capture_output=True, text=True)
+    emit({"label": f["label"], "plist": path, "loaded": out.returncode == 0, "every_min": int(a.every), "log": f["log"],
+          "run_now": "launchctl kickstart %s/%s" % (domain, f["label"]), "error": out.stderr.strip() or None},
+         0 if out.returncode == 0 else 1)
+
+
+def cmd_claims(a):
+    _, root = repo()
+    if a.clear:
+        emit({"issue": a.clear, "cleared": claims.clear(root, a.clear)})
+    emit({"claims": [dict(c, since=dt.datetime.fromtimestamp(float(c.get("at") or 0)).strftime("%Y-%m-%d %H:%M"))
+                     for c in claims.listing(root)]})
+
+
+def tick_flags(s):
+    s.add_argument("--max-sessions", type=int, default=4)
+    s.add_argument("--wait-flows", type=int, default=120, help="phút tối đa chờ flow staging trong một nhịp")
+    s.add_argument("--retry", type=int, default=60, help="phút trước khi thử lại board không đổi sau session không tiến triển")
+    s.add_argument("--session-timeout", type=int, default=360)
+    s.add_argument("--permission-mode", default="auto")
+    s.add_argument("--max-budget-usd", type=float)
+    s.add_argument("--plugin-dir")
+    s.add_argument("--run-args", default="")
+    s.add_argument("--dry-run", action="store_true")
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(prog="agentflow-autorun", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("wake", help="việc agent làm được trên board, đọc bằng code").set_defaults(fn=cmd_wake)
+    s = sub.add_parser("tick", help="một nhịp: mỗi vòng một session claude -p mới")
+    tick_flags(s)
+    s.set_defaults(fn=cmd_tick)
+    s = sub.add_parser("watch", help="nhịp mỗi --every phút, chạy tiền cảnh")
+    s.add_argument("--every", type=int, default=15)
+    tick_flags(s)
+    s.set_defaults(fn=cmd_watch)
+    s = sub.add_parser("schedule", help="lịch launchd chạy tick")
+    s.add_argument("action", choices=("install", "uninstall", "status"))
+    s.add_argument("--every", type=int, default=15)
+    s.add_argument("--print", action="store_true")
+    tick_flags(s)
+    s.set_defaults(fn=cmd_schedule)
+    s = sub.add_parser("claims", help="ticket đang được một session giữ")
+    s.add_argument("--clear", type=int)
+    s.set_defaults(fn=cmd_claims)
+    a = p.parse_args(argv)
+    try:
+        a.fn(a)
+    except RuntimeError as exc:
+        emit({"error": str(exc)}, 1)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

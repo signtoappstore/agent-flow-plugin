@@ -304,7 +304,7 @@ def _check_clarify(clarify, fail, warn):
 
 
 def _check_audit(audit, fail, warn):
-    """`audit` is optional: /agentflow:checklist reads `benchmarks` (apps ux compares the product with)."""
+    """`audit` is optional: /agentflow:audit-improve reads `benchmarks` (apps ux compares the product with)."""
     if audit is None:
         return
     if not isinstance(audit, dict):
@@ -597,9 +597,8 @@ def validate_config(cfg):
     _check_clarify(cfg.get("clarify"), fail, warn)
     _check_audit(cfg.get("audit"), fail, warn)
     _check_improve(cfg.get("improve"), fail, warn)
-    models = (cfg.get("run") or {}).get("models") or {}
-    if not isinstance(models.get("dev") or {}, dict) or not (models.get("dev") or {}).get("default"):
-        fail("run.models.dev.default chưa khai báo")
+    if "models" in (cfg.get("run") or {}):
+        warn("run.models không còn đọc (3.21: model + effort theo plugin, nâng plugin là đồng bộ) — xoá được")
     for event in as_list((cfg.get("notify") or {}).get("events")):
         if event not in NOTIFY_EVENTS:
             fail("notify.events có %r — chỉ nhận: %s" % (event, ", ".join(sorted(NOTIFY_EVENTS))))

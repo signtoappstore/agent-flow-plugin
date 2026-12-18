@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""AgentFlow audit helper (stdlib only): cheap, repeatable evidence for /agentflow:checklist. The auditor reads the few
-files the numbers point at instead of the whole repo, and its findings come back in a shape the checklist can merge,
-rank and file as tickets.
+"""AgentFlow audit helper (stdlib only): cheap, repeatable evidence for /agentflow:audit-improve. The auditor reads the few
+files the numbers point at instead of the whole repo, and its findings come back in a shape the campaign can merge,
+rank and file as tickets. Which areas a run tests, and the coverage map across runs, is bin/agentflow-improve's.
 
   scan [--days N] [--top N] [--depth N] [PATH ...]
         architecture radar of the tracked code under PATH (default: the surfaces of agentflow.yaml, else the repo):
@@ -25,12 +25,6 @@ rank and file as tickets.
         emoji as icons), assets (heavy, raster icons, @2x/@3x and Android densities, unused, missing), app identity (app
         icon, splash, favicon, manifest, share image), brand fonts, copy (l10n, hardcoded text, Vietnamese mixed with
         English), screens without loading/empty/error states, tracking and crash reporting; --map adds the signals of each area
-  plan --map FILE [--prev FILE] [--closed N,N] [--focus TEXT] [--max N]
-        areas to test this run, from the last checklist's coverage map: a bug whose ticket is closed (verify the fix),
-        code changed since the area was last tested, never tested, then the oldest
-  ledger --map FILE --sha SHA [--run FILE] [--prev FILE] [--index FILE] [--tickets ID=#N,...] [--date YYYY-MM-DD]
-        markdown for the checklist issue: `## Sức khoẻ` (one row a run, trend) + `## Bản đồ phủ` (area × role, merged
-        with the last run)
   findings FILE ... [--body ID]
         check + merge the auditors' findings files into one ranked index (one JSON line; exit 1 with errors to fix);
         a finding with `- extends: <lens>:F<k>` adds an expert's view to that finding (panel); --body ID prints that
@@ -1808,17 +1802,9 @@ def cmd_ready(a):
           "areas": sorted(by_area, key=lambda x: -sum(x["signals"].values()))[:max(a.top * 3, 20)]})
 
 
-# ── coverage: plan + ledger ─────────────────────────────────────────────────
+# ── shared: markdown tables, JSON inputs ────────────────────────────────────
 
-COVER_HEAD = "Bản đồ phủ"
-HEALTH_HEAD = "Sức khoẻ"
-VERIFY_HEAD = "Xác minh sửa"
-LAST = "Lần cuối"
-LEVEL_HEAD = "Mức"  # readiness ux graded the last time the area was tested
 LEVELS = ("Prototype", "Beta", "Production")
-TESTED = ("✓", "✗", "⛔")  # pass · bug · denied as it must be; `·` not yet, `—` not for this role
-LAST_RX = re.compile(r"@([0-9a-f]{7,40})\s+(\d{4}-\d{2}-\d{2})")
-TICKET = re.compile(r"#(\d+)")
 
 
 def section(text, head):
@@ -1846,166 +1832,12 @@ def parse_table(block):
     return (rows[0], rows[1:]) if rows else ([], [])
 
 
-def coverage_of(text):
-    """{area: {"cells": {role: cell}, "sha": .., "date": ..}}, roles in table order."""
-    header, rows = parse_table(section(text, COVER_HEAD))
-    if not header:
-        return {}, []
-    roles = [h for h in header[1:] if h not in (LAST, LEVEL_HEAD)]
-    out = {}
-    for row in rows:
-        row = row + [""] * (len(header) - len(row))
-        cells = {r: (row[i + 1] or "·") for i, r in enumerate(header[1:]) if r not in (LAST, LEVEL_HEAD)}
-        last = LAST_RX.search(row[header.index(LAST)]) if LAST in header else None
-        level = row[header.index(LEVEL_HEAD)] if LEVEL_HEAD in header else ""
-        out[row[0]] = {"cells": cells, "sha": last.group(1) if last else None, "date": last.group(2) if last else None,
-                       "level": level if level in LEVELS else None}
-    return out, roles
-
-
-def read_file(path):
-    if not path:
-        return ""
-    try:
-        with open(path, encoding="utf-8") as fh:
-            return fh.read()
-    except OSError as err:
-        emit({"error": "không đọc được %s: %s" % (path, err)}, 3)
-
-
 def load_json(path):
     try:
         with open(path, encoding="utf-8") as fh:
             return json.load(fh)
     except (OSError, ValueError) as err:
         emit({"error": "không đọc được %s: %s" % (path, err)}, 3)
-
-
-def cmd_plan(a):
-    root, _ = context()
-    amap = load_json(a.map)
-    prev, roles = coverage_of(read_file(a.prev))
-    roles = roles or [r["role"] for r in amap.get("roles", [])][:8]
-    closed = {int(n) for n in re.findall(r"\d+", a.closed or "")}
-    changed_since = {}
-    head = git(root, "rev-parse", "HEAD").strip()
-    focus = (a.focus or "").strip().lower()
-    rows = []
-    for order, item in enumerate(amap.get("areas", [])):
-        name, row = item["area"], prev.get(item["area"])
-        if focus and focus not in name.lower() and not any(focus.strip("/") in f.lower() for f in item.get("files", [])):
-            continue
-        cells = row["cells"] if row else {}
-        tested = any(c.startswith(TESTED) for c in cells.values())
-        tickets = {int(n) for c in cells.values() if c.startswith("✗") for n in TICKET.findall(c)}
-        why = None
-        if tickets & closed:
-            why, rank = "verify %s" % " ".join("#%d" % n for n in sorted(tickets & closed)), 0
-        elif row and row["sha"]:
-            sha = row["sha"]
-            if sha not in changed_since:
-                known = git(root, "cat-file", "-t", sha).strip() == "commit"
-                changed_since[sha] = set(git(root, "diff", "--name-only", sha, head).splitlines()) if known and head else None
-            diff = changed_since[sha]
-            if diff and set(item.get("files", [])) & diff:
-                why, rank = "changed since @%s" % sha[:7], 1
-        if why is None and not tested:
-            why, rank = "new", 2
-        if why is None:
-            why, rank = ("open bug" if tickets else "stale %s" % (row["date"] or "?")), 4 if tickets else 3
-        rows.append((rank, (row or {}).get("date") or "", order, name, why, item, cells))
-    rows.sort(key=lambda r: r[:3])  # reason, then the oldest test, then the map's order (screens before API)
-    pick = rows if a.max <= 0 else rows[:a.max]
-    ever = sum(1 for item in amap.get("areas", []) if any(c.startswith(TESTED) for c in (prev.get(item["area"]) or {}).get("cells", {}).values()))
-    emit({"total": len(amap.get("areas", [])), "matched": len(rows), "covered_before": ever, "roles": roles,
-          "missing_accounts": amap.get("missing_accounts", []), "env_files": amap.get("env_files", []),
-          "selected": [{"area": name, "kind": item["kind"], "surface": item.get("surface"), "why": why, "files": item.get("files", [])[:3],
-                        "cells": {r: cells.get(r, "·") for r in roles}, "level": (prev.get(name) or {}).get("level")}
-                       for _, _, _, name, why, item, cells in pick],
-          "left": len(rows) - len(pick),
-          "note": "FOCUS không khớp vùng nào" if focus and not rows else None})
-
-
-def cell_ticket(cell, tickets):
-    """`✗ qa:F3` → `✗ #45` once the finding has its ticket."""
-    def sub(m):
-        return tickets.get(m.group(0), m.group(0))
-    return re.sub(r"\b(?:qa|ux|arch|product):F\d+\b", sub, cell)
-
-
-def cmd_ledger(a):
-    amap = load_json(a.map)
-    prev_text, run_text = read_file(a.prev), read_file(a.run)
-    prev, prev_roles = coverage_of(prev_text)
-    run, run_roles = coverage_of(run_text)
-    roles = run_roles or prev_roles or [r["role"] for r in amap.get("roles", [])][:8]
-    tickets = {}
-    for pair in (a.tickets or "").split(","):
-        if "=" in pair:
-            k, v = pair.split("=", 1)
-            tickets[k.strip()] = v.strip()
-    sha7, date = a.sha[:7], a.date or datetime.date.today().isoformat()
-    names = [i["area"] for i in amap.get("areas", [])]
-    unknown = [n for n in run if n not in names]
-    if unknown:  # a screen the map cannot see (no route): kept, but a typo of an area name would be a second row
-        sys.stderr.write("vùng không có trong map (giữ thành dòng riêng): %s\n" % ", ".join(unknown))
-    names += unknown
-    index = load_json(a.index) if a.index else {}
-    graded = {g["area"]: g["level"] for g in index.get("ready", [])}
-    stray = sorted(n for n in graded if n not in run)
-    if stray:  # only an area tested this run gets a grade: the images ux judged are of this run
-        sys.stderr.write("mức của vùng không test lượt này (bỏ qua): %s\n" % ", ".join(stray))
-    table, covered, roles_hit, levels = [], 0, set(), collections.Counter()
-    for name in names:
-        old, new = prev.get(name), run.get(name)
-        cells, last = {}, ""
-        level = (graded.get(name) if new else None) or (old or {}).get("level")
-        if level:
-            levels[level] += 1
-        for r in roles:
-            cell = (new or {}).get("cells", {}).get(r) or "·"
-            if cell == "·" and old:
-                cell = old["cells"].get(r, "·")
-            cells[r] = cell_ticket(cell, tickets)
-        if new:
-            last = "@%s %s" % (sha7, date)
-        elif old and old["sha"]:
-            last = "@%s %s" % (old["sha"][:7], old["date"])
-        hit = [r for r in roles if cells[r].startswith(TESTED)]
-        covered += 1 if hit else 0
-        roles_hit.update(hit)
-        table.append("| %s | %s | %s | %s |" % (name, " | ".join(cells[r] for r in roles), level or "·", last or "—"))
-    before = sum(1 for n in names if any(c.startswith(TESTED) for c in (prev.get(n) or {}).get("cells", {}).values()))
-    verified = re.findall(r"#\d+\s*(✓|✗)", section(run_text, VERIFY_HEAD))
-    ok, bad = verified.count("✓"), verified.count("✗")
-    sev = index.get("by_sev", {})
-    regressed = sum(1 for f in index.get("findings", []) if f.get("regressed"))
-    total = len(names) or 1
-    hist_head, hist_rows = parse_table(section(prev_text, HEALTH_HEAD))
-    rated = sum(levels.values())
-    production = ("%d/%d" % (levels["Production"], rated)) if rated else "—"
-    row = "| %s | @%s | %d/%d (%d%%) | %d/%d | %s | %d | %d | %d | %d | %s |" % (
-        date, sha7, covered, len(names), round(100.0 * covered / total), len(roles_hit), len(roles), production,
-        sev.get("cao", 0), sev.get("vừa", 0), sev.get("thấp", 0), regressed, ("%d/%d" % (ok, ok + bad)) if ok + bad else "—")
-    history = []
-    for r in hist_rows:
-        if len(r) == 9:  # a run before readiness was graded
-            r = r[:4] + ["—"] + r[4:]
-        if len(r) >= 10:
-            history.append("| " + " | ".join(r) + " |")
-    readiness = (" · mức %d Production · %d Beta · %d Prototype / %d vùng đã chấm" % (
-        levels["Production"], levels["Beta"], levels["Prototype"], rated)) if rated else ""
-    out = ["## %s" % HEALTH_HEAD, "",
-           "Phủ vùng %d/%d → %d/%d · role đã test %d/%d (%s) · xác minh sửa %d ✓ %d ✗%s" % (
-               before, len(names), covered, len(names), len(roles_hit), len(roles), ", ".join(sorted(roles_hit)) or "—", ok, bad,
-               readiness), "",
-           "| Ngày | @sha | Vùng đã phủ | Role | Production | Cao | Vừa | Thấp | Tái phát | Xác minh sửa |",
-           "|---|---|---|---|---|---|---|---|---|---|"] + history[-9:] + [row, "",
-           "## %s" % COVER_HEAD, "",
-           "`✓` đạt · `✗ #n` lỗi · `⛔` bị chặn đúng quyền · `·` chưa test · `—` không áp dụng · Mức: Prototype · Beta · Production "
-           "(ux chấm vùng test lượt đó)", "",
-           "| Vùng | %s | %s | %s |" % (" | ".join(roles), LEVEL_HEAD, LAST), "|---|%s---|---|" % ("---|" * len(roles))] + table
-    print("\n".join(out))
 
 
 # ── findings ────────────────────────────────────────────────────────────────
@@ -2280,25 +2112,11 @@ def main(argv=None):
     s.add_argument("--map", help="JSON của `map`: thêm tín hiệu theo vùng")
     s.add_argument("--top", type=int, default=8, help="số dòng tối đa mỗi danh sách")
     s.add_argument("paths", nargs="*")
-    s = sub.add_parser("plan", help="vùng nên test lượt này theo bản đồ phủ lần trước")
-    s.add_argument("--map", required=True, help="JSON của `map`")
-    s.add_argument("--prev", help="body issue checklist lần trước (có `## Bản đồ phủ`)")
-    s.add_argument("--closed", help="số ticket đã đóng, phẩy: vùng có lỗi đó cần xác minh sửa")
-    s.add_argument("--focus", help="chỉ vùng có tên hoặc file chứa chuỗi này")
-    s.add_argument("--max", type=int, default=15, help="số vùng tối đa (0 = tất cả; mặc định 15)")
-    s = sub.add_parser("ledger", help="markdown Sức khoẻ + Bản đồ phủ cho issue checklist")
-    s.add_argument("--map", required=True)
-    s.add_argument("--run", help="bảng phủ của lượt này (qa viết); không có = lượt chỉ soát tĩnh")
-    s.add_argument("--sha", required=True)
-    s.add_argument("--prev")
-    s.add_argument("--index", help="JSON của `findings` (đếm mức độ, tái phát, mức sẵn sàng của vùng)")
-    s.add_argument("--tickets", help="id phát hiện → ticket, vd qa:F1=#45,ux:F2=#46")
-    s.add_argument("--date")
     s = sub.add_parser("findings", help="kiểm + gộp file phát hiện của auditor")
     s.add_argument("files", nargs="+")
     s.add_argument("--body", help="in body ticket của một mục, vd qa:F2")
     a = p.parse_args(argv)
-    {"scan": cmd_scan, "flows": cmd_flows, "map": cmd_map, "ready": cmd_ready, "plan": cmd_plan, "ledger": cmd_ledger, "findings": cmd_findings}[a.cmd](a)
+    {"scan": cmd_scan, "flows": cmd_flows, "map": cmd_map, "ready": cmd_ready, "findings": cmd_findings}[a.cmd](a)
 
 
 if __name__ == "__main__":

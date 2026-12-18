@@ -13,6 +13,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -303,7 +304,6 @@ types: {Bug: fix}
 labels: {agent: agentflow, blocked: blocked, needs_info: needs-info, changes_requested: changes-requested, qc_failed: qc-failed, qc_manual: qc-manual}
 git: {base: master, protected: [], branch: "{type}/{issue}-{slug}"}
 staging: {branch: staging, url: "https://s.example"}
-run: {models: {dev: {default: opus}}}
 """ % URL
 
 
@@ -420,6 +420,19 @@ class Doctor(BoardCase):
         code, out = self.doctor()
         self.assertEqual(code, 0, out)
         self.assertIn("không có branch protection", out)
+
+    def test_warns_on_a_long_claude_md(self):
+        os.makedirs(os.path.join(self.repo, "web"))
+        self.write_config(CONFIG + 'surfaces:\n  web:\n    path: "web/"\n    check: "true"\n')
+        for rel, size in (("CLAUDE.md", 3000), ("web/CLAUDE.md", 20000)):
+            with open(os.path.join(self.repo, rel), "w") as fh:
+                fh.write("x" * size)
+        code, out = self.doctor()
+        self.assertEqual(code, 0, out)
+        self.assertIn("⚠ CLAUDE.md dài: web/CLAUDE.md 20.0k ký tự", out)
+        self.assertNotIn(" CLAUDE.md 3.0k", out)
+        os.remove(os.path.join(self.repo, "web", "CLAUDE.md"))
+        self.assertNotIn("CLAUDE.md dài", self.doctor()[1])
 
     def test_warns_on_duplicate_github_mcp(self):
         with open(os.path.join(self.repo, ".mcp.json"), "w") as fh:
@@ -1207,6 +1220,100 @@ class TicketIO(BoardCase):
                 self.assertTrue(comment.startswith("[AF:SYS] abort"))
 
 
+class SysTransitions(TicketIO):
+    """`sys <event>`: each orchestrator SYS transition of dispatch §3 is one call doing the writes in protocol §6 order."""
+
+    def sent(self):
+        return {u.split("/repos/acme/app")[-1] + m: json.loads(d) for m, u, d in self.gh.calls if d and "/repos/" in u}
+
+    def status(self):
+        return [json.loads(d)["variables"]["o"] for m, u, d in self.gh.calls if d and b"updateProjectV2ItemFieldValue" in d]
+
+    def test_feedback_sends_the_ticket_back_to_dev_as_a_draft(self):
+        self.ticket(status="Ready to Merge", body=self.BODY.replace("stage: in_review", "stage: ready_to_merge"))
+        code, out = self.run_cmd("sys", "acme/app", "--issue", "42", "feedback", "--expect", "ready_to_merge")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.writes(), [("PATCH", "/issues/42"), ("POST", "/issues/42/comments"), ("PUT", "/issues/42/labels"),
+                                         ("POST", "convertPullRequestToDraft"), ("POST", "updateProjectV2ItemFieldValue")])
+        sent = self.sent()
+        self.assertIn("stage: in_progress\n", sent["/issues/42PATCH"]["body"])
+        self.assertIn("next: DEV xử lý góp ý trên PR #57", sent["/issues/42PATCH"]["body"])
+        self.assertEqual(sent["/issues/42/commentsPOST"]["body"], "[AF:SYS] feedback")
+        self.assertEqual(sent["/issues/42/labelsPUT"]["labels"], ["agentflow", "changes-requested"])
+        self.assertEqual(self.status(), ["o2"])
+
+    def test_qc_failed_counts_a_round_once_and_escalates_past_the_limit_without_writing(self):
+        self.ticket(status="In QC", body=self.BODY.replace("stage: in_review", "stage: in_qc\nqc_round: 1"))
+        code, out = self.run_cmd("sys", "acme/app", "--issue", "42", "qc-failed")
+        self.assertEqual(code, 0, out)
+        body = self.sent()["/issues/42PATCH"]["body"]
+        self.assertIn("stage: ready\n", body)
+        self.assertIn("qc_round: 2", body)
+        self.assertEqual(self.sent()["/issues/42/labelsPUT"]["labels"], ["agentflow"])
+        self.gh.routes.clear()
+        self.gh.calls.clear()
+        self.ticket(status="Ready", body=self.BODY.replace("stage: in_review", "stage: ready\nqc_round: 2"))  # a rerun after a crash
+        code, out = self.run_cmd("sys", "acme/app", "--issue", "42", "qc-failed")
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("/issues/42PATCH", self.sent())  # the round was counted before the crash: state stays as it is
+        self.gh.routes.clear()
+        self.gh.calls.clear()
+        self.ticket(status="In QC", body=self.BODY.replace("stage: in_review", "stage: in_qc\nqc_round: 2"))
+        code, out = self.run_cmd("sys", "acme/app", "--issue", "42", "qc-failed")
+        self.assertEqual(code, 3, out)
+        self.assertEqual(json.loads(out.splitlines()[-1]), {"issue": 42, "escalate": True, "qc_round": 3})
+        self.assertEqual(self.writes(), [])
+
+    def test_qc_manual_pass_undrafts_before_the_labels_go(self):
+        self.ticket(status="Ready to Merge", body=self.BODY.replace("stage: in_review", "stage: in_qc"), draft=True)
+        code, out = self.run_cmd("sys", "acme/app", "--issue", "42", "qc-manual-pass")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.writes(), [("PATCH", "/issues/42"), ("POST", "/issues/42/comments"), ("POST", "markPullRequestReadyForReview"),
+                                         ("PUT", "/issues/42/labels")])
+        body = self.sent()["/issues/42PATCH"]["body"]
+        self.assertIn("stage: ready_to_merge", body)
+        self.assertIn("review_round: 0", body)
+        self.assertEqual(self.status(), [])  # the person moved the card already
+
+    def test_reopened_keeps_the_design_and_counts_the_old_pr(self):
+        self.ticket(status="Done", body=self.BODY.replace("stage: in_review", "stage: done\nprev_pr: 31"))
+        code, out = self.run_cmd("sys", "acme/app", "--issue", "42", "reopened", "--note", "PR #57 — lỗi khi xuất file rỗng")
+        self.assertEqual(code, 0, out)
+        body = self.sent()["/issues/42PATCH"]["body"]
+        state = board._state_block(body)
+        self.assertEqual((state["design"], state["prev_pr"], state["stage"], state["review_round"]), ("4be0a17", "31,57", "ready", "0"))
+        self.assertNotIn("step", state)
+        self.assertNotIn("pr", state)
+        self.assertEqual(self.sent()["/issues/42/commentsPOST"]["body"], "[AF:SYS] reopened — PR #57 — lỗi khi xuất file rỗng")
+        self.assertEqual(self.sent()["/issues/42/labelsPUT"]["labels"], [])
+        self.assertEqual(self.status(), ["o1"])
+
+    def test_plan_prints_the_writes_and_writes_nothing(self):
+        self.ticket(status="Ready to Merge", body=self.BODY.replace("stage: in_review", "stage: in_qc"), draft=True)
+        code, out = self.run_cmd("sys", "acme/app", "--issue", "42", "qc-manual-pass", "--plan")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.writes(), [])
+        steps = [json.loads(line) for line in out.strip().splitlines()]
+        self.assertEqual(steps, [{"set": ["stage=ready_to_merge", "review_round=0", "qc_round=0"], "draft": "false", "comment": "[AF:SYS] qc-manual-pass"},
+                                 {"remove": ["qc_manual", "qc_failed"]}])
+
+    def test_done_and_stuck(self):
+        self.ticket(status="Ready to Merge")
+        code, out = self.run_cmd("sys", "acme/app", "--issue", "42", "done")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.writes(), [("POST", "/issues/42/comments"), ("PUT", "/issues/42/labels"), ("POST", "updateProjectV2ItemFieldValue")])
+        self.assertEqual(self.status(), ["o6"])
+        self.gh.routes.clear()
+        self.gh.calls.clear()
+        self.ticket()
+        code, out = self.run_cmd("sys", "acme/app", "--issue", "42", "stuck", "--note", "dev dừng không có RESULT, ticket ở in_review")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.sent()["/issues/42/labelsPUT"]["labels"], ["agentflow", "qc-manual", "blocked"])
+        self.assertTrue(self.sent()["/issues/42/commentsPOST"]["body"].startswith("[AF:SYS] stuck — dev dừng không có RESULT"))
+        self.assertEqual(self.notified[0][0], "blocked")
+        self.assertEqual(self.status(), [])
+
+
 class Autopilot(BoardCase):
     """`unblock` puts a ticket parked behind an open issue back in the queue; `ops` runs a staging command of the config."""
 
@@ -1262,6 +1369,20 @@ class Autopilot(BoardCase):
         self.assertEqual((res["exit"], res["tail"]), (3, ["token=***"]))
         with open(res["log"]) as fh:
             self.assertNotIn("s3cr3t-value", fh.read())
+
+    def test_ops_logs_older_than_two_weeks_are_dropped(self):
+        logs = os.path.join(self.root, "home", ".claude", "agentflow", "ops")
+        os.makedirs(logs, exist_ok=True)
+        old, recent, other = (os.path.join(logs, n) for n in ("app-health-old.log", "app-health-new.log", "notes.txt"))
+        for path in (old, recent, other):
+            with open(path, "w") as fh:
+                fh.write("x")
+        month = time.time() - 30 * 86400
+        os.utime(old, (month, month))
+        os.utime(other, (month, month))
+        code, out = self.run_cmd("ops", "acme/app", "health")
+        self.assertEqual(code, 0, out)
+        self.assertEqual((os.path.exists(old), os.path.exists(recent), os.path.exists(other)), (False, True, True))
 
     def test_ops_lists_refuses_unknown_and_times_out(self):
         code, out = self.run_cmd("ops", "acme/app", "--list")

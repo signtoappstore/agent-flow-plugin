@@ -22,6 +22,7 @@ points at a local server, and GITHUB_TOKEN / GH_TOKEN are fake so a stray `gh` c
 """
 
 import argparse
+import glob
 import http.server
 import json
 import os
@@ -59,7 +60,7 @@ design: {figma: false, repo: []}
 staging: {branch: staging, url: "", notes: "", skip_checks: ["distribute-*"]}
 clarify: {task: auto, implement: auto}  # no one answers a question under claude -p
 people: {po: [acme-po], qc: [acme-qc], reviewers: [acme-rev]}
-run: {parallel: %(parallel)d, max_tasks: %(tasks)d, max_review_rounds: 3, max_qc_rounds: 2, max_test_rounds: 3, models: {dev: {default: %(model)s}, sa: %(model)s}}
+run: {parallel: %(parallel)d, max_tasks: %(tasks)d, max_review_rounds: 3, max_qc_rounds: 2, max_test_rounds: 3}
 notify: {telegram: false, events: [blocked]}
 """
 ISSUE_BODY = """### Vấn đề và mục tiêu
@@ -78,7 +79,7 @@ def git(cwd, *args):
     return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
 
 
-def make_repo(base, model, parallel=1, tasks=1):
+def make_repo(base, parallel=1, tasks=1):
     bare = os.path.join(base, "origin.git")
     repo = os.path.join(base, "app")
     git(base, "init", "-q", "--bare", "-b", "master", bare)
@@ -91,7 +92,7 @@ def make_repo(base, model, parallel=1, tasks=1):
     with open(os.path.join(repo, ".gitignore"), "w") as fh:
         fh.write(".claude/settings.local.json\n.claude/worktrees/\n__pycache__/\n")
     with open(os.path.join(repo, "agentflow.yaml"), "w") as fh:
-        fh.write(AGENTFLOW_YAML % {"model": model, "parallel": parallel, "tasks": tasks})
+        fh.write(AGENTFLOW_YAML % {"parallel": parallel, "tasks": tasks})
     with open(os.path.join(repo, "calc.py"), "w") as fh:
         fh.write("def add(a, b):\n    return a + b\n")
     with open(os.path.join(repo, "test_calc.py"), "w") as fh:
@@ -238,7 +239,7 @@ def seed_scenario(scenario, repo, state):
     state["issue"]["comments"] = [bot(i + 1, b) for i, b in enumerate(comments)]
 
 
-def make_plugin(base, state_path, bare):
+def make_plugin(base, state_path, bare, model):
     copy = os.path.join(base, "agentflow")
     shutil.copytree(PLUGIN, copy, ignore=shutil.ignore_patterns("__pycache__", "results"))
     manifest = os.path.join(copy, ".claude-plugin", "plugin.json")
@@ -247,6 +248,11 @@ def make_plugin(base, state_path, bare):
     meta["defaultEnabled"] = True
     with open(manifest, "w", encoding="utf-8") as fh:
         json.dump(meta, fh, ensure_ascii=False, indent=2)
+    for path in glob.glob(os.path.join(copy, "agents", "*.md")):  # model lives in the plugin, not agentflow.yaml: the copy runs --model
+        with open(path, encoding="utf-8") as fh:
+            text = re.sub(r"^model: \S+$", "model: " + model, fh.read(), count=1, flags=re.M)
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(text)
     with open(os.path.join(copy, ".mcp.json"), "w") as fh:
         json.dump({"mcpServers": {"github": {"command": sys.executable, "args": [os.path.join(HERE, "fake_github.py")], "env": {"AF_E2E_STATE": state_path, "AF_E2E_BARE": bare}}}}, fh)
     return copy
@@ -255,6 +261,7 @@ def make_plugin(base, state_path, bare):
 def serve_checks(bare, scenario, seeded_head, state_path):
     """What `agentflow-board checks`, `feedback` and `precheck` read. The staging pipeline is green on whatever the head is, except in the
     pipeline-* scenarios, where the head as seeded stays failing or silent."""
+    fake_github.BARE = bare  # writes of agentflow-board apply in this process, as the MCP server's do in its own
     failing = {"status": "completed", "conclusion": "failure", "name": "build", "html_url": "http://local/1"}
     release = {"status": "in_progress", "conclusion": None, "name": "distribute-mobile", "html_url": "http://local/2"}  # never waited for
 
@@ -290,8 +297,11 @@ def serve_checks(bare, scenario, seeded_head, state_path):
                     t = fake_github.ticket(state, **({"pr": n} if kind == "pulls" else {"issue": n}))
                     pr = t.get("pr") or {}
                     if kind == "pulls" and pr:
-                        body, code = {"state": pr["state"], "draft": pr["draft"], "base": {"ref": pr["base"]}, "body": pr["body"],
-                                      "mergeable": True, "mergeable_state": "clean", "head": {"sha": git(bare, "rev-parse", pr["head"])}}, 200
+                        body, code = {"number": pr["number"], "node_id": "PR_%d" % pr["number"], "state": pr["state"], "draft": pr["draft"],
+                                      "base": {"ref": pr["base"]}, "body": pr["body"], "html_url": "https://github.com/acme/app/pull/%d" % pr["number"],
+                                      "mergeable": True, "mergeable_state": "clean", "head": {"sha": git(bare, "rev-parse", pr["head"]), "ref": pr["head"]}}, 200
+                        stat = [int(x) for x in re.findall(r"(\d+) (?:files? changed|insertions?|deletions?)", git(bare, "diff", "--shortstat", "%s...%s" % (pr["base"], pr["head"])))]
+                        body.update(zip(("changed_files", "additions", "deletions"), stat + [0] * (3 - len(stat))))
                     elif rest.endswith("/comments"):
                         body, code = t["issue"]["comments"], 200
                     elif kind == "issues":
@@ -308,19 +318,37 @@ def serve_checks(bare, scenario, seeded_head, state_path):
             self.end_headers()
             self.wfile.write(payload)
 
-        def do_POST(self):
-            payload = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
-            with open(state_path, encoding="utf-8") as fh:
-                state = json.load(fh)
-            try:
-                body = {"data": fake_github.graphql(payload.get("query", ""), state, payload.get("variables"))}
-            except ValueError as exc:
-                body = {"errors": [{"message": str(exc)}]}
+        def reply(self, code, body):
             payload = json.dumps(body).encode()
-            self.send_response(200 if self.path == "/graphql" else 404)
+            self.send_response(code)
             self.send_header("Content-Type", "application/json")
             self.end_headers()
             self.wfile.write(payload)
+
+        def write(self):
+            """agentflow-board transition/sys: the REST writes, applied as the MCP call each stands for."""
+            payload = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+            if self.path == "/graphql":
+                with fake_github.locked(state_path) as state:
+                    try:
+                        return self.reply(200, {"data": fake_github.graphql(payload.get("query", ""), state, payload.get("variables"))})
+                    except ValueError as exc:
+                        return self.reply(200, {"errors": [{"message": str(exc)}]})
+            m = re.fullmatch(r"/repos/acme/app/issues/(\d+)(/comments|/labels)?", self.path.split("?")[0])
+            if not m:
+                return self.reply(404, {"message": "Not Found"})
+            n, kind = int(m.group(1)), m.group(2)
+            with fake_github.locked(state_path) as state:
+                if self.command == "POST" and kind == "/comments":
+                    return self.reply(201, fake_github.record(state, "add_issue_comment", {"issue_number": n, "body": payload.get("body", "")}))
+                if self.command == "PUT" and kind == "/labels":
+                    fake_github.record(state, "issue_write", {"method": "update", "issue_number": n, "labels": payload.get("labels", [])})
+                    return self.reply(200, [{"name": x} for x in payload.get("labels", [])])
+                if self.command == "PATCH" and not kind:
+                    return self.reply(200, fake_github.record(state, "issue_write", dict(payload, method="update", issue_number=n)))
+            return self.reply(404, {"message": "Not Found"})
+
+        do_POST = do_PATCH = do_PUT = write
 
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -496,7 +524,7 @@ def main():
     base = os.path.realpath(tempfile.mkdtemp(prefix="af-e2e-"))
     state_path = os.path.join(base, "github.json")
     multi = a.scenario == "multi"
-    repo, bare = make_repo(base, a.model, a.parallel or (2 if multi else 1), 3 if multi else 1)
+    repo, bare = make_repo(base, a.parallel or (2 if multi else 1), 3 if multi else 1)
     master_before = git(bare, "rev-parse", "master")
     state = {"status": "Ready", "status_history": [], "calls": [], "pr": None,
              "issue": {"number": 42, "title": "Thêm hàm chia vào calc.py", "state": "open", "body": ISSUE_BODY, "labels": ["Feature"], "assignees": [], "comments": []}}
@@ -505,7 +533,7 @@ def main():
     person_at_work(repo)
     with open(state_path, "w", encoding="utf-8") as fh:
         json.dump(state, fh, ensure_ascii=False)
-    plugin = make_plugin(base, state_path, bare)
+    plugin = make_plugin(base, state_path, bare, a.model)
     server = serve_checks(bare, a.scenario, git(bare, "rev-parse", "staging"), state_path)
     env = dict(os.environ, GITHUB_TOKEN="fake-e2e", GH_TOKEN="fake-e2e", AGENTFLOW_JOURNAL=os.path.join(base, "journal.jsonl"),
                AGENTFLOW_GITHUB_API="http://127.0.0.1:%d" % server.server_address[1], AGENTFLOW_STALL_MINUTES="2")  # pipeline-timeout

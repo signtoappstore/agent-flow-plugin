@@ -44,7 +44,7 @@ Bắt buộc **full scope** (mọi scope classic token trừ `delete_repo`, `adm
 ## 4. Repo + convention (đọc từ repo, đề xuất, người chốt)
 
 1. `agentflow-board repo <owner/repo của remote>` → canonical (`redirected: true` → báo một dòng, dùng canonical), owner type, default branch.
-2. Đọc nếu có: `CONTRIBUTING.md`, `CLAUDE.md`, `.github/pull_request_template.md`, `.github/ISSUE_TEMPLATE/`, `.github/workflows/` (tên file), `git branch -r --sort=-committerdate | head -15`, `git log origin/<default> --format=%s -15`.
+2. Đọc nếu có (`CLAUDE.md` đã trong context): `CONTRIBUTING.md`, `.github/pull_request_template.md`, `.github/ISSUE_TEMPLATE/`, `.github/workflows/` (tên file), `git branch -r --sort=-committerdate | head -15`, `git log origin/<default> --format=%s -15`.
 3. Đề xuất một bảng, người sửa/chốt:
 
 | Key | Cách đề xuất |
@@ -81,7 +81,7 @@ Chi tiết + lệnh: `${CLAUDE_PLUGIN_ROOT}/skills/init/references/board-setup.m
 - **people**: `po`, `qc`, `reviewers` (GitHub login) — gợi ý từ assignee/collaborator. Mention chính token owner không tạo notification.
 - **Telegram**: dùng không? Có → `notify.telegram: true`; kiểm `agentflow-settings has TELEGRAM_BOT_TOKEN && agentflow-settings has TELEGRAM_CHAT_ID`; thiếu → người ghi bằng `set-secret` (có hiệu lực ngay), chưa có thì giữ `notify.telegram: false`.
 - **staging**: `url` (API/web), `notes` (path secret folder của project chứa app id, tài khoản test, vd `secret/staging/` — gitignored, không nằm trong `forbidden`), `workflows` (file workflow agent được dispatch trên staging, vd `[staging.yml]`). Kiểm trong `.github/workflows/`: workflow deploy staging có `workflow_dispatch`, ô bật/tắt từng phần là input boolean có mô tả rõ (agent đọc mô tả để chọn theo task), báo check về commit và bao trùm bước deploy server/web; không có → nói rõ DEV không deploy được. Không đề xuất workflow deploy production. Nhánh staging phải cho push trực tiếp, không bật rule bắt buộc PR hay status check trước khi push.
-- **run**: giữ mặc định (`parallel 2`, `max_tasks 5`, `max_review_rounds 3`, `max_qc_rounds 2`, `max_test_rounds 3`, SA opus, DEV opus) trừ khi người muốn đổi.
+- **run**: giữ mặc định (`parallel 2`, `max_tasks 5`, `max_review_rounds 3`, `max_qc_rounds 2`, `max_test_rounds 3`) trừ khi người muốn đổi. Model, effort của agent do plugin quyết, không nằm trong config.
 
 ## 9. Ghi file
 

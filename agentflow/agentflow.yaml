@@ -107,9 +107,9 @@ clarify:
 # Autopilot theo ticket: chọn "Tự quyết theo đề xuất" ở câu hỏi bất kỳ, trả lời AUTO trên GitHub hay /agentflow:do #n --auto
 # ⇒ agent tự quyết mọi cổng quyết định của riêng ticket đó (kể cả Ready), ghi căn cứ; QC tay và merge vẫn của người.
 
-# ── CHECKLIST (tuỳ chọn) ─────────────────────────────────────────────────────
+# ── AUDIT (tuỳ chọn) ─────────────────────────────────────────────────────────
 audit:
-  benchmarks: []               # app/web cùng lĩnh vực làm mốc "đạt production" cho /agentflow:checklist, vd ["Tên app", "https://…"].
+  benchmarks: []               # app/web cùng lĩnh vực làm mốc "đạt production" cho /agentflow:audit-improve, vd ["Tên app", "https://…"].
                                # Trống ⇒ ux tự tìm bằng từ khoá lĩnh vực chung (không gửi tên sản phẩm, code). Mục từ mốc này chỉ là Improvement
 
 # ── AUDIT-IMPROVE (tuỳ chọn) ─────────────────────────────────────────────────
@@ -141,9 +141,7 @@ run:
   max_test_rounds: 3           # số vòng DEV tự sửa khi flow fail trên staging trong một lượt; hết vòng → lỗi block lên issue
   max_regression: 6            # số flow có sẵn tối đa SA chọn chạy lại mỗi ticket (ngoài flow của ticket); phần dư → Đề xuất kiểm chứng thêm
   context_budget: 180000       # token context một lượt DEV; vượt ⇒ hook nhắc DEV checkpoint ở ranh giới bước gần nhất, lượt sau context mới (0 = tắt)
-  models:
-    dev: { default: opus }        # thêm key theo Size để đổi model, vd L: fable. Effort nằm ở frontmatter của agent
-    sa: opus                     # SA thiết kế trước DEV + review. Config bản 2.x ghi `reviewer:` vẫn được đọc
+  # Model + effort của SA/DEV/Audit do plugin quyết (frontmatter agent + luật rủi ro), không khai ở đây: nâng plugin là mọi repo đồng bộ
 
 # ── NOTIFY ───────────────────────────────────────────────────────────────────
 notify:

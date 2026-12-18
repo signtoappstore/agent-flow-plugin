@@ -14,11 +14,8 @@ Mục tiêu: chỉ ra chỗ giao diện **làm người dùng nhầm, chậm, b�
 
 ## 3. Soát trải nghiệm
 
-- **Thứ bậc, nhịp**: mỗi màn một hành động chính nổi bật; tiêu đề, nội dung, phụ đề tách rõ; khoảng cách theo thang token (4/8), canh lề thẳng, mật độ hợp role; cỡ chữ ≤ 5 bậc.
-- **Nhất quán**: cùng hành động cùng nhãn, vị trí, kiểu nút, icon; cùng component cho cùng việc; màu mang nghĩa (lỗi, cảnh báo, thành công) thống nhất.
-- **Trạng thái**: phản hồi ngay khi bấm; loading có chỉ báo; rỗng có hướng dẫn + hành động; lỗi nói làm gì tiếp, giữ dữ liệu đã nhập; thành công được xác nhận; disabled nói vì sao.
-- **Form, điều hướng**: nhãn luôn thấy, kiểm tra tại ô, bàn phím đúng kiểu; biết mình ở đâu, quay lại được, không ngõ cụt; hành động không hoàn tác được thì xác nhận.
-- **Hiển thị, tiếp cận**: chữ cắt/tràn, dấu tiếng Việt bị xén, tai thỏ, bàn phím che ô, chữ lớn, dark mode; tương phản ≥ 4.5:1, vùng chạm ≥ 44pt/48dp, icon bấm được có nhãn, không truyền nghĩa chỉ bằng màu.
+- **Nguyên lý**: đọc `${CLAUDE_PLUGIN_ROOT}/references/ux.md`, soát mọi màn theo U1–U9, bằng chứng theo `ux.md` §Audit.
+- **Nhịp thị giác**: tiêu đề, nội dung, phụ đề tách rõ; khoảng cách theo thang token (4/8), canh lề thẳng, mật độ hợp role; cỡ chữ ≤ 5 bậc.
 
 ## 4. Soát mức production
 

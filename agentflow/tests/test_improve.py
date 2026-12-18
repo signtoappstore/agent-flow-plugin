@@ -182,6 +182,133 @@ class State(unittest.TestCase):
         self.assertIsNone(imp.worst_level([]))
 
 
+COVER_RUN = ("## Bản đồ phủ\n\n| Vùng | admin | member | guest |\n|---|---|---|---|\n"
+             "| mobile /pt/bookings | ✓ | ✗ qa:F1 | ⛔ |\n| mobile /pay/transfer | ✓ | · | · |\n| mobile / | · | · | · |\n\n"
+             "## Xác minh sửa\n- #12 ✓\n- #13 ✗\n")
+LEGACY_BODY = ("Phạm vi: cả sản phẩm\n\n## Sức khoẻ\n\n| Ngày | @sha |\n|---|---|\n| 2026-11-01 | @aaaaaaa |\n\n"
+               "## Bản đồ phủ\n\n| Vùng | admin | member | Mức | Lần cuối |\n|---|---|---|---|---|\n"
+               "| mobile /pt/bookings | ✓ | ✗ #12 | Beta | @aaaaaaa 2026-11-01 |\n| mobile /auth | · | · | · | — |\n\n"
+               "## Sổ phát hiện\n\n| # | fp | sev | tiêu đề | ticket |\n|---|---|---|---|---|\n"
+               "| 1 | `qa/pt/booking-list` | cao | Lịch PT trống | #12 |\n| 2 | `ux/pay/copy` | thấp | Chữ | ghi nhận |\n"
+               "| 3 | `arch/auth/token` | vừa | Token | đã có #9 |\n\nagentflow-checklist\n")
+
+
+class Coverage(unittest.TestCase):
+    """The campaign issue is the audit's only state: the coverage map (area × role) of 3.14–3.21 checklists lives in it."""
+
+    def test_run_merges_into_the_map_and_round_trips(self):
+        state = imp.parse_state("")
+        state["coverage"]["mobile /"] = {"cells": {"admin": "✓"}, "sha": "aaaaaaa", "date": "2026-11-01", "level": "Beta"}
+        state["roles"] = ["admin"]
+        tested, ok, bad = imp.merge_coverage(state, COVER_RUN, "b" * 40, "2026-12-18", {"qa:F1": "#45"},
+                                             {"mobile /pt/bookings": "Prototype", "mobile /": "Production"})
+        self.assertEqual(sorted(tested), ["mobile /pay/transfer", "mobile /pt/bookings"])
+        self.assertEqual((ok, bad), (1, 1))
+        self.assertEqual(state["roles"], ["admin", "member", "guest"])
+        row = state["coverage"]["mobile /pt/bookings"]
+        self.assertEqual((row["cells"]["member"], row["sha"], row["level"]), ("✗ #45", "bbbbbbb", "Prototype"))
+        self.assertEqual(state["coverage"]["mobile /"]["level"], "Beta")  # graded without a test this run: ignored
+        body = imp.render("o/r", state, imp.group_features(AREAS), {}, {}, 12)
+        self.assertIn("## Bản đồ phủ (3/12 vùng đã test)", body)
+        self.assertIn("| mobile /pt/bookings | ✓ | ✗ #45 | ⛔ | Prototype | @bbbbbbb 2026-12-18 |", body)
+        back = imp.parse_state(body)
+        self.assertEqual(back["coverage"], state["coverage"])
+        self.assertNotIn("coverage", body.split("<!-- agentflow:improve")[1])  # the table is the store, not the JSON
+
+    def test_a_long_map_drops_its_oldest_rows_to_fit_the_issue(self):
+        state = imp.parse_state("")
+        state["roles"] = ["admin"]
+        for i in range(3000):
+            state["coverage"]["web /area-%04d" % i] = {"cells": {"admin": "✓"}, "sha": "a" * 7,
+                                                        "date": "2026-%02d-01" % (1 + i % 12), "level": None}
+        body = imp.render("o/r", state, [], {}, {})
+        self.assertLess(len(body), 65536)
+        kept = imp.parse_state(body)["coverage"]
+        self.assertTrue(kept and len(kept) < 3000)
+        self.assertEqual({r["date"] for r in kept.values()} & {"2026-01-01"}, set())  # the oldest went first
+
+    def test_legacy_checklist_issue_imports_ledger_and_map(self):
+        state = imp.parse_state("")
+        imp.apply_legacy(state, LEGACY_BODY)
+        self.assertEqual(state["ledger"]["qa/pt/booking-list"], {"sev": "cao", "feature": "", "ticket": 12, "state": "ticket"})
+        self.assertEqual(state["ledger"]["ux/pay/copy"]["state"], "ghi nhận")
+        self.assertEqual(state["ledger"]["arch/auth/token"]["ticket"], 9)
+        self.assertEqual(list(state["coverage"]), ["mobile /pt/bookings"])  # an untested row is not coverage
+        self.assertEqual(state["roles"], ["admin", "member"])
+        self.assertEqual(state["features"], {})  # old tickets stay out of the WIP count
+
+
+class Scope(unittest.TestCase):
+    CFG = imp.improve_cfg({})
+
+    def test_feature_and_focus(self):
+        feats, state = imp.group_features(AREAS), imp.parse_state("")
+        got = imp.chosen_action(feats, AREAS, state, self.CFG, feature="pt")
+        self.assertEqual((got["kind"], got["areas"]), ("audit", ["mobile /pt/bookings"]))
+        self.assertEqual(imp.chosen_action(feats, AREAS, state, self.CFG, feature="nope")["kind"], "error")
+        got = imp.chosen_action(feats, AREAS, state, self.CFG, focus="login")
+        self.assertEqual((got["kind"], got["features"]), ("focus", ["auth"]))
+        self.assertEqual(sorted(got["areas"]), ["API auth /login", "web /login"])
+        self.assertEqual(imp.chosen_action(feats, AREAS, state, self.CFG, focus="payment")["kind"], "audit")  # a feature's name
+        got = imp.chosen_action(feats, AREAS + [area("web /reports", surface="web", files=["web/src/reports/x.ts"])], state,
+                                self.CFG, focus="src/reports")
+        self.assertEqual(got["areas"], ["web /reports"])  # by file
+        self.assertEqual(imp.chosen_action(feats, AREAS, state, self.CFG, focus="zzz")["kind"], "error")
+
+    def test_focus_record_files_each_ticket_under_its_feature_and_keeps_the_audit(self):
+        state = imp.parse_state("")
+        feats = [f for f in imp.group_features(AREAS) if f["feature"] in ("auth", "pt")]
+        findings = [{"id": "qa:F1", "fp": "qa/pt/booking-list", "sev": "cao"}, {"id": "qa:F2", "fp": "qa/login/otp", "sev": "vừa"},
+                    {"id": "qa:F3", "fp": "qa/auth/dup", "sev": "vừa"}]
+        owners = {f["id"]: imp.owner_of(f["fp"], feats) for f in findings}
+        imp.apply_record(state, "auth,pt", "focus", "c" * 40, "2026-12-18", "beta", findings,
+                         {"qa:F1": 50, "qa:F2": 51}, {"qa:F3": 9}, owners)
+        self.assertEqual((state["features"]["pt"]["tickets"], state["features"]["auth"]["tickets"]), ([50], [51]))
+        self.assertNotIn("sha", state["features"]["pt"])  # some areas tested: the feature is not audited yet
+        self.assertEqual(state["ledger"]["qa/auth/dup"], {"sev": "vừa", "feature": "auth", "ticket": 9, "state": "ticket"})
+        self.assertNotIn(9, state["features"]["auth"]["tickets"])  # a duplicate of an open issue is not campaign work
+
+
+class WorkFiles(unittest.TestCase):
+    """plan.json + known.md: what the auditors read (3.14 `agentflow-audit plan`, now from the campaign issue)."""
+
+    def test_order_cells_and_known(self):
+        state = imp.parse_state("")
+        state["roles"] = ["admin", "member"]
+        state["coverage"] = {"mobile /pt/bookings": {"cells": {"admin": "✓", "member": "✗ #12"}, "sha": None, "date": "2026-11-01",
+                                                     "level": "Beta"}}
+        state["ledger"] = {"qa/pt/booking-list": {"sev": "cao", "feature": "", "ticket": 12, "state": "ticket"},
+                           "ux/pay/copy": {"sev": "thấp", "feature": "", "ticket": None, "state": "ghi nhận"},
+                           "qa/pt/slots": {"sev": "vừa", "feature": "pt", "ticket": None, "state": "ghi nhận"}}
+        feats = imp.group_features(AREAS + [area("mobile /pt/slots")])
+        action = imp.make_action("audit", [f for f in feats if f["feature"] == "pt"], "x", ["qa"], state)
+        nodes = {12: {"state": "CLOSED", "closed_at": "2026-12-01T00:00:00Z"}}
+        amap = {"areas": AREAS + [area("mobile /pt/slots")], "roles": [{"role": "admin"}], "missing_accounts": ["owner"]}
+        work = imp.work_files(None, "o/r", ROOT, "HEAD", action, {"state": state, "nodes": nodes, "features": feats}, amap)
+        sel = work["plan"]["selected"]
+        self.assertEqual([(s["area"], s["why"]) for s in sel], [("mobile /pt/bookings", "verify #12"), ("mobile /pt/slots", "new")])
+        self.assertEqual(sel[0]["cells"], {"admin": "✓", "member": "✗ #12"})
+        self.assertEqual((work["plan"]["roles"], work["plan"]["covered_before"], work["plan"]["level"] if "level" in work["plan"] else None),
+                         (["admin", "member"], 1, None))
+        self.assertEqual(sel[0]["level"], "Beta")
+        self.assertEqual(work["known"], ["qa/pt/booking-list → #12 closed", "qa/pt/slots → ghi nhận"])  # pay is another feature
+
+    def test_pipeline_is_left_to_autorun_when_its_job_is_installed(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as home:
+            old = os.environ.get("HOME")
+            os.environ["HOME"] = home
+            try:
+                repo = os.path.join(home, "My Repo")
+                os.makedirs(repo)
+                self.assertFalse(imp.autorun_installed(repo))
+                os.makedirs(os.path.join(home, "Library", "LaunchAgents"))
+                open(os.path.join(home, "Library", "LaunchAgents", "com.agentflow.autorun.my-repo.plist"), "w").close()
+                self.assertTrue(imp.autorun_installed(repo))
+            finally:
+                os.environ["HOME"] = old
+
+
 class Schedule(unittest.TestCase):
     def test_launchd_job_runs_one_fresh_session_a_tick(self):
         a = SimpleNamespace(every=45, permission_mode="auto", max_budget_usd=None, plugin_dir=None)

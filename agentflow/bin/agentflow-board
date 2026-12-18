@@ -90,6 +90,7 @@ import shutil
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.parse
 
@@ -1880,7 +1881,7 @@ def cmd_transition(a):
     if len(stdin) > 1:
         raise RuntimeError("chỉ một file đọc stdin (-): ghi file còn lại ra đĩa")
     new = body
-    if a.body_file:  # autopilot: the agent rewrites the AC (clarify.md §Autopilot); the state block stays the plugin's
+    if a.body_file:  # autopilot: the agent rewrites the AC (references/autopilot.md); the state block stays the plugin's
         match = STATE_BLOCK.search(body)
         new = STATE_BLOCK.sub("", _read_text(a.body_file)).strip() + ("\n\n" + match.group(0) if match else "")
     for path in a.first_comment_file or ():
@@ -1931,6 +1932,80 @@ def cmd_transition(a):
     print(json.dumps(done, ensure_ascii=False))
 
 
+# SYS transitions of the orchestrator (dispatch §3) as one call each: the writes and their order live here, not in a prompt
+# the orchestrator keeps for hours. qc-failed past run.max_qc_rounds exits 3 without writing: protocol §7 needs a summary.
+SYS_EVENTS = ("done", "feedback", "sync", "requeue", "confirmed", "qc-failed", "qc-manual-pass", "reopened", "grouped", "stuck")
+SYS_KEEP_ON_REOPEN = ("design", "group")
+
+
+def _sys_write(a, comment=None, **kw):
+    if getattr(a, "plan", False):  # the writes, in order, for the MCP fallback of protocol §3 when the command fails
+        step = {k: v for k, v in kw.items() if v}
+        if comment:
+            step["comment"] = comment
+        print(json.dumps(step, ensure_ascii=False))
+        return
+    path = None
+    if comment:
+        with tempfile.NamedTemporaryFile("w", suffix=".md", delete=False, encoding="utf-8") as fh:
+            fh.write(comment)
+            path = fh.name
+    t = dict(slug=a.slug, issue=a.issue, expect=a.expect, body_sha=None, body_file=None, first_comment_file=None,
+             comment_file=[path] if path else None, set=None, unset=None, add=None, remove=None, draft=None, status=None, notify=None)
+    t.update(kw)
+    try:
+        cmd_transition(argparse.Namespace(**t))
+    finally:
+        if path:
+            os.unlink(path)
+
+
+def cmd_sys(a):
+    cfg, _ = _group_cfg()
+    node = _issues(a.slug, [a.issue])[a.issue]
+    if not node:
+        raise RuntimeError("không thấy issue #%d trong %s" % (a.issue, a.slug))
+    state, ev = _state_block(node.get("body")), a.event
+    pr = state.get("pr", "").lstrip("#")
+    head = "[AF:SYS] " + ev + (" — " + a.note if a.note else "")
+    po = " ".join("@" + x for x in afconfig.as_list((cfg.get("people") or {}).get("po")))
+    if ev == "done":
+        _sys_write(a, head, remove=["qc_manual"], status="done")
+    elif ev in ("feedback", "sync"):
+        nxt = "DEV xử lý góp ý trên PR #%s" % pr if ev == "feedback" else "DEV sync %s%s" % (afconfig.base_branch(cfg), ", " + a.note if a.note else "")
+        _sys_write(a, head, set=["stage=in_progress", "next=" + nxt], add=["changes_requested"] if ev == "feedback" else None,
+                   remove=["qc_manual"], draft="true" if pr.isdigit() else None, status="in_progress")
+    elif ev == "requeue":
+        _sys_write(a, head, set=["stage=in_progress", "next=DEV giao review code"], remove=["deploying"], status="in_progress")
+    elif ev == "confirmed":
+        _sys_write(a, "%s — kế hoạch của `[AF:SA] design @%s`" % (head, state.get("design") or "?"), set=["plan=ok"])
+    elif ev == "qc-failed":
+        rounds = int(state.get("qc_round") or 0) + (0 if state.get("stage") == "ready" else 1)  # ready = a rerun after a crash
+        if rounds > int((cfg.get("run") or {}).get("max_qc_rounds") or 2):
+            print(json.dumps({"issue": a.issue, "escalate": True, "qc_round": rounds}, ensure_ascii=False))
+            sys.exit(3)
+        _sys_write(a, head, set=["stage=ready", "qc_round=%d" % rounds], remove=["qc_manual"], status="ready")
+    elif ev == "qc-manual-pass":  # undraft before the labels go: a failure in between leaves the row to run again
+        _sys_write(a, head, set=["stage=ready_to_merge", "review_round=0", "qc_round=0"], draft="false" if pr.isdigit() else None)
+        _sys_write(argparse.Namespace(slug=a.slug, issue=a.issue, expect=None, plan=a.plan), remove=["qc_manual", "qc_failed"])
+    elif ev == "reopened":
+        prev = ",".join(x for x in [state.get("prev_pr", ""), pr] if x)
+        _sys_write(a, head, unset=[k for k in state if k not in SYS_KEEP_ON_REOPEN],
+                   set=["stage=ready", "review_round=0", "qc_round=0", "next=SA thiết kế phần mở lại"] + (["prev_pr=" + prev] if prev else []),
+                   remove=["agent", "qc_manual"], status="ready")
+    elif ev == "grouped":
+        if not a.group:
+            raise RuntimeError("grouped cần --group \"<sub gộp>\"")
+        _sys_write(a, head, set=["stage=ready", "group=" + a.group, "next=SA thiết kế nhóm"], status="ready")
+        if a.plan:
+            print(json.dumps({"then": "agentflow-board group-sync %s --issue %d" % (a.slug, a.issue)}))
+        else:
+            cmd_group_sync(argparse.Namespace(slug=a.slug, issue=a.issue))
+    elif ev == "stuck":
+        _sys_write(a, "%s %s" % (head, po), add=["blocked"],
+                   notify=("blocked", "%s #%d %s — %s" % (a.slug, a.issue, node.get("title") or "", a.note or "stuck")))
+
+
 def cmd_unblock(a):
     """Autopilot: a ticket SA parked behind an open issue (state `waiting_on`, label needs_info) goes back to the queue once
     every issue it waits on is closed — no person needs to remove the label. Tickets with needs_info and no `waiting_on` are
@@ -1975,6 +2050,21 @@ def _masked(text, env):
     return text
 
 
+OPS_LOG_DAYS = 14
+
+
+def _prune_logs(folder, days=OPS_LOG_DAYS):
+    """An ops log is read in the turn that ran it (its tail is in the JSON line): older ones only fill the disk."""
+    cutoff = time.time() - days * 86400
+    for name in os.listdir(folder):
+        path = os.path.join(folder, name)
+        try:
+            if name.endswith(".log") and os.path.getmtime(path) < cutoff:
+                os.remove(path)
+        except OSError:
+            pass
+
+
 def cmd_ops(a):
     """Run a command of staging.ops (declared by the person in agentflow.yaml) from the repo root, with the env of
     .claude/settings.local.json: health check, restart of the staging stack, seed of test data. One JSON line, the log
@@ -2008,6 +2098,7 @@ def cmd_ops(a):
     log = os.path.join(logs, "%s-%s-%s.log" % (os.path.basename(os.path.realpath(root)), a.name, time.strftime("%Y%m%d-%H%M%S")))
     with open(log, "w", encoding="utf-8") as fh:
         fh.write(text)
+    _prune_logs(logs)
     tail = [l for l in text.strip().splitlines() if l.strip()][-15:]
     print(json.dumps({"op": a.name, "exit": code, "seconds": round(time.time() - started), "log": log, "tail": tail}, ensure_ascii=False))
     sys.exit(0 if code == 0 else 1)
@@ -2193,6 +2284,25 @@ def cmd_preflight(a):
     print(json.dumps(out, ensure_ascii=False))
 
 
+CLAUDE_MD_WARN = 12000  # characters (≈ 3.5k tokens), the size context-guard still lets a whole file through
+
+
+def _long_claude_md(root, cfg):
+    """CLAUDE.md files a spawn loads whole and pays again on every later request: root (every spawn) and each surface's
+    (once it reads a file there). [(path, characters)] of those over CLAUDE_MD_WARN."""
+    surfaces = [str(s.get("path") or "").strip("/") for s in ((cfg or {}).get("surfaces") or {}).values() if isinstance(s, dict)]
+    out = []
+    for rel in dict.fromkeys(["CLAUDE.md", ".claude/CLAUDE.md"] + [os.path.join(p, "CLAUDE.md") for p in surfaces if p]):
+        try:
+            with open(os.path.join(root, rel), encoding="utf-8", errors="replace") as fh:
+                size = len(fh.read())
+        except OSError:
+            continue
+        if size > CLAUDE_MD_WARN:
+            out.append((rel, size))
+    return out
+
+
 def cmd_doctor(a):
     root = a.root or afconfig.repo_root() or "."
     ok = lambda m: print("✓ " + m)  # noqa: E731
@@ -2244,6 +2354,10 @@ def cmd_doctor(a):
              "trong settings của project): agentflow-settings allow --user %s (mọi repo; bỏ --user = chỉ repo này)" % (", ".join(gaps), " ".join(gaps)))
     else:
         ok("permissions.allow đủ cho agent")
+    heavy = _long_claude_md(root, cfg)
+    if heavy:
+        warn("CLAUDE.md dài: %s — spawn chạm thư mục đó đọc lại cả file ở mọi lượt: giữ luật, lệnh, bản đồ + path tới tài liệu; "
+             "contract hành vi, mô tả tính năng dời sang README/docs của module" % ", ".join("%s %.1fk ký tự" % (p, n / 1000.0) for p, n in heavy))
     stale = [n for n in afconfig.GITHUB_TOKEN_ENV if local_env.get(n)]
     if stale:
         warn("env.%s trong .claude/settings.local.json: plugin dùng token của gh, nhưng Claude Code đưa biến này vào session nên gh "
@@ -2417,6 +2531,9 @@ def main():
     s.add_argument("--add", action="append", help="label (key của labels.* hoặc tên)"); s.add_argument("--remove", action="append")
     s.add_argument("--draft", choices=("true", "false")); s.add_argument("--status", help="stage key")
     s.add_argument("--notify", nargs=2, metavar=("EVENT", "TEXT"))
+    s = sub.add_parser("sys"); s.add_argument("slug"); s.add_argument("--issue", type=int, required=True); s.add_argument("event", choices=SYS_EVENTS)
+    s.add_argument("--expect", help="stage key mà Status phải đang là"); s.add_argument("--note", help="lý do, file conflict, PR cũ…")
+    s.add_argument("--group", help="grouped: sub gộp"); s.add_argument("--plan", action="store_true", help="chỉ in các bước ghi (JSON), không ghi")
     s = sub.add_parser("unblock"); s.add_argument("slug"); s.add_argument("--issue", type=int, action="append", help="mặc định: mọi issue mở mang needs_info")
     s = sub.add_parser("ops"); s.add_argument("slug"); s.add_argument("name", nargs="?", help="key của staging.ops")
     s.add_argument("--list", action="store_true"); s.add_argument("--issue", type=int, help="ticket đang chạy (env AF_ISSUE)")
@@ -2434,7 +2551,7 @@ def main():
                "status-apply": cmd_status_apply, "ensure-field": cmd_ensure_field, "create": cmd_create,
                "platform-migrate": cmd_platform_migrate, "workflows": cmd_workflows, "dispatch": cmd_dispatch, "rerun": cmd_rerun, "cancel": cmd_cancel,
                "labels": cmd_labels, "repo": cmd_repo, "milestones": cmd_milestones, "issue-types": cmd_issue_types, "metrics": cmd_metrics, "checks": cmd_checks,
-               "feedback": cmd_feedback, "precheck": cmd_precheck, "ac-lint": cmd_ac_lint, "group": cmd_group, "group-sync": cmd_group_sync, "finalize": cmd_finalize, "context": cmd_context, "transition": cmd_transition, "unblock": cmd_unblock, "ops": cmd_ops,
+               "feedback": cmd_feedback, "precheck": cmd_precheck, "ac-lint": cmd_ac_lint, "group": cmd_group, "group-sync": cmd_group_sync, "finalize": cmd_finalize, "context": cmd_context, "transition": cmd_transition, "sys": cmd_sys, "unblock": cmd_unblock, "ops": cmd_ops,
                "doctor": cmd_doctor, "preflight": cmd_preflight}[a.cmd]
     try:
         handler(a)

@@ -898,7 +898,7 @@ không có tiêu chí
 
 
 class Audit(RepoCase):
-    """agentflow-audit: the numbers that tell the auditor where to read, and the findings file the checklist files."""
+    """agentflow-audit: the numbers that tell the auditor where to read, and the findings file the campaign files."""
 
     git = Style.git
     write = Style.write
@@ -1067,7 +1067,7 @@ MAP_FILES = {
 
 
 class AuditMap(RepoCase):
-    """agentflow-audit map/plan/ledger: the whole product, every role, and a coverage map that carries over runs."""
+    """agentflow-audit map: the whole product, every role and its test accounts (the coverage map is agentflow-improve's)."""
 
     git = Style.git
     write = Style.write
@@ -1120,46 +1120,6 @@ class AuditMap(RepoCase):
         out = json.loads(self.audit("map", "--max-areas", "4", "web"))
         self.assertLessEqual(len(out["areas"]), 4)
         self.assertIn("/orders", [a["area"] for a in out["areas"]])
-
-    def test_plan_puts_fix_checks_and_changed_areas_first(self):
-        amap = self.save("map.json", self.audit("map", "web", "backend", "mobile"))
-        base = subprocess.run(["git", "rev-parse", "HEAD"], cwd=self.repo, capture_output=True, text=True).stdout.strip()
-        self.write("web/src/app/login/page.tsx", "export default function P() { return 1 }\n")
-        self.git("commit", "-q", "-am", "login changed")
-        prev = self.save("prev.md", "## Bản đồ phủ\n\n| Vùng | admin | member | Lần cuối |\n|---|---|---|---|\n"
-                         "| web / | ✓ | ✓ | @%s 2026-11-01 |\n| web /login | ✓ | ✓ | @%s 2026-11-10 |\n"
-                         "| web /orders/:orderId | ✓ | ✗ #12 | @%s 2026-11-10 |\n| API /health | ✓ | ✓ | @%s 2026-11-10 |\n" % ((base[:7],) * 4))
-        out = json.loads(self.audit("plan", "--map", amap, "--prev", prev, "--closed", "12,40", "--max", "4"))
-        whys = [(s["area"], s["why"].split(" ")[0]) for s in out["selected"]]
-        self.assertEqual(whys[:2], [("web /orders/:orderId", "verify"), ("web /login", "changed")])
-        self.assertEqual(whys[2][1], "new")
-        self.assertEqual(out["roles"], ["admin", "member"])
-        self.assertEqual(out["covered_before"], 4)
-        self.assertEqual(out["selected"][0]["cells"], {"admin": "✓", "member": "✗ #12"})
-        focus = json.loads(self.audit("plan", "--map", amap, "--focus", "orders", "--max", "0"))
-        self.assertEqual({s["area"] for s in focus["selected"]}, {"web /orders/:orderId", "API orders"})
-
-    def test_ledger_merges_runs_and_keeps_the_trend(self):
-        amap = self.save("map.json", self.audit("map", "web", "backend", "mobile"))
-        prev = self.save("prev.md", "## Sức khoẻ\n\n| Ngày | @sha | Vùng đã phủ | Role | Cao | Vừa | Thấp | Tái phát | Xác minh sửa |\n"
-                         "|---|---|---|---|---|---|---|---|---|\n| 2026-11-01 | @aaaaaaa | 1/9 (11%) | 1/2 | 2 | 1 | 0 | 0 | — |\n\n"
-                         "## Bản đồ phủ\n\n| Vùng | admin | member | Lần cuối |\n|---|---|---|---|\n| web / | ✓ | · | @aaaaaaa 2026-11-01 |\n"
-                         "| web /gone | ✓ | ✓ | @aaaaaaa 2026-11-01 |\n")
-        run = self.save("run.md", "## Bản đồ phủ\n\n| Vùng | admin | member | guest |\n|---|---|---|---|\n"
-                        "| web /orders/:orderId | ✓ | ✗ qa:F1 | ⛔ |\n\n## Xác minh sửa\n- #12 ✓\n- #13 ✗\n")
-        index = self.save("index.json", json.dumps({"by_sev": {"cao": 1, "vừa": 2}, "findings": [{"regressed": "#13"}]}))
-        md = self.audit("ledger", "--map", amap, "--prev", prev, "--run", run, "--index", index, "--sha", "b" * 40,
-                        "--tickets", "qa:F1=#45", "--date", "2026-11-27")
-        self.assertIn("| web /orders/:orderId | ✓ | ✗ #45 | ⛔ | · | @bbbbbbb 2026-11-27 |", md)
-        self.assertIn("| web / | ✓ | · | · | · | @aaaaaaa 2026-11-01 |", md)  # untouched this run: kept
-        self.assertNotIn("/gone", md)  # no longer in the product
-        self.assertIn("| 2026-11-01 | @aaaaaaa | 1/9 (11%) | 1/2 | — | 2 |", md)  # a run before readiness: its column padded
-        self.assertRegex(md, r"\| 2026-11-27 \| @bbbbbbb \| 2/\d+ \(\d+%\) \| 3/3 \| — \| 1 \| 2 \| 0 \| 1 \| 1/2 \|")
-        self.assertIn("Phủ vùng 1/", md)
-        self.assertLess(md.index("## Sức khoẻ"), md.index("## Bản đồ phủ"))
-        again = self.save("again.md", md)
-        out = json.loads(self.audit("plan", "--map", amap, "--prev", again, "--closed", "45"))
-        self.assertEqual(out["selected"][0]["why"], "verify #45")
 
 
 class AuditPanel(RepoCase):
@@ -1406,7 +1366,7 @@ Nút chính của màn không làm gì: chưa đạt production.
 
 
 class AuditReadiness(RepoCase):
-    """findings + ledger: ux grades each tested area Prototype · Beta · Production, and the grade follows its findings."""
+    """findings: ux grades each tested area Prototype · Beta · Production, and the grade follows its findings."""
 
     write = Style.write
 
@@ -1438,33 +1398,6 @@ class AuditReadiness(RepoCase):
         out = json.loads(self.audit("findings", "out/qa.md", "out/arch.md", code=1).stdout)
         self.assertIn("chỉ ux chấm", out["errors"][0]["error"])
         self.assertEqual(out["ready"], [])
-
-    def test_ledger_keeps_levels_of_tested_areas_across_runs(self):
-        self.write("out/map.json", json.dumps({"areas": [{"area": a, "kind": "ui"} for a in
-                                                         ("web /reports", "web /home", "web /profile", "web /orders", "web /old")],
-                                               "roles": [{"role": "admin"}]}))
-        self.write("out/prev.md", "## Bản đồ phủ\n\n| Vùng | admin | Mức | Lần cuối |\n|---|---|---|---|\n"
-                                  "| web /old | ✓ | Beta | @aaaaaaa 2026-11-01 |\n| web /home | ✓ | Prototype | @aaaaaaa 2026-11-01 |\n")
-        self.write("out/run.md", "## Bản đồ phủ\n\n| Vùng | admin |\n|---|---|\n| web /reports | ✗ qa:F1 |\n| web /home | ✓ |\n"
-                                 "| web /profile | ✓ |\n")
-        self.write("out/index.json", json.dumps({"ready": [{"area": "web /reports", "level": "Prototype"}, {"area": "web /home", "level": "Beta"},
-                                                           {"area": "web /profile", "level": "Production"},
-                                                           {"area": "web /orders", "level": "Production"}]}))
-        res = self.audit("ledger", "--map", "out/map.json", "--prev", "out/prev.md", "--run", "out/run.md", "--index", "out/index.json",
-                         "--sha", "b" * 40, "--date", "2026-11-28")
-        md = res.stdout
-        self.assertIn("| web /reports | ✗ qa:F1 | Prototype | @bbbbbbb 2026-11-28 |", md)
-        self.assertIn("| web /home | ✓ | Beta | @bbbbbbb 2026-11-28 |", md)  # tested again: the new grade
-        self.assertIn("| web /old | ✓ | Beta | @aaaaaaa 2026-11-01 |", md)  # not tested: its grade kept
-        self.assertIn("| web /orders | · | · | — |", md)  # graded without a test this run: ignored
-        self.assertIn("web /orders", res.stderr)
-        self.assertIn("mức 1 Production · 2 Beta · 1 Prototype / 4 vùng đã chấm", md)
-        self.assertRegex(md, r"\| 2026-11-28 \| @bbbbbbb \| \d/5 \(\d+%\) \| 1/1 \| 1/4 \|")
-        plan = os.path.join(self.repo, "out/again.md")
-        with open(plan, "w", encoding="utf-8") as fh:
-            fh.write(md)
-        out = json.loads(self.audit("plan", "--map", "out/map.json", "--prev", plan, "--max", "0").stdout)
-        self.assertEqual({s["area"]: s["level"] for s in out["selected"]}["web /reports"], "Prototype")
 
 
 class Base(unittest.TestCase):
@@ -1919,6 +1852,14 @@ class ContextGuard(unittest.TestCase):
                 self.assertIn("sed -n 'a,bp'", short["stdout"])
                 self.assertLess(len(short["stdout"]), len(LONG_TS) / 2)
 
+    def test_the_plugins_own_files_reach_the_agent_whole(self):
+        # An outline of protocol.md (15.8k) would leave a spawn with headings instead of the rules it works by.
+        root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+        for command in ("cat %s" % os.path.join(os.path.realpath(root), "references", "protocol.md"),
+                        "cat ${CLAUDE_PLUGIN_ROOT}/references/protocol.md"):
+            with self.subTest(command):
+                self.assertIsNone(self.bash(command, LONG_TS))
+
     def test_ranges_batches_short_files_and_other_agents_untouched(self):
         for command in ("git show origin/master:a.ts | sed -n '1,$p'", "git show m:a.ts; git show m:b.ts", "git diff origin/master...x",
                         "sed -n '1,900p' a.ts", "cat a.ts b.ts"):
@@ -1945,7 +1886,7 @@ class ContextGuard(unittest.TestCase):
         self.spawn_at(190_000)
         note = self.edit()["additionalContext"]
         self.assertIn("~190k token", note)
-        self.assertIn("dev.md §6 Checkpoint context", note)
+        self.assertIn("dev-code.md §6 Checkpoint context", note)
         self.spawn_at(200_000)
         self.assertIsNone(self.edit())  # said once; again only 40k later
         self.spawn_at(231_000)
@@ -1987,6 +1928,13 @@ class Outline(unittest.TestCase):
             self.assertIn("gone.py — không có ở .", res.stdout)
             self.assertEqual(tool("agentflow-base", "outline", ".", "gone.py", cwd=tmp).returncode, 1)
 
+    def test_markdown_outline_is_its_headings(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "CLAUDE.md"), "w") as fh:
+                fh.write("# web\n\nLuật.\n\n## Routes\n\n```bash\n# not a heading\n```\n\n### `/train`\n#hashtag\n")
+            res = tool("agentflow-base", "outline", ".", "CLAUDE.md", cwd=tmp)
+            self.assertEqual(res.stdout.splitlines()[1:], ["     1  # web", "     5  ## Routes", "    11  ### `/train`"])
+
 
 class ResultCheck(unittest.TestCase):
     def check(self, message, agent="agentflow:dev", active=False):
@@ -2027,6 +1975,31 @@ class ResultCheck(unittest.TestCase):
 
     def test_blocks_only_once(self):
         self.assertEqual(self.check("không có", active=True), "")
+
+    def test_a_stop_frees_the_ticket_for_other_sessions(self):
+        # scripts/claims.py: the guard claimed #42 when this session spawned the DEV; once the DEV ends with its RESULT, a
+        # scheduled tick or a /agentflow:do in another terminal may take the ticket.
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as claims_dir:
+            repo = os.path.join(os.path.realpath(tmp), "repo")
+            os.makedirs(repo)
+            subprocess.run(["git", "init", "-q", "-b", "master"], cwd=repo, check=True)
+            spawn = os.path.join(tmp, "agent-a1.jsonl")
+            with open(spawn, "w") as fh:
+                fh.write(json.dumps({"type": "user", "message": {"role": "user", "content": "REPO: o/r\nISSUE: #42\nMODE: new"}}) + "\n")
+            claim = os.path.join(claims_dir, re.sub(r"[^A-Za-z0-9]+", "-", repo).strip("-")[-120:], "42.json")
+            os.makedirs(os.path.dirname(claim))
+            with open(claim, "w") as fh:
+                json.dump({"issue": 42, "session": "s1", "agent": "agentflow:dev", "at": 9e12, "pid": None}, fh)
+            def stop(message, **extra):
+                data = dict({"agent_type": "agentflow:dev", "last_assistant_message": message, "stop_hook_active": False,
+                             "session_id": "s1", "cwd": repo, "agent_transcript_path": spawn}, **extra)
+                return tool("result-check.py", stdin=json.dumps(data), env={"AGENTFLOW_CLAIMS_DIR": claims_dir}).stdout.strip()
+            self.assertEqual(json.loads(stop("đang làm"))["decision"], "block")
+            self.assertTrue(os.path.exists(claim))  # sent back for its RESULT: still on the ticket
+            self.assertEqual(stop("RESULT: in_review · ok", session_id="s2"), "")
+            self.assertTrue(os.path.exists(claim))  # another session's agent
+            self.assertEqual(stop("RESULT: in_review · ok"), "")
+            self.assertFalse(os.path.exists(claim))
 
     def test_the_auditor_reports_on_no_ticket(self):
         self.assertEqual(self.check("RESULT: audit · ok\nNOTE: 7 phát hiện", agent="agentflow:audit"), "")

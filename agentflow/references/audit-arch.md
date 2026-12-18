@@ -26,7 +26,7 @@ Hotspot đầu, hai đầu của cycle/coupling mạnh nhất, mẫu đại di�
 - **Sẵn sàng vận hành** (`READY.prototype`, `READY.ops`): dữ liệu mock/fake hay cờ tạm bật cứng lọt vào bản build, URL/khoá môi trường dev, không crash reporting, log debug trong UI. Người dùng thấy hay mất dữ liệu ⇒ `ready: prototype`, còn lại `ready: beta`; mục qa/ux đã nêu ⇒ `extends` với nguyên nhân gốc.
 - **Mở rộng, hiệu năng**: N+1; danh sách không phân trang; truy vấn mới thiếu index; việc nặng trên main/UI thread; cache không invalidate; listener/subscription không huỷ; retry không giới hạn, không timeout; job không idempotent; bundle/ảnh lớn.
 - **An toàn**: input không validate ở biên; quyền chỉ kiểm ở client; query ghép chuỗi; secret trong code (chỉ ghi `path:line`, không chép giá trị); dependency bỏ bảo trì hoặc lệch nhiều major.
-- **Kiểm chứng được**: không có seam (khởi tạo cứng, gọi thẳng singleton); type/lint lỏng (`strict` tắt, nhiều suppress); CI không chạy check/test/e2e. Tuỳ chọn: chạy `surfaces.<key>.check` trong `WT` theo protocol §9 để đếm lỗi thật — chỉ khi deps đã có hoặc cài nhanh.
+- **Kiểm chứng được**: không có seam (khởi tạo cứng, gọi thẳng singleton); type/lint lỏng (`strict` tắt, nhiều suppress); CI không chạy check/test/e2e. Tuỳ chọn: chạy `surfaces.<key>.check` trong `WT` (output vào log) để đếm lỗi thật — chỉ khi deps đã có hoặc cài nhanh.
 
 ## 4. Ưu tiên
 
