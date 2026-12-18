@@ -11,6 +11,6 @@ claude plugin enable  agentflow@agent-flow-plugins --scope local
 /agentflow:init
 ```
 
-Yêu cầu, cách dùng: [`agentflow/README.md`](agentflow/README.md). Phát triển plugin: [`agentflow/CONTRIBUTING.md`](agentflow/CONTRIBUTING.md). Dữ liệu đi đâu: [`agentflow/PRIVACY.md`](agentflow/PRIVACY.md).
+Yêu cầu, cách dùng: [`agentflow/README.md`](agentflow/README.md). Bên trong chạy thế nào: [`agentflow/ARCHITECTURE.md`](agentflow/ARCHITECTURE.md). Phát triển plugin: [`agentflow/CONTRIBUTING.md`](agentflow/CONTRIBUTING.md). Dữ liệu đi đâu: [`agentflow/PRIVACY.md`](agentflow/PRIVACY.md).
 
 License: [MIT](LICENSE).

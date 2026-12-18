@@ -8,7 +8,7 @@ branch delete, no repo or package delete (the token has full scope), no push to 
 branch is not one; force-push stays blocked there too), no direct file write to staging via MCP, no edit/read/print
 of forbidden (secret) paths, no secret value in a tool call.
 Role rules apply inside an agentflow subagent, read from `agent_type` of the hook payload: SA reads and reviews, changes
-no file and pushes nothing; DEV writes only in its worktree `af-<n>` and its staging worktree `af-<n>-staging`, pushes
+no file and pushes nothing; DEV writes only in its worktrees `af-<n>`, `af-<n>-fix` and `af-<n>-staging`, pushes
 staging only from that staging worktree and nothing else from it, never merges staging into its branch, never undrafts.
 Audit (/agentflow:checklist) reads like the SA, writes scratch only in its worktree `af-audit` or outside the repo, and
 changes nothing on GitHub: the checklist files tickets after the person picks them.
@@ -246,7 +246,7 @@ class Session:
         return re.search(DEV_TREE, os.path.realpath(self.abspath(path))) is not None
 
 
-DEV_TREE = r"/\.claude/worktrees/af-\d+(-staging)?(/|$)"
+DEV_TREE = r"/\.claude/worktrees/af-\d+(-staging|-fix)?(/|$)"
 STAGING_TREE = r"/\.claude/worktrees/af-\d+-staging(/|$)"
 AUDIT_TREE = r"/\.claude/worktrees/af-audit(/|$)"
 BRANCH_WRITERS = {"-d", "-D", "--delete", "-f", "--force", "-m", "-M", "--move", "-c", "-C", "--copy", "-u", "--set-upstream-to",
@@ -952,10 +952,18 @@ def check_base_tool(args, session):
         block("worktree của ticket do orchestrator dọn (`agentflow-base clean`).")
 
 
+def check_improve_tool(args, session):
+    sub = next((a for a in args if not a.startswith("-")), "")
+    if session.role and sub != "features":
+        block("issue chiến dịch do /agentflow:audit-improve (orchestrator) ghi — subagent chỉ đọc `agentflow-improve features`.")
+    if sub == "schedule" and "install" in args:
+        block("lịch launchd do người tự cài: gõ `! agentflow-improve schedule install --every <phút>` trong prompt.")
+
+
 def check_board_tool(args, session):
     sub = next((a for a in args if not a.startswith("-")), "")
-    if sub in ("dispatch", "rerun", "cancel") and session.role in READ_ONLY:
-        block("%s chỉ đọc — DEV chạy workflow trên staging." % ROLE_NAME[session.role])
+    if sub in ("dispatch", "rerun", "cancel", "ops") and session.role in READ_ONLY:
+        block("%s chỉ đọc — DEV chạy workflow và lệnh ops trên staging." % ROLE_NAME[session.role])
     if session.role == "audit" and sub and sub not in AUDIT_BOARD_READ:
         block("Audit chỉ đọc board (`agentflow-board %s`)." % "|".join(sorted(AUDIT_BOARD_READ)))
     if sub == "platform-migrate" and session.role:
@@ -1104,6 +1112,8 @@ def run_argv(argv, cmd, session):
         check_base_tool(args, session)
     if exe == "agentflow-e2e":
         check_e2e_tool(args, session)
+    if exe == "agentflow-improve":
+        check_improve_tool(args, session)
     if not session.hard_only and exe not in ("git", "gh"):
         check_paths(exe, args, session)
         check_mutators(exe, args, session)
@@ -1243,7 +1253,7 @@ ANY_COMMAND = re.compile(r"<command-name>/[^<]+</command-name>")
 # Turn text Claude Code writes itself, in transcripts from before `origin` was recorded.
 NOT_A_TURN = ("<task-notification>", "<local-command-stdout>", "<local-command-stderr>", "<local-command-caveat>", "[Request interrupted")
 # Scripts that move the flow on (board events, ticket worktrees, audit); reads of the board stay open.
-FLOW_TOOLS = ("agentflow-board", "agentflow-base", "agentflow-audit")
+FLOW_TOOLS = ("agentflow-board", "agentflow-base", "agentflow-audit", "agentflow-improve")
 # run.sh of the evals drops this file into its temporary copy of the plugin: an eval spawns an agent straight away.
 DIRECT_SPAWN_MARK = os.path.join(os.path.dirname(os.path.abspath(__file__)), "allow-direct-spawn")
 

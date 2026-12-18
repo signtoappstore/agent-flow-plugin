@@ -10,6 +10,8 @@ worktrees, branches, index or .gitignore: `.claude/worktrees/` goes to the repo'
   worktree <n> --branch B [--no-fetch]  create or refresh <root>/.claude/worktrees/af-<n>, detached at origin/B (branch on
                                         origin) or origin/<base> (new work); one JSON line. Push from it with
                                         `git -C <path> push origin HEAD:refs/heads/B`
+  worktree … --fix                      the worktree is af-<n>-fix: a separate PR into the base that unblocks staging when
+                                        its pipeline is red for a reason outside the ticket (dev.md §7)
   worktree … --sync-base                also merge origin/<base> into the worktree when the base moved (clean worktree,
                                         no conflict): `base_sync` merged · conflict (files in `base_conflict`) · dirty ·
                                         later (bring origin/B in first). Never a rebase: commits may already be pushed
@@ -19,7 +21,10 @@ worktrees, branches, index or .gitignore: `.claude/worktrees/` goes to the repo'
                                         (`conflict`, null when git < 2.38 cannot tell), `merged` (the base holds the
                                         branch); `--since` = files the base changed after that sha (the SA design's base)
   clean --issue N [--issue M ...] | --staging
-                                        remove af-<n> worktrees that hold nothing unpushed · remove leftover af-*-staging
+                                        remove af-<n> (and af-<n>-fix) worktrees that hold nothing unpushed · remove
+                                        leftover af-*-staging
+  outline <ref> <path> [<path> ...]     declarations with line numbers of each file at <ref> (`.` = the files on disk), to
+                                        read a range (`git show <ref>:<path> | sed -n 'a,bp'`) instead of the whole file
   audit [--no-fetch]                    create or reset <root>/.claude/worktrees/af-audit for /agentflow:checklist, detached
                                         at the fresh origin/<base>; the last audit's scratch (untracked files, edits) is
                                         dropped, ignored deps and builds stay for the next audit. One JSON line
@@ -40,6 +45,7 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "scripts"))
 import afconfig  # noqa: E402
+import outline  # noqa: E402
 
 ENV = dict(os.environ, GIT_TERMINAL_PROMPT="0")  # never wait on a credential prompt
 ENV.setdefault("GIT_SSH_COMMAND", "ssh -o BatchMode=yes -o ConnectTimeout=15")
@@ -269,7 +275,7 @@ def cmd_worktree(a):
         fail("`%s` là nhánh base/protected/staging — ticket làm trên nhánh riêng theo git.branch" % branch)
     remote = fetch(root, branch) if not a.no_fetch else bool(sha(root, "refs/remotes/origin/" + branch))
     start = "refs/remotes/origin/" + (branch if remote else base)
-    path = os.path.join(root, WORKTREES, "af-%d" % a.issue)
+    path = os.path.join(root, WORKTREES, "af-%d%s" % (a.issue, "-fix" if a.fix else ""))
     exclude_worktrees(root)
     forget_missing(root, path)
     if os.path.realpath(path) in registered(root):
@@ -360,7 +366,7 @@ def cmd_clean(a):
     known = registered(root)
     base = os.path.realpath(os.path.join(root, WORKTREES))
     removed, kept = [], []
-    targets = [os.path.join(base, "af-%d" % n) for n in a.issue or []]
+    targets = [os.path.join(base, "af-%d%s" % (n, suffix)) for n in a.issue or [] for suffix in ("", "-fix")]
     if a.staging:
         targets += [p for p in sorted(known) if re.fullmatch(r"af-\d+-(staging|qc)", os.path.basename(p)) and os.path.dirname(p) == base]
     for path in targets:
@@ -375,6 +381,28 @@ def cmd_clean(a):
     emit({"removed": removed, "kept": kept})
 
 
+def cmd_outline(a):
+    """Plain text, not JSON: it is read, not parsed. A file missing at the ref is named, the rest still printed."""
+    blocks, missing = [], 0
+    for path in a.paths:
+        if a.ref == ".":
+            try:
+                with open(path, encoding="utf-8", errors="replace") as fh:
+                    text = fh.read()
+            except OSError:
+                text = None
+        else:
+            res = subprocess.run(["git", "show", "%s:%s" % (a.ref, path)], capture_output=True, text=True, errors="replace")
+            text = res.stdout if res.returncode == 0 else None
+        if text is None:
+            missing += 1
+            blocks.append("%s — không có ở %s" % (path, a.ref))
+        else:
+            blocks.append(outline.render(path, text))
+    print("\n\n".join(blocks))
+    sys.exit(1 if missing == len(a.paths) else 0)
+
+
 def main():
     p = argparse.ArgumentParser(prog="agentflow-base", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -383,6 +411,7 @@ def main():
     s.add_argument("--branch", required=True)
     s.add_argument("--no-fetch", action="store_true", help="dùng origin/* đã fetch, không gọi mạng")
     s.add_argument("--sync-base", action="store_true", help="merge origin/<base> vào worktree khi base đã đi tiếp")
+    s.add_argument("--fix", action="store_true", help="worktree af-<n>-fix cho PR sửa staging không do ticket (nhánh riêng từ base)")
     s = sub.add_parser("drift")
     s.add_argument("--branch", help="nhánh ticket (có trên origin thì đo base đi bao xa so với nó)")
     s.add_argument("--since", help="sha base lúc SA thiết kế (state design): file base đổi từ đó")
@@ -392,12 +421,15 @@ def main():
     s.add_argument("--staging", action="store_true", help="dọn worktree staging tạm còn sót (không có agent đang chạy)")
     s = sub.add_parser("audit")
     s.add_argument("--no-fetch", action="store_true", help="dùng origin/<base> đã fetch, không gọi mạng")
+    s = sub.add_parser("outline")
+    s.add_argument("ref", help="origin/<nhánh>, sha, HEAD, hoặc . (file trên đĩa)")
+    s.add_argument("paths", nargs="+")
     a = p.parse_args()
     if a.cmd == "clean" and not (a.issue or a.staging):
         p.error("clean cần --issue N hoặc --staging")
     if a.cmd == "drift" and not (a.branch or a.since):
         p.error("drift cần --branch B hoặc --since SHA")
-    {"worktree": cmd_worktree, "drift": cmd_drift, "clean": cmd_clean, "audit": cmd_audit}[a.cmd](a)
+    {"worktree": cmd_worktree, "drift": cmd_drift, "clean": cmd_clean, "audit": cmd_audit, "outline": cmd_outline}[a.cmd](a)
 
 
 if __name__ == "__main__":

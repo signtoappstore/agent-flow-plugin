@@ -90,6 +90,11 @@ staging:
                                # (input boolean + mô tả) của workflow, tự chọn theo task: build app cho QC tay, có xoá dữ liệu không.
                                # Dispatch không ô nào tự bỏ qua khi bản deploy cuối đã có mọi thay đổi phải build (ngoài doc,
                                # e2e_dir và surface có `install`)
+  ops: {}                      # lệnh DEV tự chạy khi staging chặn ticket mà không do ticket (`agentflow-board ops <repo> <tên>`):
+                               # chạy từ root repo với env của .claude/settings.local.json, mỗi lệnh < 160 giây (lệnh dài tự chạy nền), vd
+                               #   health: "curl -fsS $STAGING_URL/api/health"
+                               #   restart: "ssh mini 'cd ~/stack && docker compose up -d'"
+                               #   seed: "pnpm --filter api seed:staging"
 
 # ── LÀM RÕ YÊU CẦU ───────────────────────────────────────────────────────────
 # auto = agent tự phân tích, chọn phương án tốt nhất và hợp nhất, ghi quyết định + căn cứ để người soát sau.
@@ -99,11 +104,27 @@ clarify:
   task: ask                    # /agentflow:task — ask: hỏi PO, xác nhận danh sách issue sẽ ghi · auto: tự chọn, ghi mục "Giả định" vào ticket
   implement: ask               # trước khi DEV code — auto: SA tự chọn giải pháp · ask: SA đưa phương án ([AF:SA] options), người chọn + xác nhận
                                # "Sẽ thực hiện" (/do hỏi trong terminal, /run hỏi qua GitHub với label needs_info)
+# Autopilot theo ticket: chọn "Tự quyết theo đề xuất" ở câu hỏi bất kỳ, trả lời AUTO trên GitHub hay /agentflow:do #n --auto
+# ⇒ agent tự quyết mọi cổng quyết định của riêng ticket đó (kể cả Ready), ghi căn cứ; QC tay và merge vẫn của người.
 
 # ── CHECKLIST (tuỳ chọn) ─────────────────────────────────────────────────────
 audit:
   benchmarks: []               # app/web cùng lĩnh vực làm mốc "đạt production" cho /agentflow:checklist, vd ["Tên app", "https://…"].
                                # Trống ⇒ ux tự tìm bằng từ khoá lĩnh vực chung (không gửi tên sản phẩm, code). Mục từ mốc này chỉ là Improvement
+
+# ── AUDIT-IMPROVE (tuỳ chọn) ─────────────────────────────────────────────────
+improve:
+  wip: 3                       # ticket của chiến dịch chạy pipeline cùng lúc (Ready → Ready to Merge) = số PR người QC/merge
+  lenses: [qa, ux, product, arch]  # tính năng không có màn chỉ chạy qa + arch; xác minh sau khi ticket đóng chỉ chạy qa
+  max_findings: 8              # mỗi lăng kính mỗi tính năng
+  max_areas: 25                # tính năng lớn hơn chia theo đoạn route thứ hai (admin/bookings–finance)
+  features: {}                 # gom thêm đoạn route/nhóm API vào một tính năng, vd {workout: [train], payment: [pay]}
+  auto_ready:                  # bật = bạn xác nhận trước: ticket khớp luật tự sang Ready, agent nhận ngay. Tắt = mọi ticket chờ bạn kéo
+    enabled: false
+    types: [bug]               # bug · improvement · feature · task
+    sev: [cao, vừa]
+    effort: [S, M]
+    # exclude: "auth|pay|migration|delete"   # regex trên fp + tiêu đề: khớp ⇒ người quyết (mặc định: auth, quyền, thanh toán, migration, xoá dữ liệu, admin)
 
 # ── NGƯỜI (GitHub login, để @mention) ────────────────────────────────────────
 people:
@@ -119,6 +140,7 @@ run:
   max_qc_rounds: 2             # số lần QC người fail cho đến khi pass; lần kế tiếp → escalate
   max_test_rounds: 3           # số vòng DEV tự sửa khi flow fail trên staging trong một lượt; hết vòng → lỗi block lên issue
   max_regression: 6            # số flow có sẵn tối đa SA chọn chạy lại mỗi ticket (ngoài flow của ticket); phần dư → Đề xuất kiểm chứng thêm
+  context_budget: 180000       # token context một lượt DEV; vượt ⇒ hook nhắc DEV checkpoint ở ranh giới bước gần nhất, lượt sau context mới (0 = tắt)
   models:
     dev: { default: opus }        # thêm key theo Size để đổi model, vd L: fable. Effort nằm ở frontmatter của agent
     sa: opus                     # SA thiết kế trước DEV + review. Config bản 2.x ghi `reviewer:` vẫn được đọc

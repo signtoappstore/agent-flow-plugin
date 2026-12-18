@@ -182,6 +182,7 @@ MCP = [
     ("BLOCK", "mcp__idea__read_file", {"pathInProject": ".env"}),
 ]
 STAGING_WT = ".claude/worktrees/af-7-staging"
+FIX_WT = ".claude/worktrees/af-7-fix"
 ROLES = [  # role, want, tool, input
     ("dev", "BLOCK", "Bash", {"command": "mv web/src/app.ts .claude/worktrees/af-7/app.ts"}),
     ("dev", "ALLOW", "Bash", {"command": "agentflow-board dispatch o/r --on backend"}),
@@ -189,6 +190,15 @@ ROLES = [  # role, want, tool, input
     ("sa", "BLOCK", "Bash", {"command": "agentflow-board dispatch o/r --on backend"}),
     ("sa", "BLOCK", "Bash", {"command": "agentflow-board rerun o/r --run 9"}),
     ("sa", "ALLOW", "Bash", {"command": "agentflow-board checks o/r --branch staging"}),
+    ("dev", "ALLOW", "Bash", {"command": "agentflow-board ops o/r restart --issue 7 && agentflow-board ops o/r health"}),
+    ("sa", "BLOCK", "Bash", {"command": "agentflow-board ops o/r health"}),
+    ("audit", "BLOCK", "Bash", {"command": "agentflow-board ops o/r seed"}),
+    (None, "ALLOW", "Bash", {"command": "agentflow-board ops o/r --list"}),
+    ("sa", "ALLOW", "Bash", {"command": "agentflow-board unblock o/r --issue 7"}),
+    ("sa", "ALLOW", "Bash", {"command": "agentflow-board transition o/r --issue 7 --expect ready --body-sha abc --body-file - <<'EOF'\nAC mới\nEOF"}),
+    ("dev", "ALLOW", "Edit", {"file_path": ".claude/worktrees/af-7-fix/.github/workflows/staging.yml"}),
+    ("dev", "BLOCK", "Edit", {"file_path": ".claude/worktrees/af-7-fixer/a.ts"}),
+    ("dev", "ALLOW", "Bash", {"command": "agentflow-base worktree 7 --fix --branch fix/staging-flutter"}),
     ("dev", "ALLOW", "Bash", {"command": "agentflow-board dispatch o/r --on backend,web,wipe_data --issue 42"}),
     ("dev", "BLOCK", "Bash", {"command": "agentflow-board dispatch o/r --qc --issue 42"}),
     (None, "ALLOW", "Bash", {"command": "agentflow-board dispatch o/r --qc --issue 42"}),
@@ -198,6 +208,13 @@ ROLES = [  # role, want, tool, input
     ("dev", "BLOCK", "Bash", {"command": "agentflow-board finalize o/r --issue 42"}),
     ("sa", "BLOCK", "Bash", {"command": "agentflow-board finalize o/r --issue 42"}),
     (None, "ALLOW", "Bash", {"command": "agentflow-board finalize o/r --issue 42"}),
+    (None, "ALLOW", "Bash", {"command": "agentflow-improve plan o/r --map /tmp/af-improve/map.json"}),
+    (None, "ALLOW", "Bash", {"command": "agentflow-improve record o/r --feature auth --kind audit --sha abc"}),
+    (None, "ALLOW", "Bash", {"command": "agentflow-improve schedule uninstall"}),
+    (None, "BLOCK", "Bash", {"command": "agentflow-improve schedule install --every 60"}),
+    ("audit", "ALLOW", "Bash", {"command": "agentflow-improve features --map /tmp/af-improve/map.json"}),
+    ("audit", "BLOCK", "Bash", {"command": "agentflow-improve record o/r --feature auth --kind audit --sha abc"}),
+    ("dev", "BLOCK", "Bash", {"command": "agentflow-improve pause o/r"}),
     ("dev", "BLOCK", "Bash", {"command": "agentflow-board transition o/r --issue 42 --expect in_review --draft false --status ready_to_merge"}),
     ("dev", "ALLOW", "Bash", {"command": "agentflow-board transition o/r --issue 42 --expect in_progress --set stage=in_review --comment-file - --status in_review <<'EOF'\n[AF:DEV] pr #57 @abc\nEOF"}),
     ("sa", "ALLOW", "Bash", {"command": "agentflow-board transition o/r --issue 42 --expect in_review --draft false --status ready_to_merge"}),
@@ -287,6 +304,15 @@ ROLES = [  # role, want, tool, input
     ("dev", "BLOCK", "Bash", {"command": "git worktree add -q --detach .claude/worktrees/af-9 origin/staging"}), ("dev", "ALLOW", "Bash", {"command": "git worktree remove --force %s" % STAGING_WT}),
     ("dev", "ALLOW", "Bash", {"command": "git -C %s merge --no-ff --no-edit origin/feat/7-x" % STAGING_WT}), ("dev", "ALLOW", "Bash", {"command": "git -C %s commit --no-edit" % STAGING_WT}),
     ("dev", "ALLOW", "Bash", {"command": 'git -C %s merge --no-ff --no-edit -m "af: deploy feat/7-x [skip ci]" origin/feat/7-x' % STAGING_WT}),
+    # 3.18: staging catches up with the base first; a staging fix rides a PR of its own from af-<n>-fix
+    ("dev", "ALLOW", "Bash", {"command": 'git -C %s merge --no-edit -m "af: sync master [skip ci]" origin/master' % STAGING_WT}),
+    ("dev", "ALLOW", "Bash", {"command": "git -C %s merge --no-edit origin/fix/staging-ci" % STAGING_WT}),
+    ("dev", "ALLOW", "Bash", {"command": 'git -C %s commit -qam "af: staging-fix kiểu TrainPick [skip ci]"' % STAGING_WT}),
+    ("dev", "ALLOW", "Bash", {"command": 'git -C %s commit -qam "fix(ci): flutter 3.50"' % FIX_WT}),
+    ("dev", "ALLOW", "Bash", {"command": "git -C %s push origin HEAD:refs/heads/fix/staging-ci" % FIX_WT}),
+    ("dev", "BLOCK", "Bash", {"command": "git -C %s push origin HEAD:staging" % FIX_WT}),
+    ("dev", "BLOCK", "Bash", {"command": "git -C %s push origin HEAD:master" % FIX_WT}),
+    ("dev", "BLOCK", "Bash", {"command": "git -C %s merge origin/staging" % FIX_WT}),
     ("dev", "ALLOW", "Bash", {"command": "agentflow-board dispatch o/r --on wipe_data --issue 7"}),
     ("sa", "BLOCK", "Bash", {"command": "agentflow-board dispatch o/r --on wipe_data --issue 7"}),
     ("dev", "ALLOW", "Bash", {"command": "WT=%s; git -C \"$WT\" push origin HEAD:staging" % STAGING_WT}), ("dev", "ALLOW", "Edit", {"file_path": STAGING_WT + "/src/a.ts"}),
@@ -396,6 +422,7 @@ class GuardCase(unittest.TestCase):
         git(repo, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "init")
         git(repo, "worktree", "add", "-q", ".claude/worktrees/af-7", "-b", "feat/7-x")
         git(repo, "worktree", "add", "-q", "--detach", STAGING_WT)
+        git(repo, "worktree", "add", "-q", "--detach", FIX_WT)
         os.makedirs(os.path.join(repo, "secret"))
         for name in (".env", "secret/app.env"):
             with open(os.path.join(repo, name), "w") as fh:

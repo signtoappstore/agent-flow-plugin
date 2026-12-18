@@ -41,7 +41,8 @@ Viết từ AC, user flow, design và rủi ro — không từ code. Mỗi AC:
 - Do test (selector, chờ, dữ liệu, thiếu id) ⇒ sửa flow, gắn id. Dò phần tử: `maestro hierarchy`. Không bỏ bước, không làm yếu assert, không thêm `retry`/`optional` để che.
 - Chập chờn ⇒ chạy lại 2 lần, đọc log. Do test ⇒ sửa cách chờ/selector. Do app (race, timeout) ⇒ sửa code.
 - Sai hành vi so với AC ⇒ sửa code (tái hiện trước bằng chính flow đó).
-- Head staging đổi so với lúc bắt đầu chạy (ticket khác deploy giữa chừng) ⇒ chờ deploy đó xong, chạy lại flow fail, không tính vòng. Vẫn fail do ticket khác hoặc hạ tầng ⇒ không sửa code mình, không tính vòng: `[AF:DEV] blocked` + bằng chứng.
+- Head staging đổi so với lúc bắt đầu chạy (ticket khác deploy giữa chừng) ⇒ chờ deploy đó xong, chạy lại flow fail, không tính vòng. Vẫn fail do ticket khác, dữ liệu hay hạ tầng ⇒ không sửa code mình, không tính vòng: `${CLAUDE_PLUGIN_ROOT}/references/staging.md`.
+- Flow Regression (không phải `af-<n>`) đã đỏ trước khi ticket deploy — fail cùng bước ở lượt chạy trước đó hay `--baseline`, hoặc bước fail ngoài vùng diff chạm và nguyên nhân ngoài ticket đã thử gỡ — ⇒ PR mục Test tự động `Đỏ sẵn: <flow> ✗ <bước> — <bằng chứng>`, không chặn ticket. Flow của ticket không bao giờ `Đỏ sẵn`.
 - AC mơ hồ, không phán được đúng sai ⇒ `[AF:DEV] ?` + `@<people.po>`, gắn `needs_info`, giữ cột.
 
 ## Ảnh UI/UX

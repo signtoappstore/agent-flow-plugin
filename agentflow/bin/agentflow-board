@@ -65,6 +65,13 @@ Auth: the token `gh` uses ($GH_TOKEN, $GITHUB_TOKEN, else `gh auth token`). Neve
        [--first-comment-file F|-] [--comment-file F|-]... [--add LABEL]... [--remove LABEL]... [--draft true|false]
        [--status STAGE] [--notify EVENT TEXT]  one protocol §6 write: Status still STAGE and body unchanged (else an
                                             abort comment, exit 4) → state → comment → labels → PR draft → Status → notify
+       [--body-file F|-]                    autopilot: a new body (AC rewritten, state block kept) in the same write;
+                                            prints the new body_sha
+  unblock <owner/repo> [--issue N ...]      autopilot: open issues with needs_info whose state `waiting_on` names only closed
+                                            issues → waiting_on removed, `[AF:SYS] unblocked`, needs_info removed; one JSON line
+  ops <owner/repo> [NAME] [--list] [--issue N] [--timeout S]
+                                            run staging.ops.NAME (health, restart, seed… declared by the person) from the repo
+                                            root with the settings env; one JSON line, output masked; exit 1 = failed
   doctor [--root DIR]                       check agentflow.yaml against GitHub
   preflight [--root DIR]                    before spawning: can this machine push to origin, which env is missing;
                                             one JSON line
@@ -1869,17 +1876,27 @@ def cmd_transition(a):
     if a.body_sha and _body_sha(body) != a.body_sha:
         _abort(a.slug, a.issue, "body issue đổi từ lúc đọc: người đang sửa")
     done = {"issue": a.issue}
+    stdin = [p for p in [a.body_file] + (a.first_comment_file or []) + (a.comment_file or []) if p == "-"]
+    if len(stdin) > 1:
+        raise RuntimeError("chỉ một file đọc stdin (-): ghi file còn lại ra đĩa")
+    new = body
+    if a.body_file:  # autopilot: the agent rewrites the AC (clarify.md §Autopilot); the state block stays the plugin's
+        match = STATE_BLOCK.search(body)
+        new = STATE_BLOCK.sub("", _read_text(a.body_file)).strip() + ("\n\n" + match.group(0) if match else "")
     for path in a.first_comment_file or ():
         http("POST", "/repos/%s/issues/%d/comments" % (a.slug, a.issue), {"body": _read_text(path)})
     changes = dict(kv.split("=", 1) for kv in a.set or ())
     if changes or a.unset:
-        keep = {k: v for k, v in _state_block(body).items() if k not in (a.unset or ())}
+        keep = {k: v for k, v in _state_block(new).items() if k not in (a.unset or ())}
         keep.update(changes)
         block = "<!-- agentflow:state\n%s\n-->" % "\n".join("%s: %s" % kv for kv in keep.items())
-        new = STATE_BLOCK.sub(lambda _: block, body, count=1) if STATE_BLOCK.search(body) else body.rstrip() + "\n\n" + block
-        if new != body:
-            http("PATCH", "/repos/%s/issues/%d" % (a.slug, a.issue), {"body": new})
+        new = STATE_BLOCK.sub(lambda _: block, new, count=1) if STATE_BLOCK.search(new) else new.rstrip() + "\n\n" + block
+    if new != body:
+        http("PATCH", "/repos/%s/issues/%d" % (a.slug, a.issue), {"body": new})
+        if changes or a.unset:
             done["state"] = sorted(set(changes) | set(a.unset or ()))
+        if _body_sha(new) != _body_sha(body):
+            done["body_sha"] = _body_sha(new)  # the next transition of this step compares against it
     for path in a.comment_file or ():
         http("POST", "/repos/%s/issues/%d/comments" % (a.slug, a.issue), {"body": _read_text(path)})
         done["comments"] = done.get("comments", 0) + 1
@@ -1912,6 +1929,88 @@ def cmd_transition(a):
         _notify(a.notify[0], a.notify[1])
         done["notified"] = a.notify[0]
     print(json.dumps(done, ensure_ascii=False))
+
+
+def cmd_unblock(a):
+    """Autopilot: a ticket SA parked behind an open issue (state `waiting_on`, label needs_info) goes back to the queue once
+    every issue it waits on is closed — no person needs to remove the label. Tickets with needs_info and no `waiting_on` are
+    a question to a person: never touched."""
+    cfg, _ = _group_cfg()
+    need = _label_name("needs_info", cfg)
+    if a.issue:
+        rows = [http("GET", "/repos/%s/issues/%d" % (a.slug, n)) for n in a.issue]
+    else:
+        rows = _rest_pages("/repos/%s/issues?state=open&labels=%s" % (a.slug, urllib.parse.quote(need)))
+    parked = {}
+    for issue in rows:
+        labels = [x.get("name") for x in issue.get("labels") or []]
+        waits = _numbers(_state_block(issue.get("body")).get("waiting_on"))
+        if issue.get("state") == "open" and not issue.get("pull_request") and need in labels and waits:
+            parked[issue["number"]] = (issue, labels, waits)
+    blockers = _issues(a.slug, sorted({m for _, _, waits in parked.values() for m in waits})) if parked else {}
+    out = {"unblocked": [], "waiting": {}}
+    for number, (issue, labels, waits) in sorted(parked.items()):
+        still = [m for m in waits if (blockers.get(m) or {}).get("state") == "OPEN"]
+        if still:
+            out["waiting"][str(number)] = still
+            continue
+        body = issue.get("body") or ""
+        keep = {k: v for k, v in _state_block(body).items() if k != "waiting_on"}
+        block = "<!-- agentflow:state\n%s\n-->" % "\n".join("%s: %s" % kv for kv in keep.items())
+        http("PATCH", "/repos/%s/issues/%d" % (a.slug, number), {"body": STATE_BLOCK.sub(lambda _: block, body, count=1)})
+        http("POST", "/repos/%s/issues/%d/comments" % (a.slug, number),
+             {"body": "[AF:SYS] unblocked — %s đã đóng: agent nhận lại ticket." % ", ".join("#%d" % m for m in waits)})
+        http("PUT", "/repos/%s/issues/%d/labels" % (a.slug, number), {"labels": [x for x in labels if x != need]})
+        out["unblocked"].append(number)
+    print(json.dumps(out, ensure_ascii=False))
+
+
+OPS_TIMEOUT = 160  # one Bash call stays under the harness' 180 s: a longer op starts itself in the background
+
+
+def _masked(text, env):
+    """Output of an op with every value of the settings env (≥ 6 chars) replaced: it lands in the agent's transcript."""
+    for value in sorted({v for v in env.values() if len(v) >= 6}, key=len, reverse=True):
+        text = text.replace(value, "***")
+    return text
+
+
+def cmd_ops(a):
+    """Run a command of staging.ops (declared by the person in agentflow.yaml) from the repo root, with the env of
+    .claude/settings.local.json: health check, restart of the staging stack, seed of test data. One JSON line, the log
+    masked; exit 1 when the command fails, 2 when it is not declared."""
+    root = afconfig.repo_root() or "."
+    cfg = afconfig.load_config(root) or {}
+    ops = afconfig.staging_ops(cfg)
+    if a.list or not a.name:
+        print(json.dumps({"ops": sorted(ops)}, ensure_ascii=False))
+        return
+    if a.name not in ops:
+        die("staging.ops.%s chưa khai trong agentflow.yaml (có: %s) — người khai lệnh rồi chạy lại" % (a.name, ", ".join(sorted(ops)) or "—"), 2)
+    local = afconfig.settings_env(root)
+    env = dict(os.environ, **local)
+    if (cfg.get("staging") or {}).get("url"):
+        env.setdefault("STAGING_URL", str(cfg["staging"]["url"]))
+    if a.issue:
+        env["AF_ISSUE"] = str(a.issue)
+    started = time.time()
+    try:
+        res = subprocess.run(["bash", "-c", ops[a.name]], cwd=root, env=env, capture_output=True, text=True, errors="replace",
+                             timeout=a.timeout, stdin=subprocess.DEVNULL)
+        code, text = res.returncode, (res.stdout or "") + (res.stderr or "")
+    except subprocess.TimeoutExpired as exc:
+        code = 124
+        parts = [p.decode("utf-8", "replace") if isinstance(p, bytes) else (p or "") for p in (exc.stdout, exc.stderr)]
+        text = "%s\n%s\n(quá %d giây — lệnh dài thì tự chạy nền, để `health` chờ)" % (parts[0], parts[1], a.timeout)
+    text = _masked(text, local)
+    logs = os.path.join(os.path.expanduser("~"), ".claude", "agentflow", "ops")
+    os.makedirs(logs, exist_ok=True)
+    log = os.path.join(logs, "%s-%s-%s.log" % (os.path.basename(os.path.realpath(root)), a.name, time.strftime("%Y%m%d-%H%M%S")))
+    with open(log, "w", encoding="utf-8") as fh:
+        fh.write(text)
+    tail = [l for l in text.strip().splitlines() if l.strip()][-15:]
+    print(json.dumps({"op": a.name, "exit": code, "seconds": round(time.time() - started), "log": log, "tail": tail}, ensure_ascii=False))
+    sys.exit(0 if code == 0 else 1)
 
 
 def _branch_rules(slug, branch):
@@ -2237,6 +2336,10 @@ def cmd_doctor(a):
             _doctor_base(canonical, base, ok, warn)
         if not (cfg.get("staging") or {}).get("url"):
             warn("staging.url trống — DEV không chạy được flow API/web trên staging, các test case đó thành checklist QC tay")
+        ops = afconfig.staging_ops(cfg)
+        (ok if {"health", "restart"} <= set(ops) else warn)("staging.ops: %s" % (
+            ", ".join(sorted(ops)) if {"health", "restart"} <= set(ops) else
+            "%s — khai `health` + `restart` (và `seed`) để DEV tự gỡ khi staging sập/thiếu dữ liệu thay vì blocked" % (", ".join(sorted(ops)) or "trống")))
         repo_owner_is_org = http("GET", "/repos/%s" % canonical)["owner"]["type"] == "Organization"
         if cfg.get("classify") == "issue-type" and not repo_owner_is_org:
             fail("classify: issue-type nhưng repo thuộc user — issue type chỉ có ở org; đổi sang classify: label")
@@ -2308,11 +2411,16 @@ def main():
     s = sub.add_parser("transition"); s.add_argument("slug"); s.add_argument("--issue", type=int, required=True)
     s.add_argument("--expect", help="stage key mà Status phải đang là"); s.add_argument("--body-sha", help="body_sha của context")
     s.add_argument("--set", action="append", help="K=V vào state block"); s.add_argument("--unset", action="append")
+    s.add_argument("--body-file", help="body mới (giữ state block), file hoặc - (stdin): autopilot viết lại AC")
     s.add_argument("--first-comment-file", action="append", help="comment ghi trước state (escalated)")
     s.add_argument("--comment-file", action="append", help="file hoặc - (stdin)")
     s.add_argument("--add", action="append", help="label (key của labels.* hoặc tên)"); s.add_argument("--remove", action="append")
     s.add_argument("--draft", choices=("true", "false")); s.add_argument("--status", help="stage key")
     s.add_argument("--notify", nargs=2, metavar=("EVENT", "TEXT"))
+    s = sub.add_parser("unblock"); s.add_argument("slug"); s.add_argument("--issue", type=int, action="append", help="mặc định: mọi issue mở mang needs_info")
+    s = sub.add_parser("ops"); s.add_argument("slug"); s.add_argument("name", nargs="?", help="key của staging.ops")
+    s.add_argument("--list", action="store_true"); s.add_argument("--issue", type=int, help="ticket đang chạy (env AF_ISSUE)")
+    s.add_argument("--timeout", type=int, default=OPS_TIMEOUT)
     s = sub.add_parser("feedback"); s.add_argument("slug"); s.add_argument("--issue", type=int, action="append", required=True)
     s.add_argument("--summary", action="store_true", help="một dòng mỗi issue: pr + số mục chờ DEV")
     s = sub.add_parser("precheck"); s.add_argument("slug"); s.add_argument("--issue", type=int, required=True)
@@ -2326,7 +2434,8 @@ def main():
                "status-apply": cmd_status_apply, "ensure-field": cmd_ensure_field, "create": cmd_create,
                "platform-migrate": cmd_platform_migrate, "workflows": cmd_workflows, "dispatch": cmd_dispatch, "rerun": cmd_rerun, "cancel": cmd_cancel,
                "labels": cmd_labels, "repo": cmd_repo, "milestones": cmd_milestones, "issue-types": cmd_issue_types, "metrics": cmd_metrics, "checks": cmd_checks,
-               "feedback": cmd_feedback, "precheck": cmd_precheck, "ac-lint": cmd_ac_lint, "group": cmd_group, "group-sync": cmd_group_sync, "finalize": cmd_finalize, "context": cmd_context, "transition": cmd_transition, "doctor": cmd_doctor, "preflight": cmd_preflight}[a.cmd]
+               "feedback": cmd_feedback, "precheck": cmd_precheck, "ac-lint": cmd_ac_lint, "group": cmd_group, "group-sync": cmd_group_sync, "finalize": cmd_finalize, "context": cmd_context, "transition": cmd_transition, "unblock": cmd_unblock, "ops": cmd_ops,
+               "doctor": cmd_doctor, "preflight": cmd_preflight}[a.cmd]
     try:
         handler(a)
     except RuntimeError as err:

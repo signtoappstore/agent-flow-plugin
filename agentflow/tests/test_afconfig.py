@@ -81,6 +81,11 @@ class Validate(unittest.TestCase):
     def test_template_is_valid(self):
         self.assertEqual(self.problems(filled_config()), [])
 
+    def test_context_budget_zero_turns_it_off(self):
+        cfg = filled_config()
+        cfg["run"]["context_budget"] = 0
+        self.assertEqual(self.problems(cfg), [])
+
     def test_each_problem_is_named(self):
         cases = [
             (lambda c: c["board"]["status"].pop("in_qc"), "board.status.in_qc"),
@@ -102,7 +107,12 @@ class Validate(unittest.TestCase):
             (lambda c: c.update(surfaces={"ci": {"path": "./", "e2e_dir": ".github/e2e"}}), "surfaces.ci.e2e_dir"),
             (lambda c: c.update(surfaces={"app": {"path": "mobile/", "install": ["flutter", "install"]}}), "surfaces.app.install"),
             (lambda c: c["run"].update(max_test_rounds=0), "run.max_test_rounds"),
+            (lambda c: c["run"].update(context_budget=20000), "run.context_budget"),
+            (lambda c: c["run"].update(context_budget="180k"), "run.context_budget"),
             (lambda c: c["staging"].update(skip_checks=[""]), "staging.skip_checks"),
+            (lambda c: c["staging"].update(ops=["curl health"]), "staging.ops"),
+            (lambda c: c["staging"].update(ops={"Restart Stack": "x"}), "staging.ops"),
+            (lambda c: c["staging"].update(ops={"seed": ["pnpm", "seed"]}), "staging.ops"),
             (lambda c: c["clarify"].update(implement="manual"), "clarify.implement"),
             (lambda c: c.update(clarify="ask"), "clarify phải là map"),
             (lambda c: c["labels"].update(platform=["platform:web"]), "labels.platform"),
@@ -186,6 +196,15 @@ jobs:
         for key in ("staging.skip_ci", "staging.timeout_min", "staging.build", "staging.skip_checks", "staging.workflows[0]: toggles, when, wipe"):
             self.assertIn(key, warns)
         self.assertEqual(afconfig.staging_workflows(cfg), [{"file": "deploy.yml", "inputs": {}}])
+
+    def test_staging_ops(self):
+        cfg = filled_config()
+        cfg["staging"]["ops"] = {"health": "curl -fsS $STAGING_URL/health", "restart": " ssh mini 'docker compose up -d' ", "seed": ""}
+        self.assertEqual(self.problems(cfg), [])
+        self.assertEqual(afconfig.staging_ops(cfg), {"health": "curl -fsS $STAGING_URL/health", "restart": "ssh mini 'docker compose up -d'"})
+        self.assertEqual(afconfig.staging_ops(filled_config()), {})
+        text = "staging:\n  branch: staging\n  ops:\n    health: \"curl -fsS $STAGING_URL/health: 200\"\n"
+        self.assertEqual(afconfig.staging_ops(afconfig.parse_yaml(text)), {"health": "curl -fsS $STAGING_URL/health: 200"})
 
     def test_platform_labels_and_staging_workflows(self):
         cfg = filled_config()

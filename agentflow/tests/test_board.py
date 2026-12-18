@@ -1170,6 +1170,28 @@ class TicketIO(BoardCase):
         self.assertEqual(self.notified, [("blocked", "acme/app #42")])
         self.assertEqual(json.loads(out.splitlines()[-1])["status"], "In Progress")
 
+    def test_transition_rewrites_the_body_and_keeps_the_state_block(self):
+        self.ticket(status="Ready")
+        new_body = "Spec AC1 viết lại\n### Giả định (agent tự chọn)\n- AC2 theo CLAUDE.md — flow thay unit test"
+        with mock.patch.object(sys, "stdin", io.StringIO(new_body + "\n<!-- agentflow:state\nstage: done\n-->\n")):
+            code, out = self.run_cmd("transition", "acme/app", "--issue", "42", "--expect", "ready", "--body-sha", board._body_sha(self.BODY),
+                                     "--body-file", "-", "--set", "autopilot=on")
+        self.assertEqual(code, 0, out)
+        sent = [json.loads(d)["body"] for m, u, d in self.gh.calls if m == "PATCH"]
+        self.assertEqual(len(sent), 1)
+        self.assertTrue(sent[0].startswith(new_body + "\n\n<!-- agentflow:state\nstage: in_review\n"))  # a state block in the new text is dropped
+        self.assertIn("design: 4be0a17", sent[0])
+        self.assertIn("autopilot: on", sent[0])
+        done = json.loads(out.splitlines()[-1])
+        self.assertEqual(done["body_sha"], board._body_sha(sent[0]))
+        self.assertEqual(done["state"], ["autopilot"])
+
+    def test_transition_reads_one_file_from_stdin(self):
+        self.ticket()
+        code, out = self.run_cmd("transition", "acme/app", "--issue", "42", "--body-file", "-", "--comment-file", "-")
+        self.assertEqual(code, 2, out)
+        self.assertEqual(self.writes(), [])
+
     def test_transition_writes_nothing_when_a_person_moved_the_card_or_edits_the_body(self):
         for name, status, sha in (("card moved", "In QC", None), ("body edited", "In Review", "000000000000")):
             with self.subTest(name):
@@ -1183,6 +1205,72 @@ class TicketIO(BoardCase):
                 self.assertEqual(self.writes(), [("POST", "/issues/42/comments")])
                 comment = [json.loads(d)["body"] for m, u, d in self.gh.calls if m == "POST" and "/comments" in u][0]
                 self.assertTrue(comment.startswith("[AF:SYS] abort"))
+
+
+class Autopilot(BoardCase):
+    """`unblock` puts a ticket parked behind an open issue back in the queue; `ops` runs a staging command of the config."""
+
+    def setUp(self):
+        super().setUp()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = os.path.realpath(self.tmp.name)
+        with open(os.path.join(self.root, "agentflow.yaml"), "w") as fh:
+            fh.write(CONFIG.replace('staging: {branch: staging, url: "https://s.example"}', (
+                "staging:\n  branch: staging\n  url: \"https://s.example\"\n  ops:\n"
+                "    health: \"echo up $STAGING_URL $AF_ISSUE\"\n    restart: \"echo token=$DEPLOY_TOKEN; exit 3\"\n    slow: \"sleep 5\"\n")))
+        os.makedirs(os.path.join(self.root, ".claude"))
+        with open(os.path.join(self.root, ".claude", "settings.local.json"), "w") as fh:
+            json.dump({"env": {"DEPLOY_TOKEN": "s3cr3t-value"}}, fh)
+        home = os.path.join(self.root, "home")
+        for patcher in (mock.patch.object(afconfig, "repo_root", lambda cwd=None: self.root),
+                        mock.patch.dict(os.environ, {"HOME": home})):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def parked(self, number, waits, labels=("needs-info", "platform:web")):
+        body = "Spec\n\n<!-- agentflow:state\nstage: ready\nwaiting_on: %s\nautopilot: on\n-->" % waits
+        return {"number": number, "state": "open", "body": body, "labels": [{"name": n} for n in labels]}
+
+    def test_unblock_only_tickets_whose_blockers_closed(self):
+        self.gh.on("GET", "/issues?state=open&labels=needs-info", [
+            self.parked(159, "154"), self.parked(229, "230, 231"),
+            {"number": 300, "state": "open", "body": "câu hỏi cho người", "labels": [{"name": "needs-info"}]}])
+        self.gh.on("POST", "query", {"data": {"repository": {
+            "i154": {"number": 154, "state": "CLOSED"}, "i230": {"number": 230, "state": "CLOSED"}, "i231": {"number": 231, "state": "OPEN"}}}})
+        for method, needle in (("PATCH", "/issues/159"), ("POST", "/issues/159/comments"), ("PUT", "/issues/159/labels")):
+            self.gh.on(method, needle, {})
+        code, out = self.run_cmd("unblock", "acme/app")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(json.loads(out), {"unblocked": [159], "waiting": {"229": [231]}})
+        sent = {(m, u.split("/repos/acme/app")[-1]): json.loads(d) for m, u, d in self.gh.calls if d and "/repos/" in u}
+        self.assertNotIn("waiting_on", sent[("PATCH", "/issues/159")]["body"])
+        self.assertIn("autopilot: on", sent[("PATCH", "/issues/159")]["body"])
+        self.assertTrue(sent[("POST", "/issues/159/comments")]["body"].startswith("[AF:SYS] unblocked — #154 đã đóng"))
+        self.assertEqual(sent[("PUT", "/issues/159/labels")]["labels"], ["platform:web"])
+        self.assertFalse([u for m, u, d in self.gh.calls if "/issues/300" in u or "/issues/229/" in u])
+
+    def test_ops_runs_the_declared_command_with_settings_env_and_masks_secrets(self):
+        code, out = self.run_cmd("ops", "acme/app", "health", "--issue", "7")
+        self.assertEqual(code, 0, out)
+        res = json.loads(out)
+        self.assertEqual((res["op"], res["exit"], res["tail"]), ("health", 0, ["up https://s.example 7"]))
+        self.assertTrue(res["log"].startswith(os.path.join(self.root, "home", ".claude", "agentflow", "ops")))
+        code, out = self.run_cmd("ops", "acme/app", "restart")
+        self.assertEqual(code, 1, out)
+        res = json.loads(out)
+        self.assertEqual((res["exit"], res["tail"]), (3, ["token=***"]))
+        with open(res["log"]) as fh:
+            self.assertNotIn("s3cr3t-value", fh.read())
+
+    def test_ops_lists_refuses_unknown_and_times_out(self):
+        code, out = self.run_cmd("ops", "acme/app", "--list")
+        self.assertEqual(json.loads(out), {"ops": ["health", "restart", "slow"]})
+        code, out = self.run_cmd("ops", "acme/app", "deploy")
+        self.assertEqual(code, 2, out)
+        self.assertIn("staging.ops.deploy chưa khai", out)
+        code, out = self.run_cmd("ops", "acme/app", "slow", "--timeout", "1")
+        self.assertEqual((code, json.loads(out)["exit"]), (1, 124))
 
 
 class PlatformMigrate(BoardCase):

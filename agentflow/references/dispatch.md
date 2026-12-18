@@ -21,6 +21,7 @@ projects_list method=list_project_items owner/owner_type/project_number từ boa
 Paginate tới hết. Board dùng chung nhiều repo: item có `content.repository` khác repo này → bỏ qua. Giữ cho mỗi item: `item_id`, `number`, Status, Priority, Size, labels (field `Labels`), assignees (`content.assignees`). Đủ cho bảng §3 — label không cần `issue_read`; chỉ dòng ghi `issue_read` mới đọc state.
 
 Mỗi lượt **một lần**:
+- Trước khi đọc hàng đợi: `agentflow-board unblock <owner/repo>` — ticket autopilot chờ issue (`waiting_on`) đã đóng được gỡ `needs_info`, vào hàng đợi lượt này. Lỗi ⇒ bỏ qua, journal `tool_error`.
 - `query: is:closed is:issue repo:<owner>/<repo> label:"<labels.agent>" -label:"<labels.blocked>" -status:"<done>"` → issue đã đóng mà card chưa `done` (merge với `Closes`, workflow board tắt) → SYS *done*; riêng khi PR `state.pr` còn mở: gắn `blocked`, `[AF:SYS] stuck`.
 - Ticket `A` ở `in_review`, `in_qc`, `ready_to_merge`: **một** lệnh `agentflow-board feedback <owner/repo> --summary --issue <n> --issue <m> …` → `pending` > 0 = người còn góp ý trên PR chưa được trả lời. Lệnh lỗi ⇒ coi như 0, journal `tool_error`.
 - Mọi item: **một** lệnh `agentflow-board group <owner/repo> --issue <n> …` → `in_group` (sub đi theo cha, protocol §2) ⇒ bỏ qua; `subs`/`group` có = ticket nhóm, có `group` ⇒ `group-sync` (§6) một lần, bù đồng bộ hụt. Lỗi ⇒ coi như không nhóm, journal `tool_error`.
@@ -73,10 +74,11 @@ Model: DEV = `run.models.dev[<Size>]` nếu có, không thì `run.models.dev.def
 ## 5. Spawn
 
 ```
-Agent(subagent_type="agentflow:<sa|dev>", model=<model>, run_in_background=<true khi parallel > 1>, effort=<"high" khi SA review mà `step: final`/`review_round` > 0, hay SA design ticket nhỏ (Size dưới 2 mức lớn nhất, ≤ 1 `labels.platform`, không GROUP, không đụng auth, quyền, migration, thanh toán, hợp đồng API); còn lại bỏ>,
+Agent(subagent_type="agentflow:<sa|dev>", model=<model>, run_in_background=<true khi parallel > 1>, effort=<Effort dưới; bỏ = frontmatter: SA xhigh, DEV high>,
       prompt="REPO: <owner/repo>\nISSUE: #<n>\nITEM_ID: <item_id>\nSTAGE: <stage key, vd in_review, sau SYS transition>\nMODE: <mode của bảng §3, hoặc verify theo §6>\nSIZE: <Size, chỉ DEV, nếu có>\nCLARIFY: <auto|ask|ask-live, chỉ SA design>\nGROUP: <subs, chỉ SA design ticket nhóm>")
 ```
 
+- **Effort** — rủi ro = state `risk: high` (protocol §4, `issue_read` khi chưa đọc; chưa có thiết kế: AC, label, Size theo cùng luật). SA: `high`, trừ design và review lần đầu (`step: code`/thiếu, `review_round` 0) của ticket rủi ro ⇒ bỏ. DEV: `new`/`resume` ticket rủi ro ⇒ `xhigh`; `verify` sau `agentflow-e2e wait` exit 0 (mọi flow pass) ⇒ `medium`; còn lại bỏ.
 - Song song: tối đa `run.parallel` ticket **khác nhau** cùng chạy, agent chạy nền (spawn thường chặn orchestrator); mỗi thông báo xong ⇒ §6 cho ticket đó, slot trống thì lấp ngay. Một ticket không bao giờ có 2 agent cùng lúc. Mỗi ticket một worktree (protocol §8).
 - Prompt chỉ gồm các dòng trên.
 - Lượt agent dài là bình thường: chưa có thông báo xong thì không spawn lại, không gửi tin.
@@ -85,7 +87,7 @@ Agent(subagent_type="agentflow:<sa|dev>", model=<model>, run_in_background=<true
 
 1. Đọc khối `RESULT` (bỏ qua narrative). Đọc lại Status bằng `get_project_item` (`field_names: ["Status"]`) — **Status là sự thật**. Ticket nhóm: sau mỗi kết quả và mỗi SYS transition (cả *grouped*, *done*) ⇒ `agentflow-board group-sync <owner/repo> --issue <n>`: sub theo Status cha. SA trả `in_qc · waiting_human` ⇒ SYS *qc-build*. Không có `RESULT`: thông báo nói agent còn chạy nền ⇒ chờ thông báo kế. Đã dừng hẳn (`maxTurns`, chết giữa chừng) ⇒ `SendMessage` (ToolSearch) cho chính agent đó **một lần** "làm nốt, kết thúc bằng khối RESULT" (tính một spawn); vẫn không có ⇒ gắn `blocked`, comment `[AF:SYS] stuck — <agent> dừng không có RESULT, ticket ở <stage>`, journal `tool_error`, dừng ticket.
 2. RESULT ≠ `ok`, `verify`, `continue`, `deploying` (`decide`: `/do` ask làm theo `clarify.md` §Điều phối; `waiting_human`, `needs_info`, `blocked`, `escalated`, `abort`) → **dừng ticket**, đếm 1 ticket xong; DEV `ready · abort` đã gỡ `labels.agent` ⇒ SA `MODE=design` ngay, một lần.
-3. RESULT `ok` + tới `ready_to_merge` → dừng ticket, đếm 1. RESULT `verify` (SA ✅ code), dòng §3 DEV `MODE=verify` → như `deploying`. RESULT `continue` (DEV xong một lượt của thiết kế chia lượt) → spawn ngay DEV `MODE=resume`, `STAGE: in_progress`. Cùng RESULT hai lần liền mà state `part`/`step` không đổi ⇒ như no-progress (5).
+3. RESULT `ok` + tới `ready_to_merge` → dừng ticket, đếm 1. RESULT `verify` (SA ✅ code), dòng §3 DEV `MODE=verify` → như `deploying`. RESULT `continue` (DEV dừng giữa chừng: lượt của thiết kế, trước lượt soát, checkpoint context) → spawn ngay DEV `MODE=resume` (`rework` nếu còn `changes_requested`/`qc_failed`), `STAGE: in_progress`. Hai `continue` liền cùng head PR (dòng `PR:`) ⇒ như no-progress (5).
    RESULT `deploying` → ticket vào **danh sách chờ flow**, slot trống (lấp ngay). Mỗi thông báo và trước khi lấy ticket mới: `agentflow-e2e wait --issue <n> --max 0` từng ticket chờ; không còn agent chạy ⇒ bỏ `--max 0`, Bash `timeout: 170000`. Hết exit 2 ⇒ ticket lấy slot kế trước ticket khác: DEV `MODE=verify`, `STAGE: in_review`.
    `step: final` (DEV verify `ok`, dòng §3) ⇒ trước SA review: `agentflow-board finalize <owner/repo> --issue <n>` — exit 0 ⇒ như SA chốt (`in_qc` ⇒ SYS *qc-build*); exit 4/lỗi ⇒ SA.
 4. RESULT `ok` + stage mới do agent sở hữu → **đi tiếp ngay ticket đó** ở lượt spawn kế (chain SA design → DEV → SA review code → DEV verify → SA chốt; SA ❌ → `agentflow-e2e stop --issue <n>`, DEV `MODE=rework` → SA …). Ticket ở `ready`, `in_review`: đọc state rồi chọn dòng §3.
@@ -105,7 +107,7 @@ AgentFlow <repo> — xong <k> ticket, <s> lần spawn
 #42 ready_to_merge  PR #57 — chờ @<reviewer> merge
 #43 in_qc           PR #58 — chờ @<qc> test 2 mục QC tay
 #44 in_progress     blocked — 2 lỗi block sau 3 vòng sửa, xem issue
-Chờ người: …  ·  Còn trong hàng đợi: <m>  ·  Gợi ý: /agentflow:status --metrics, /agentflow:learn
+Chờ người: … (gồm PR sửa staging `[AF:DEV] staging-fix` chờ merge)  ·  Còn trong hàng đợi: <m>  ·  Gợi ý: /agentflow:status --metrics, /agentflow:learn
 ```
 
 Không bao giờ hỏi người giữa lượt. Việc cần người nằm trên GitHub (comment + label + mention) và trong báo cáo.

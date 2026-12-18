@@ -3,12 +3,18 @@
 
 Every agentflow subagent writes a transcript under <claude dir>/projects/<project>/<session>/subagents/. This reads the
 spawns of this repo and reports, per ticket and per role/MODE: spawns, turns, peak context, tokens, agent minutes and SA
-reviews, so a change to the plugin can be measured against the numbers before it.
+reviews, so a change to the plugin can be measured against the numbers before it. The main session of each /agentflow:
+command (the orchestrator of /do, /run, /audit-improve, and /task, /checklist) is counted apart, per command.
 
-  agentflow-metrics [--days N] [--issue N] [--project DIR] [--json]
+  agentflow-metrics [--days N] [--issue N] [--project DIR] [--context] [--json]
+
+Quality beside cost: SA ❌ per reviewed ticket and the tickets passing their first review, read from the RESULT block of
+each SA review. `--context` adds, per step, the mean context per request, what fills it (tool results weighted by the
+requests that read them again: rent) and, for DEV, the share of code files read that the SA code map named.
 
 Token-eq = input + 0.1 × cache read + 1.25 × cache write + 5 × output: input-priced tokens, the ratios of Claude prices,
-so the cost share of each step is comparable across models. An estimate, not a bill.
+so the cost share of each step is comparable across models. `usd` prices each request at its model's list price (cache
+writes at their TTL, fast mode ×2); models missing from PRICES count 0. An estimate, not a bill.
 """
 
 import argparse
@@ -25,6 +31,38 @@ import time
 WEIGHTS = {"input_tokens": 1.0, "cache_read_input_tokens": 0.1, "cache_creation_input_tokens": 1.25, "output_tokens": 5.0}
 ISSUE = re.compile(r"ISSUE:\s*#?(\d+)")
 MODE = re.compile(r"MODE:\s*`?(\w+)")
+COMMAND = re.compile(r"<command-name>/?([\w:-]+)</command-name>|^\s*/([\w:-]+)")
+PRICES = {"claude-opus-5-5": (4, 20, 0.2), "claude-sonnet-5-5": (2, 10, 0.1), "claude-fable-5-2": (8, 40, 0.2),
+          "claude-haiku-5-5": (0.1, 0.5, 0.01), "claude-opus-5": (5, 25, 0.5)}  # $/M input, output, cache read
+RESULT = re.compile(r"RESULT:\s*(\w+)\s*·\s*(\w+)")
+CHARS_PER_TOKEN = 3  # Vietnamese prose and code together; an estimate for the rent shares, not for prices
+IMAGE_TOKENS = 1500
+PATH = re.compile(r"(?<![\w/.-])(/?(?:[\w.@-]+/)+[\w.@-]+\.[A-Za-z]\w{0,7})\b")
+WORKTREE = re.compile(r"^.*?/\.claude/worktrees/af-\d+(?:-staging)?/")
+NOT_CODE = re.compile(r"(^|/)(CLAUDE\.md|\.claude/|tmp/)|^/(tmp|private|var|dev)/|\.(log|png|jpe?g|webp)$|/(references|agents)/[\w-]+\.md$")
+SHELL = [  # first match wins: a Bash command → what it brought into the context
+    ("ticket/PR", re.compile(r"agentflow-board\s+(context|feedback)")),
+    ("flow", re.compile(r"agentflow-e2e|maestro")),
+    ("agentflow", re.compile(r"agentflow-")),
+    ("diff/log", re.compile(r"\bgit\b[^|;&]*\b(diff|log)\b|\bgit\b[^|;&]*\bshow\s+(?![^\s|;&]*:)")),
+    ("dò code", re.compile(r"\b(grep|rg|find)\b")),
+    ("đọc code", re.compile(r"\bgit\b[^|;&]*\bshow\s+\S*:|(^|[;&|(]\s*|\s)(cat|sed|head|tail|nl|awk)\s")),
+    ("dò code", re.compile(r"\b(ls|tree|wc)\b")),
+    ("build/test", re.compile(r"\b(npm|pnpm|yarn|npx|node|flutter|dart|gradle|gradlew|xcodebuild|pod|tsc|eslint|jest|vitest|pytest|go|cargo|make)\b")),
+]
+
+
+def usd(model, usage):
+    price = PRICES.get(re.sub(r"\[.*\]$", "", str(model or "")))
+    if not price:
+        return 0.0
+    inp, out, read = price
+    write = usage.get("cache_creation") or {}
+    hour = int(write.get("ephemeral_1h_input_tokens") or 0)
+    five = int(usage.get("cache_creation_input_tokens") or 0) - hour
+    cost = (int(usage.get("input_tokens") or 0) * inp + int(usage.get("output_tokens") or 0) * out
+            + int(usage.get("cache_read_input_tokens") or 0) * read + five * inp * 1.25 + hour * inp * 2) / 1e6
+    return cost * (2 if usage.get("speed") == "fast" else 1)
 
 
 def project_dir(path):
@@ -53,6 +91,58 @@ def _has_tool_result(content):
     return isinstance(content, list) and any(isinstance(b, dict) and b.get("type") == "tool_result" for b in content)
 
 
+def _text(content):
+    if isinstance(content, str):
+        return content
+    return "".join(b.get("text", "") for b in content or () if isinstance(b, dict) and b.get("type") == "text")
+
+
+def _tokens(content):
+    images = sum(1 for b in content if isinstance(b, dict) and b.get("type") == "image") if isinstance(content, list) else 0
+    return len(_text(content)) / CHARS_PER_TOKEN + images * IMAGE_TOKENS
+
+
+def category(name, given):
+    """A tool call → what kind of thing it brought into the context."""
+    if name == "Read":
+        path = str(given.get("file_path") or "")
+        if re.search(r"\.(png|jpe?g|gif|webp)$", path, re.I):
+            return "ảnh"
+        if re.search(r"/(references|agents)/[\w-]+\.md$", path):
+            return "tài liệu plugin"
+        if re.search(r"(^|/)CLAUDE\.md$|/\.claude/skills/", path):
+            return "CLAUDE.md/skill"
+        return "đọc code"
+    if name in ("Grep", "Glob"):
+        return "dò code"
+    if name == "Skill":
+        return "CLAUDE.md/skill"
+    if name == "Bash":
+        command = str(given.get("command") or "")
+        return next((label for label, rule in SHELL if rule.search(command)), "khác")
+    if name.startswith("mcp__"):
+        tool = name.rsplit("__", 1)[-1]
+        if tool.startswith(("issue_", "pull_request", "get_me", "projects_")):
+            return "ticket/PR"
+        return "CI" if tool.startswith(("actions_", "get_job_logs")) else "MCP khác"
+    return name if name in ("WebFetch", "WebSearch") else "khác"
+
+
+def code_paths(text):
+    """Repo-relative paths of code files named in a command or a comment (worktree prefix and `<ref>:` dropped)."""
+    out = set()
+    for raw in PATH.findall(text or ""):
+        path = WORKTREE.sub("", raw.split(":", 1)[-1])
+        if path.startswith("/") or NOT_CODE.search(path):
+            continue
+        out.add(path)
+    return out
+
+
+def _covered(path, mapped):
+    return any(path == m or path.endswith("/" + m) or m.endswith("/" + path) for m in mapped)
+
+
 def read_spawn(path):
     """One subagent transcript → its role, ticket, MODE, usage and duration; None when it is not an agentflow spawn.
 
@@ -67,8 +157,10 @@ def read_spawn(path):
     if not role.startswith("agentflow:"):
         return None
     spawn = {"role": role.split(":", 1)[1], "issue": None, "mode": "", "turns": 0, "fast_turns": 0, "peak": 0, "minutes": 0.0,
-             "human_minutes": 0.0, "tool_minutes": 0.0, "tokens": dict.fromkeys(WEIGHTS, 0)}
+             "human_minutes": 0.0, "tool_minutes": 0.0, "tokens": dict.fromkeys(WEIGHTS, 0), "usd": 0.0, "context_sum": 0,
+             "result": "", "rent": {}, "map": None}
     usages, stamps, calls = {}, [], {}
+    uses, results, mapped, read = {}, [], set(), set()  # tool calls by id · (requests before, kind, tokens) · SA code map · files read
     last = None
     with open(path, encoding="utf-8", errors="replace") as fh:
         for number, line in enumerate(fh):
@@ -87,17 +179,36 @@ def read_spawn(path):
                 spawn["mode"] = mode.group(1) if mode else ""
             elif entry.get("type") == "user" and stamp and last and not _has_tool_result(content):
                 spawn["human_minutes"] += (stamp - last).total_seconds() / 60
-            if entry.get("type") == "user" and stamp and isinstance(content, list):
+            if entry.get("type") == "user" and isinstance(content, list):
                 for block in content:
-                    began = calls.pop(block.get("tool_use_id"), None) if isinstance(block, dict) else None
-                    if began:
+                    if not isinstance(block, dict) or block.get("type") != "tool_result":
+                        continue
+                    began = calls.pop(block.get("tool_use_id"), None)
+                    if began and stamp:
                         spawn["tool_minutes"] += (stamp - began).total_seconds() / 60
+                    name, given = uses.get(block.get("tool_use_id"), ("", {}))
+                    if name:
+                        results.append((len(usages), category(name, given), _tokens(block.get("content"))))
+                        text = _text(block.get("content"))
+                        if not mapped and "[AF:SA] design" in text:  # the code map DEV starts from (dev.md §4)
+                            mapped = code_paths(text.split("[AF:SA] design", 1)[1])
             if entry.get("type") == "assistant":
                 for block in content if isinstance(content, list) else ():
-                    if isinstance(block, dict) and block.get("type") == "tool_use" and stamp:
-                        calls[block.get("id")] = stamp
+                    if not isinstance(block, dict):
+                        continue
+                    if block.get("type") == "tool_use":
+                        given = block.get("input") if isinstance(block.get("input"), dict) else {}
+                        uses[block.get("id")] = (str(block.get("name") or ""), given)
+                        if RESULT.search(str(given.get("message") or "")):  # the report handed back to the caller
+                            spawn["result"] = " · ".join(RESULT.findall(str(given["message"]))[-1])
+                        if stamp:
+                            calls[block.get("id")] = stamp
+                        if block.get("name") in ("Read", "Bash", "Grep"):
+                            read |= code_paths(" ".join(str(given.get(k) or "") for k in ("file_path", "command", "path")))
+                    elif block.get("type") == "text" and RESULT.search(block.get("text") or ""):
+                        spawn["result"] = " · ".join(RESULT.findall(block["text"])[-1])
                 if message.get("usage"):
-                    usages[message.get("id") or "line-%d" % number] = message["usage"]  # the last line of a reply holds its usage
+                    usages[message.get("id") or "line-%d" % number] = dict(message["usage"], model=message.get("model"))  # the last line holds it
             if stamp:
                 stamps.append(stamp)
                 last = stamp
@@ -108,11 +219,63 @@ def read_spawn(path):
             spawn["tokens"][key] += int(usage.get(key) or 0)
         context = sum(int(usage.get(k) or 0) for k in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"))
         spawn["peak"] = max(spawn["peak"], context)
+        spawn["context_sum"] += context
+        spawn["usd"] += usd(usage.get("model"), usage)
+    for before, kind, tokens in results:  # rent: a tool result is read again by every later request of the spawn
+        spawn["rent"][kind] = spawn["rent"].get(kind, 0) + tokens * max(0, len(usages) - before)
+    if mapped and read:
+        spawn["map"] = round(sum(1 for p in read if _covered(p, mapped)) / len(read), 2)
     if len(stamps) > 1:
         spawn["minutes"] = max(0.0, (max(stamps) - min(stamps)).total_seconds() / 60 - spawn["human_minutes"])
     spawn["eq"] = sum(spawn["tokens"][k] * w for k, w in WEIGHTS.items())
     spawn["start"] = min(stamps).isoformat() if stamps else None
     return spawn
+
+
+def read_main(path):
+    """The main session's requests per /agentflow: command: each request counts for the last command typed before it, until
+    a command of something else; requests before any agentflow command are not counted."""
+    runs, usages, current = {}, {}, None
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        for number, line in enumerate(fh):
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                continue
+            message = entry.get("message") or {}
+            content = message.get("content")
+            if entry.get("type") == "user" and not _has_tool_result(content):
+                text = content if isinstance(content, str) else " ".join(
+                    b.get("text", "") for b in content or () if isinstance(b, dict) and b.get("type") == "text")
+                found = COMMAND.search(text or "")
+                if found:
+                    name = found.group(1) or found.group(2)
+                    current = name.split(":", 1)[1] if name.startswith("agentflow:") else None
+                    if current:
+                        runs[current] = runs.get(current, 0) + 1
+            elif entry.get("type") == "assistant" and current and message.get("usage"):
+                usages[message.get("id") or "line-%d" % number] = (current, dict(message["usage"], model=message.get("model")))
+    out = {}
+    for command, usage in usages.values():
+        row = out.setdefault(command, {"command": command, "runs": runs.get(command, 0), "turns": 0, "peak": 0, "eq": 0.0, "usd": 0.0})
+        row["turns"] += 1
+        row["eq"] += sum(int(usage.get(k) or 0) * w for k, w in WEIGHTS.items())
+        row["usd"] += usd(usage.get("model"), usage)
+        row["peak"] = max(row["peak"], sum(int(usage.get(k) or 0) for k in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")))
+    return list(out.values())
+
+
+def collect_main(folder, days):
+    since, rows = time.time() - days * 86400, {}
+    for path in glob.glob(os.path.join(folder, "*.jsonl")):
+        if os.path.getmtime(path) < since:
+            continue
+        for r in read_main(path):
+            row = rows.setdefault(r["command"], {"command": r["command"], "runs": 0, "turns": 0, "peak": 0, "eq": 0.0, "usd": 0.0})
+            for key in ("runs", "turns", "eq", "usd"):
+                row[key] += r[key]
+            row["peak"] = max(row["peak"], r["peak"])
+    return sorted(rows.values(), key=lambda r: -r["usd"] or -r["eq"])
 
 
 def collect(folder, days, issue=None):
@@ -131,16 +294,52 @@ def _median(values):
     return statistics.median(values) if values else 0
 
 
+def verdict(spawn):
+    """An SA review's outcome from its RESULT block: "reject" (❌ back to DEV), "approve" (✅ code or ✅ chốt), else None."""
+    if spawn["role"] != "sa" or spawn["mode"] != "review":
+        return None
+    stage, _, outcome = spawn.get("result", "").partition(" · ")
+    if stage == "in_progress" and outcome in ("ok", "escalated"):
+        return "reject"
+    if (stage, outcome) == ("in_review", "verify") or stage in ("in_qc", "ready_to_merge"):
+        return "approve"
+    return None
+
+
+def quality(spawns):
+    """How often SA sends work back: ❌ per reviewed ticket and the tickets whose first review was ✅ — the cost of the tail."""
+    reviews = {}
+    for s in sorted(spawns, key=lambda x: x.get("start") or ""):
+        v = verdict(s)
+        if v:
+            reviews.setdefault(s["issue"], []).append(v)
+    rejects = sum(v.count("reject") for v in reviews.values())
+    return {"tickets": len(reviews), "reviews": sum(len(v) for v in reviews.values()), "rejects": rejects,
+            "first_pass": sum(1 for v in reviews.values() if v[0] == "approve"),
+            "rejects_per_ticket": round(rejects / len(reviews), 2) if reviews else 0}
+
+
+def _shares(spawns):
+    rent = {}
+    for s in spawns:
+        for kind, value in (s.get("rent") or {}).items():
+            rent[kind] = rent.get(kind, 0) + value
+    total = sum(rent.values()) or 1
+    return {k: round(v / total, 3) for k, v in sorted(rent.items(), key=lambda kv: -kv[1])}
+
+
 def report(spawns):
     tickets = {}
     for s in spawns:
-        t = tickets.setdefault(s["issue"], {"issue": s["issue"], "eq": 0.0, "minutes": 0.0, "human_minutes": 0.0, "spawns": 0,
-                                            "sa_reviews": 0, "steps": {}})
+        t = tickets.setdefault(s["issue"], {"issue": s["issue"], "eq": 0.0, "usd": 0.0, "minutes": 0.0, "human_minutes": 0.0,
+                                            "spawns": 0, "sa_reviews": 0, "rejects": 0, "steps": {}})
         t["eq"] += s["eq"]
+        t["usd"] += s.get("usd", 0.0)
         t["minutes"] += s["minutes"]
         t["human_minutes"] += s["human_minutes"]
         t["spawns"] += 1
         t["sa_reviews"] += s["role"] == "sa" and s["mode"] == "review"
+        t["rejects"] += verdict(s) == "reject"
         step = "%s/%s" % (s["role"], s["mode"] or "?")
         t["steps"][step] = t["steps"].get(step, 0) + 1
     total = sum(s["eq"] for s in spawns) or 1
@@ -150,41 +349,63 @@ def report(spawns):
     by_step = [{"step": k, "spawns": len(v), "share": round(sum(x["eq"] for x in v) / total, 3),
                 "eq_median": round(_median([x["eq"] for x in v])), "turns_median": _median([x["turns"] for x in v]),
                 "peak_median": round(_median([x["peak"] for x in v])), "minutes_median": round(_median([x["minutes"] for x in v]), 1),
-                "minutes_sum": round(sum(x["minutes"] for x in v)),
+                "minutes_sum": round(sum(x["minutes"] for x in v)), "usd": round(sum(x.get("usd", 0.0) for x in v), 2),
                 "tool_share": round(sum(x["tool_minutes"] for x in v) / (sum(x["minutes"] for x in v) or 1), 2),
-                "fast_share": round(sum(x.get("fast_turns", 0) for x in v) / (sum(x["turns"] for x in v) or 1), 2)}
+                "fast_share": round(sum(x.get("fast_turns", 0) for x in v) / (sum(x["turns"] for x in v) or 1), 2),
+                "context_mean": round(_median([x.get("context_sum", 0) / x["turns"] for x in v if x["turns"]])),
+                "rent": _shares(v), "map": _median([x["map"] for x in v if x.get("map") is not None]) if any(x.get("map") is not None for x in v) else None}
                for k, v in steps.items()]
     by_step.sort(key=lambda r: -r["share"])
     rows = sorted(tickets.values(), key=lambda t: -t["eq"])
     return {"tickets": len(rows), "spawns": len(spawns), "minutes": round(sum(s["minutes"] for s in spawns)),
             "human_minutes": round(sum(s["human_minutes"] for s in spawns)),
-            "per_ticket": {"eq_median": round(_median([t["eq"] for t in rows])),
+            "usd": round(sum(s.get("usd", 0.0) for s in spawns), 2),
+            "per_ticket": {"eq_median": round(_median([t["eq"] for t in rows])), "usd_median": round(_median([t["usd"] for t in rows]), 2),
                            "sa_reviews_mean": round(sum(t["sa_reviews"] for t in rows) / len(rows), 2) if rows else 0,
                            "minutes_median": round(_median([t["minutes"] for t in rows]))},
-            "by_step": by_step, "top": [dict(t, eq=round(t["eq"]), minutes=round(t["minutes"]), human_minutes=round(t["human_minutes"]))
-                                        for t in rows[:5]]}
+            "quality": quality(spawns), "by_step": by_step, "top": [dict(t, eq=round(t["eq"]), usd=round(t["usd"], 2), minutes=round(t["minutes"]),
+                                             human_minutes=round(t["human_minutes"])) for t in rows[:5]]}
 
 
 def mega(value):
     return "%.1fM" % (value / 1e6)
 
 
-def print_text(res, days):
-    if not res["tickets"]:
+def print_text(res, days, context=False):
+    main = res.get("main") or []
+    if not res["tickets"] and not main:
         print("AgentFlow metrics — chưa có lượt agent nào trong %d ngày (transcript ở máy này)" % days)
+        return
+    if not res["tickets"]:
+        print_main(main)
         return
     pt = res["per_ticket"]
     print("AgentFlow metrics — %d ticket, %d spawn, %d ngày (token-eq: input + 0.1×cache read + 1.25×cache write + 5×output)"
           % (res["tickets"], res["spawns"], days))
-    print("Mỗi ticket: trung vị %s token-eq · %s lần SA review (trung bình) · %d phút agent (trung vị)"
-          % (mega(pt["eq_median"]), pt["sa_reviews_mean"], pt["minutes_median"]))
+    print("Mỗi ticket: trung vị %s token-eq (~$%.2f) · %s lần SA review (trung bình) · %d phút agent (trung vị)"
+          % (mega(pt["eq_median"]), pt["usd_median"], pt["sa_reviews_mean"], pt["minutes_median"]))
     print("Tổng: %d phút agent (không tính %d phút chờ người trả lời)" % (res["minutes"], res["human_minutes"]))
+    q = res.get("quality") or {}
+    if q.get("tickets"):
+        print("Chất lượng: SA ❌ %d/%d lượt review · %.2f ❌ mỗi ticket · ✅ ngay lần review đầu %d/%d ticket"
+              % (q["rejects"], q["reviews"], q["rejects_per_ticket"], q["first_pass"], q["tickets"]))
     for r in res["by_step"]:
-        print("  %-14s %3d%%  %3d spawn · trung vị %s · %d lượt · đỉnh context %dk · %.0f phút · tổng %d phút, %d%% chờ tool"
-              % (r["step"], round(r["share"] * 100), r["spawns"], mega(r["eq_median"]), r["turns_median"], r["peak_median"] // 1000,
-                 r["minutes_median"], r["minutes_sum"], round(r["tool_share"] * 100))
+        print("  %-14s %3d%%  %3d spawn · ~$%.0f · trung vị %s · %d lượt · context TB %dk, đỉnh %dk · %.0f phút · tổng %d phút, %d%% chờ tool"
+              % (r["step"], round(r["share"] * 100), r["spawns"], r["usd"], mega(r["eq_median"]), r["turns_median"],
+                 r.get("context_mean", 0) // 1000, r["peak_median"] // 1000, r["minutes_median"], r["minutes_sum"], round(r["tool_share"] * 100))
               + (" · %d%% lượt fast mode" % round(r["fast_share"] * 100) if r["fast_share"] else ""))
-    print("Tốn nhất: " + " · ".join("#%d %s (%d review)" % (t["issue"], mega(t["eq"]), t["sa_reviews"]) for t in res["top"]))
+        if context and r.get("rent"):
+            print("      context: " + " · ".join("%s %d%%" % (k, round(v * 100)) for k, v in list(r["rent"].items())[:6] if v >= 0.02)
+                  + (" · file đọc nằm trong Bản đồ code %d%%" % round(r["map"] * 100) if r.get("map") is not None else ""))
+    print("Tốn nhất: " + " · ".join("#%d %s (%d review, %d ❌)" % (t["issue"], mega(t["eq"]), t["sa_reviews"], t.get("rejects", 0)) for t in res["top"]))
+    print_main(main)
+
+
+def print_main(main):
+    if main:
+        print("Session chính (orchestrator, không tính subagent): " + " · ".join(
+            "/%s %d lần ~$%.0f %s, %d lượt, đỉnh %dk" % (r["command"], r["runs"], r["usd"], mega(r["eq"]), r["turns"], r["peak"] // 1000)
+            for r in main))
 
 
 def main(argv=None):
@@ -192,13 +413,17 @@ def main(argv=None):
     p.add_argument("--days", type=int, default=30)
     p.add_argument("--issue", type=int)
     p.add_argument("--project", help="checkout chính của repo (mặc định: repo của thư mục hiện tại)")
+    p.add_argument("--context", action="store_true", help="thêm phần context của mỗi bước: loại kết quả tool chiếm context, độ phủ Bản đồ code")
     p.add_argument("--json", action="store_true")
     a = p.parse_args(argv)
-    res = report(collect(project_dir(a.project or repo_root()), a.days, a.issue))
+    folder = project_dir(a.project or repo_root())
+    res = report(collect(folder, a.days, a.issue))
+    if a.issue is None:
+        res["main"] = [dict(r, eq=round(r["eq"]), usd=round(r["usd"], 2)) for r in collect_main(folder, a.days)]
     if a.json:
         print(json.dumps(res, ensure_ascii=False))
     else:
-        print_text(res, a.days)
+        print_text(res, a.days, a.context)
     return 0
 
 

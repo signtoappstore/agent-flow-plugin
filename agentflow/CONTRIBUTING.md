@@ -26,6 +26,7 @@ Sửa guard hoặc script → thêm case cho mỗi lỗ hổng/chặn nhầm v�
 ## Quy ước
 
 - Prompt runtime (`agents/`, `references/`, `skills/`) là **chi phí token mỗi lần chạy**: mệnh lệnh ngắn, một fact một chỗ, lý do để ở `DESIGN-NOTES.md`. Trần ký tự của từng file nằm ở `tests/test_contract.py` (`BUDGETS`), không nâng trần khi chưa xoá được gì.
+- Tài liệu tách ba file, mỗi fact một chỗ: `README.md` = cách dùng (người dùng plugin làm gì, cấu hình gì), `ARCHITECTURE.md` = hệ thống chạy thế nào (vai, vòng đời ticket, git, staging, guard, thành phần), `DESIGN-NOTES.md` = vì sao (số đo, đánh đổi, Non-goals). Đổi hành vi thì sửa file tương ứng.
 - Script: Python 3 stdlib, không dependency. Không bao giờ in token; header bí mật đưa qua stdin (`curl -K -`).
 - Đổi key `agentflow.yaml`, ngữ nghĩa stage, dòng đầu `[AF:…]` hay key state block = **schema change**: tăng `schema` (template + `scripts/afconfig.py` + `references/protocol.md`), bump minor/major. Ngoại lệ: thay đổi mà config, ticket và comment của bản cũ vẫn được đọc đúng (key tuỳ chọn có fallback, tên cũ được đọc như tên mới) thì giữ `schema`, bump version, ghi lý do ở `DESIGN-NOTES.md` — tăng `schema` buộc mọi repo chạy lại `/agentflow:init`.
 

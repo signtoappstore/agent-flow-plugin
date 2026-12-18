@@ -25,7 +25,7 @@ PLATFORM_KEY = "platform"  # labels.platform: platform name → label, optional 
 WORKFLOW_FILE = re.compile(r"^[\w.-]+\.ya?ml$")
 INPUT_NAME = re.compile(r"^[A-Za-z_][\w-]*$")
 TOP_KEYS = {"schema", "lang", "board", "classify", "types", "labels", "git", "surfaces", "e2e_map", "forbidden", "design", "staging",
-            "clarify", "audit", "people", "run", "notify"}
+            "clarify", "audit", "improve", "people", "run", "notify"}
 CLARIFY_GATES = ("task", "implement")
 CLARIFY_MODES = ("ask", "auto")
 NOTIFY_EVENTS = {"blocked", "needs_info", "qc_manual", "ready_to_merge"}
@@ -318,6 +318,52 @@ def _check_audit(audit, fail, warn):
         fail("audit.benchmarks phải là danh sách tên app hoặc URL, vd [\"Tên app\", \"https://example.com\"]")
 
 
+IMPROVE_KEYS = ("wip", "lenses", "max_findings", "max_areas", "features", "auto_ready")
+AUTO_READY_KEYS = ("enabled", "types", "sev", "effort", "exclude")
+
+
+def _check_improve(imp, fail, warn):
+    """`improve` is optional: /agentflow:audit-improve (bin/agentflow-improve) reads it; auto_ready is off unless a person
+    turns it on — that switch is the standing confirmation that lets a matching Bug leave Backlog (DESIGN-NOTES §Non-goals)."""
+    if imp is None:
+        return
+    if not isinstance(imp, dict):
+        fail("improve phải là map, vd {wip: 3, auto_ready: {enabled: false}}")
+        return
+    for key in imp:
+        if key not in IMPROVE_KEYS:
+            warn("improve.%s lạ — plugin chỉ đọc %s" % (key, ", ".join(IMPROVE_KEYS)))
+    for key in ("wip", "max_findings", "max_areas"):
+        value = imp.get(key)
+        if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value < 1):
+            fail("improve.%s phải là số nguyên ≥ 1 (đang là %r)" % (key, value))
+    for lens in as_list(imp.get("lenses")):
+        if lens not in ("qa", "ux", "product", "arch"):
+            fail("improve.lenses có %r — chỉ nhận qa, ux, product, arch" % lens)
+    features = imp.get("features")
+    if features is not None and not (isinstance(features, dict) and all(as_list(v) for v in features.values())):
+        fail("improve.features phải là map tính năng → các đoạn route/nhóm API, vd {payment: [pay, checkout]}")
+    auto = imp.get("auto_ready")
+    if auto is None:
+        return
+    if not isinstance(auto, dict):
+        fail("improve.auto_ready phải là map, vd {enabled: true, types: [bug], sev: [cao, vừa], effort: [S, M]}")
+        return
+    for key in auto:
+        if key not in AUTO_READY_KEYS:
+            warn("improve.auto_ready.%s lạ — plugin chỉ đọc %s" % (key, ", ".join(AUTO_READY_KEYS)))
+    if auto.get("enabled") not in (None, True, False):
+        fail("improve.auto_ready.enabled phải là true hoặc false")
+    for sev in as_list(auto.get("sev")):
+        if sev not in ("cao", "vừa", "thấp"):
+            fail("improve.auto_ready.sev có %r — chỉ nhận cao, vừa, thấp" % sev)
+    if auto.get("exclude") is not None:
+        try:
+            re.compile(str(auto["exclude"]))
+        except re.error as exc:
+            fail("improve.auto_ready.exclude không phải regex hợp lệ: %s" % exc)
+
+
 def platform_labels(cfg):
     """labels.platform as {platform: label}; {} when the repo has none."""
     value = ((cfg or {}).get("labels") or {}).get(PLATFORM_KEY)
@@ -341,6 +387,18 @@ def staging_workflows(cfg):
         elif isinstance(item, dict) and item.get("file"):
             out.append({"file": str(item["file"]), "inputs": item.get("inputs") if isinstance(item.get("inputs"), dict) else {}})
     return out
+
+
+OPS_NAME = re.compile(r"^[a-z][\w-]*$")
+
+
+def staging_ops(cfg):
+    """staging.ops: name → shell command the person declared for the staging environment (health, restart, seed…). DEV runs
+    them through `agentflow-board ops` instead of being blocked when staging is down or lacks test data."""
+    ops = ((cfg or {}).get("staging") or {}).get("ops")
+    if not isinstance(ops, dict):
+        return {}
+    return {str(k): v.strip() for k, v in ops.items() if OPS_NAME.match(str(k)) and isinstance(v, str) and v.strip()}
 
 
 def staging_skip_ci(cfg):
@@ -525,12 +583,20 @@ def validate_config(cfg):
         fail("e2e_map phải là map glob path → danh sách tag của flow, vd \"backend/services/inbox/**\": [inbox]")
     for key in ("parallel", "max_tasks", "max_review_rounds", "max_qc_rounds", "max_test_rounds", "max_regression"):
         positive_int("run", key)
+    budget = (cfg.get("run") or {}).get("context_budget")
+    if budget is not None and (isinstance(budget, bool) or not isinstance(budget, int) or (budget and budget < 50000)):
+        fail("run.context_budget phải là số token ≥ 50000, hoặc 0 để tắt (đang là %r)" % (budget,))
     skip = (cfg.get("staging") or {}).get("skip_checks")
     if skip is not None and not all(isinstance(x, str) and x for x in as_list(skip)):
         fail("staging.skip_checks phải là danh sách tên check (glob), vd [\"distribute-mobile*\"]")
+    ops = (cfg.get("staging") or {}).get("ops")
+    if ops is not None and (not isinstance(ops, dict) or not all(
+            OPS_NAME.match(str(k)) and isinstance(v, str) for k, v in ops.items())):
+        fail("staging.ops phải là map tên (chữ thường, vd health, restart, seed) → một lệnh shell, vd {health: \"curl -fsS $STAGING_URL/health\"}")
     _check_workflows(cfg, fail, warn)
     _check_clarify(cfg.get("clarify"), fail, warn)
     _check_audit(cfg.get("audit"), fail, warn)
+    _check_improve(cfg.get("improve"), fail, warn)
     models = (cfg.get("run") or {}).get("models") or {}
     if not isinstance(models.get("dev") or {}, dict) or not (models.get("dev") or {}).get("default"):
         fail("run.models.dev.default chưa khai báo")

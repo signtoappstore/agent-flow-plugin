@@ -82,14 +82,31 @@ import afconfig  # noqa: E402
 # 3.15 also gives each agent step one read and one write (`agentflow-board context`, `transition`): protocol §3–§6 point
 # to the commands (−0.2k), sa.md/dev.md/dispatch name them instead of MCP calls; dev.md gains the self-review list SA's
 # ❌ rounds kept finding (+0.45k) — 15 ❌ + 12 reworks were 20% of the measured tokens, one avoided round pays for it.
+# 3.16 (effort by stage, measured on 13 foxygym tickets priced at Opus 5.5: thinking/output is 17–29% of each stage's cost,
+# SA ❌ rounds ~20%, mostly DEV code in risky areas) adds the `risk` key SA writes and the orchestrator reads: ~0.2k to the
+# protocol (every spawn, plus 0.1k for the two comment heads audit-improve writes), ~0.02k to sa.md, ~0.2k to dispatch (orchestrator only), and `effort: medium` to /run, /do.
+# /agentflow:audit-improve is a new command read only by its own ticks; its decisions (features, status, next action, the
+# person's auto-ready rule) are tested code in bin/agentflow-improve.
+# 3.17 (context scope, measured on 85 foxygym spawns: code reads and code searches were 55–69% of what DEV/SA contexts carried,
+# a third of the files DEV read were on SA's code map, SA ❌ 10/21 reviews, mostly lifecycle/race bugs a fresh read finds):
+# outline-then-range reading and no second CLAUDE.md read (+0.3k protocol, every spawn), a fresh-context review lượt and a
+# context checkpoint for DEV (+0.55k dev), a complete code map (+0.05k sa), continue routing (+0.05k dispatch). The outline,
+# the whole-file cap and the budget note are tested code (scripts/outline.py, scripts/context-guard.py).
+# 3.18 (human gates, foxygym 09–12/2026: the recommended option won 40/44 decision points; 18 `?` stops waited 3.9–11.3 h
+# on average, 17 `[AF:DEV] blocked` 4.3 h median, mostly staging trouble the agent could fix): per-ticket autopilot lives in
+# clarify.md §Autopilot (+3.1k, read only by /task, the ask gate and autopilot tickets); the staging self-fix procedure in
+# references/staging.md (1.7k, read only when staging blocks a ticket). Every spawn pays the pointers: +0.47k protocol
+# (state keys, comment heads), +0.57k dev (base sync, pointers), +0.35k automation (Đỏ sẵn), +0.12k sa; do +0.6k, task +0.25k,
+# dispatch +0.25k (orchestrator only). unblock, ops, transition --body-file, worktree --fix are tested code.
 BUDGETS = {
-    "agents/sa.md": 12750, "agents/dev.md": 15400,
-    "references/protocol.md": 15000, "references/dispatch.md": 11650, "references/design.md": 2600, "references/automation.md": 7850,
-    "references/engineering.md": 3250, "references/clarify.md": 6750,
-    "skills/init/SKILL.md": 11300, "skills/learn/SKILL.md": 5500, "skills/do/SKILL.md": 5100, "skills/doctor/SKILL.md": 2000,
-    "skills/run/SKILL.md": 2450, "skills/status/SKILL.md": 3000, "skills/task/SKILL.md": 11550, "skills/init/references/board-setup.md": 5550,
+    "agents/sa.md": 13000, "agents/dev.md": 16550,
+    "references/protocol.md": 15900, "references/dispatch.md": 12200, "references/design.md": 2600, "references/automation.md": 8200,
+    "references/engineering.md": 3250, "references/clarify.md": 9900, "references/staging.md": 1800,
+    "skills/init/SKILL.md": 11300, "skills/learn/SKILL.md": 5500, "skills/do/SKILL.md": 5750, "skills/doctor/SKILL.md": 2000,
+    "skills/run/SKILL.md": 2475, "skills/status/SKILL.md": 3000, "skills/task/SKILL.md": 11800, "skills/init/references/board-setup.md": 5550,
     "agents/audit.md": 6450, "references/audit-qa.md": 6750, "references/audit-arch.md": 4800, "references/audit-product.md": 3850,
     "references/audit-ux.md": 6050, "skills/checklist/SKILL.md": 9250,
+    "skills/audit-improve/SKILL.md": 6300,
 }
 # What a spawn reads before it looks at the ticket: its prompt, the protocol and the references it always reads.
 # 2.x DEV paid 9.3k + 12.1k + 8.3k (it read the reviewer prompt to self-review); the shared engineering.md replaced that.
@@ -97,7 +114,7 @@ BUDGETS = {
 # The auditor reads one lens a spawn: qa (its reference + automation.md) is the costliest.
 SPAWN_READS = {"sa": ["references/engineering.md"], "dev": ["references/engineering.md", "references/automation.md"],
                "audit": ["references/audit-qa.md", "references/automation.md"]}
-PER_SPAWN_LIMIT = {"sa": 30900, "dev": 41400, "audit": 35850}  # 3.15 group order: +0.2k protocol, +0.25k sa/dev; resume: +0.3k protocol, +0.3k sa/dev; AC lint: +0.25k sa
+PER_SPAWN_LIMIT = {"sa": 32100, "dev": 43800, "audit": 37100}  # 3.18 autopilot/staging pointers: +0.47k protocol, +0.57k dev, +0.35k automation, +0.12k sa  # 3.17 outline/CLAUDE.md rules: +0.3k protocol, +0.55k dev  # 3.16 risk key + audit-improve heads: +0.3k protocol, +0.02k sa  # 3.15 group order: +0.2k protocol, +0.25k sa/dev; resume: +0.3k protocol, +0.3k sa/dev; AC lint: +0.25k sa
 DESCRIPTION_LIMIT = 700
 
 
@@ -120,7 +137,7 @@ def prompts():
 
 
 def all_docs():
-    return prompts() + ["README.md", "CONTRIBUTING.md", "DESIGN-NOTES.md", "PRIVACY.md", "templates/board-readme.md"]
+    return prompts() + ["README.md", "ARCHITECTURE.md", "CONTRIBUTING.md", "DESIGN-NOTES.md", "PRIVACY.md", "templates/board-readme.md"]
 
 
 def code_files():
@@ -133,7 +150,7 @@ def headings(rel):
 
 TEMPLATE = afconfig.parse_yaml(read("agentflow.yaml"))
 AGENTS = ["sa", "dev", "audit"]
-SKILLS = ["checklist", "do", "doctor", "init", "learn", "run", "status", "task"]
+SKILLS = ["audit-improve", "checklist", "do", "doctor", "init", "learn", "run", "status", "task"]
 LENSES = ["qa", "ux", "arch", "product"]
 
 
@@ -172,6 +189,8 @@ class Frontmatter(unittest.TestCase):
                 self.assertIsInstance(meta["maxTurns"], int)
                 for ignored in ("hooks", "mcpServers", "permissionMode"):  # plugin agents ignore these: they would give false comfort
                     self.assertNotIn(ignored, meta)
+                if "autoCompactWindow" in meta:  # Claude Code compacts at ~92% of it; below 100k it is refused
+                    self.assertGreaterEqual(meta["autoCompactWindow"], 100000)
 
     def test_agents_can_reach_what_their_prompt_uses(self):
         for name in AGENTS:
@@ -352,6 +371,19 @@ class References(unittest.TestCase):
                         for flag in re.findall(r"(?<![\w-])(--[a-z][a-z-]+)", rest.split("`", 1)[0]):
                             self.assertIn('"%s"' % flag, source)
 
+    def test_improve_subcommands_and_flags_exist(self):
+        source = read("bin/agentflow-improve")
+        for rel in all_docs():
+            for line in read(rel).splitlines():
+                for rest in line.split("agentflow-improve ")[1:]:
+                    sub = re.match(r"[a-z]+", rest)
+                    if not sub:
+                        continue
+                    with self.subTest("%s: %s" % (rel, rest[:40])):
+                        self.assertIn('"%s"' % sub.group(0), source)
+                        for flag in re.findall(r"(?<![\w-])(--[a-z][a-z-]+)", rest.split("`", 1)[0]):
+                            self.assertIn('"%s"' % flag, source)
+
     def test_every_lens_has_its_reference(self):
         agent, command = read("agents/audit.md"), read("skills/checklist/SKILL.md")
         for lens in LENSES:
@@ -371,7 +403,7 @@ class References(unittest.TestCase):
                 self.assertIn('"%s"' % sub, journal, rel)
 
     def test_config_keys_exist(self):
-        sections = ("git", "staging", "run", "notify", "design", "labels", "people", "board", "clarify")
+        sections = ("git", "staging", "run", "notify", "design", "labels", "people", "board", "clarify", "improve")
         for rel in prompts():
             text = re.sub(r"`[^`]*\.(md|py|json|yaml|yml)\b[^`]*`", "", read(rel))
             for section, key in re.findall(r"(?<![\w./-])(%s)\.([a-z_]+)(?![\w-]*\.(?:md|py|json|com))\b" % "|".join(sections), text):
@@ -574,7 +606,7 @@ class StateMachine(unittest.TestCase):
         ("references/automation.md", r"ghi nơi test: web · app `<nền tảng>`", "case tay ghi nơi test"),
         ("agents/sa.md", r"\*\*Dữ liệu staging\*\*: giữ, hoặc wipe", "SA chốt có xoá dữ liệu staging không"),
         ("agents/sa.md", r"`qc_release` lệch mục QC tay", "SA soát bản cài QC DEV chọn"),
-        ("agents/dev.md", r"`stalled` ⇒ `\[AF:DEV\] blocked`", "dispatch không chạy gì thì báo người, không chờ mãi"),
+        ("agents/dev.md", r"`stalled` ⇒ \*\*Staging không do ticket\*\*, vẫn kẹt ⇒ `\[AF:DEV\] blocked`", "dispatch không chạy gì: tự gỡ rồi báo người, không chờ mãi"),
         ("agents/dev.md", r"`deploy_wait` ≠ `false` \(kể cả khi merge `Already up to date`\) ⇒ `--after-deploy", "lượt verify không chờ pipeline không có"),
         ("agents/sa.md", r"nhóm: `group: <sub gộp>`", "SA chốt tập sub của nhóm"),
         ("agents/sa.md", r"DoR, Size xét từng sub", "nhóm lớn vẫn qua DoR theo từng sub"),
@@ -595,8 +627,27 @@ class StateMachine(unittest.TestCase):
         ("agents/sa.md", r"Review lại và `final`: chỉ diff mới", "chốt chỉ soát phần đổi sau ✅ code"),
         ("references/dispatch.md", r"`in_review` \| `A` \+ state `step: verify`.*DEV `MODE=verify`", "verify chạy ở In Review sau ✅ code"),
         ("references/dispatch.md", r"DEV verify giữ `in_review`: state phải có `step: final`", "no-progress guard không chặn nhầm DEV verify"),
-        ("references/dispatch.md", r'effort=<"high" khi SA review mà `step: final`/`review_round` > 0', "SA review lại chỉ phần đổi ở effort high (người dùng chọn)"),
-        ("references/dispatch.md", r"SA design ticket nhỏ \(Size dưới 2 mức lớn nhất, ≤ 1 `labels\.platform`, không GROUP, không đụng auth", "SA thiết kế effort theo độ khó (người dùng chọn 2026-12-12)"),
+        ("references/dispatch.md", r"SA: `high`, trừ design và review lần đầu \(`step: code`/thiếu, `review_round` 0\) của ticket rủi ro",
+         "SA xhigh chỉ ở design và review lần đầu của ticket rủi ro (người dùng chọn 2026-12-12, 2026-12-18)"),
+        ("references/dispatch.md", r"DEV: `new`/`resume` ticket rủi ro ⇒ `xhigh`; `verify` sau `agentflow-e2e wait` exit 0 \(mọi flow pass\) ⇒ `medium`",
+         "DEV xhigh ở code rủi ro, medium khi verify mọi flow pass (người dùng chọn 2026-12-18)"),
+        ("references/protocol.md", r"`risk` \(SA ghi\) = `high` khi Size thuộc 2 mức lớn nhất, ≥ 2 surface, nhóm, chạm auth",
+         "một định nghĩa ticket rủi ro cho mọi effort"),
+        ("agents/sa.md", r"state \(chỉ sửa\) `design: <sha>`, `risk` \(protocol §4\)", "SA ghi risk để orchestrator chọn effort"),
+        # 3.18 (người dùng chọn 2026-12-18): autopilot theo ticket, mọi cổng quyết định; QC tay, merge vẫn của người; staging do DEV tự gỡ
+        ("references/clarify.md", r"Theo \*\*từng ticket\*\*: state `autopilot: on`.*Ticket khác vẫn hỏi", "autopilot chỉ cho ticket người bật"),
+        ("references/clarify.md", r"có option cuối \"Tự quyết theo đề xuất\"", "mọi câu hỏi về ticket có option tự quyết"),
+        ("references/clarify.md", r"QC tay, merge, escalate \(protocol §7\) vẫn của người", "autopilot không bỏ QC tay, merge, escalate"),
+        ("skills/task/SKILL.md", r"Mọi AskUserQuestion của lệnh này có option cuối \*\*\"Tự quyết theo đề xuất\"\*\*", "/task có option tự quyết"),
+        ("skills/do/SKILL.md", r"mọi câu có option cuối \"Tự quyết theo đề xuất\"", "/do có option tự quyết"),
+        ("references/dispatch.md", r"`agentflow-board unblock <owner/repo>`", "ticket chờ #m tự chạy tiếp khi #m đóng"),
+        ("agents/dev.md", r'merge --no-edit -m "af: sync <base> \[skip ci\]" origin/<base>', "staging theo kịp base trước khi merge ticket"),
+        ("agents/dev.md", r"\*\*Staging không do ticket\*\*.*references/staging\.md", "DEV tự gỡ staging không do ticket"),
+        ("references/staging.md", r"draft PR vào `<base>`.*Người merge PR đó", "PR sửa staging do người merge"),
+        ("references/automation.md", r"Flow của ticket không bao giờ `Đỏ sẵn`", "Đỏ sẵn chỉ cho flow Regression"),
+        ("skills/audit-improve/SKILL.md", r"Ngoài `promote`, không ticket nào rời Backlog: người kéo",
+         "audit-improve chỉ đưa ra khỏi Backlog ticket khớp luật người bật (DESIGN-NOTES §Non-goals)"),
+        ("skills/audit-improve/SKILL.md", r"Không tự cài", "lịch launchd do người cài"),
         ("agents/dev.md", r"\*\*Đỏ trước\*\*.*`agentflow-e2e run --baseline`", "flow mới phải fail trên bản chưa có thay đổi"),
         ("references/automation.md", r"\*\*Đỏ trước\*\*.*`skipped`", "đỏ trước tự bỏ qua khi bản đó đã có thay đổi"),
         ("agents/dev.md", r"`agentflow-board precheck <REPO> --issue <n> --pr <m>` phải exit 0", "cổng máy móc trước review"),
@@ -608,6 +659,14 @@ class StateMachine(unittest.TestCase):
         ("agents/dev.md", r"`RESULT: in_review · deploying`", "DEV không ngồi chờ pipeline khi không build trên máy"),
         ("references/dispatch.md", r"\*\*danh sách chờ flow\*\*.*lấy slot kế trước ticket khác", "orchestrator chờ flow nền, ticket có kết quả được ưu tiên"),
         ("agents/dev.md", r"Bỏ khối dưới khi state `deploy_sha` đã chứa head PR", "verify gọi lại sau deploying không deploy lại"),
+        # 3.17 (Claude chọn 2026-12-18 theo uỷ quyền của người dùng): phạm vi context và soát với context mới
+        ("references/protocol.md", r"dàn ý \(`agentflow-base outline <ref> <path>…`", "đọc code: dàn ý rồi đoạn cần"),
+        ("references/protocol.md", r"`CLAUDE.md` đã nạp .* không đọc lại", "không đọc lại CLAUDE.md đã nạp"),
+        ("agents/sa.md", r"mọi file DEV sẽ tạo/sửa", "bản đồ code đủ để DEV không dò lại"),
+        ("agents/dev.md", r"\*\*Lượt soát\*\* \(state `risk: high`.*context mới, đọc như reviewer", "ticket rủi ro: DEV soát diff với context mới trước khi giao SA"),
+        ("agents/dev.md", r"\*\*Checkpoint context\*\* \(hook nhắc `\[AF:context\]`\)", "DEV quá ngân sách context thì chia lượt"),
+        ("scripts/context-guard.py", r"dev\.md §6 Checkpoint context", "lời nhắc của hook trỏ đúng mục"),
+        ("references/dispatch.md", r"Hai `continue` liền cùng head PR", "continue không tiến thì dừng"),
     ]
 
     def test_rules_still_stated(self):
@@ -818,11 +877,12 @@ class SharedFacts(unittest.TestCase):
             self.assertIn("references/protocol.md", read("agents/%s.md" % agent))
 
     def test_docs_list_every_command_and_agent(self):
-        readme = read("README.md")
+        readme, architecture = read("README.md"), read("ARCHITECTURE.md")
         for name in SKILLS:
             self.assertIn("/agentflow:%s" % name, readme)
         for name in AGENTS:
-            self.assertIn("%s.md" % name, readme)
+            self.assertIn("%s.md" % name, architecture)
+        self.assertIn("(ARCHITECTURE.md)", readme)
 
     def test_no_stale_claims(self):
         notes = read("DESIGN-NOTES.md")

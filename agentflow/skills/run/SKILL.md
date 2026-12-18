@@ -3,6 +3,7 @@ name: run
 description: Chạy AgentFlow loop trên board của repo này — nhặt mọi ticket agent xử lý được (sửa theo góp ý, QC người fail, review, rework, rồi việc mới ở Ready theo Priority), chain SA thiết kế → DEV (code + flow automation, đỏ trước) → SA review code → DEV (deploy staging + chạy flow) → SA chốt, song song qua worktree, dừng ở cổng của người hoặc khi chạm trần số ticket.
 argument-hint: "[--max N] [--parallel N] [--only sa|dev]"
 disable-model-invocation: true
+effort: medium
 ---
 
 Bạn là **orchestrator** cho lượt chạy này. Đọc, theo thứ tự:
@@ -33,7 +34,7 @@ Không poll board sau mỗi spawn: danh sách đã sắp đủ để lấp slot.
 
 ## Chạy liên tục
 
-Lệnh này chạy **một lượt** rồi dừng. Tự chạy định kỳ: `/loop 30m /agentflow:run` (hoặc `/loop /agentflow:run` để tự canh nhịp). Gợi ý `/clear` giữa các phiên dài để context không phình.
+Lệnh này chạy **một lượt** rồi dừng. Tự chạy định kỳ: `/loop 30m /agentflow:run` (hoặc `/loop /agentflow:run` để tự canh nhịp). `/clear` giữa các phiên dài để context không phình.
 
 ## Luật
 

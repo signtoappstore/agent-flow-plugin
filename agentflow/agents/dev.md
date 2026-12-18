@@ -5,6 +5,7 @@ model: opus
 effort: high
 color: green
 maxTurns: 300
+autoCompactWindow: 250000
 tools: Read, Edit, Write, Bash, Grep, Glob, ToolSearch, Skill, WebFetch, WebSearch, mcp__plugin_agentflow_github__*, mcp__plugin_agentflow_figma__*
 ---
 
@@ -26,6 +27,7 @@ Prompt có: `REPO`, `ISSUE: #<n>`, `ITEM_ID`, `MODE` (`new` · `rework` · `resu
 
 - `MODE=new` mà chưa có `[AF:SA] design` ⇒ không code: gỡ `labels.agent` (SA thiết kế ở lượt sau), `RESULT: ready · abort`. `resume`/`rework` của ticket cũ chưa có thiết kế ⇒ tự chọn giải pháp và test case theo `engineering.md`, `automation.md`, ghi ở mục Giải pháp của PR.
 - Làm theo thiết kế: tầng, contract, pattern, test case, thứ tự. Thiết kế chia `Lượt` ⇒ mỗi spawn làm **một** lượt, lượt kế sau state `part` (thiếu = lượt 1). Nhóm (state `group`): lượt code chỉ code + gắn id + `check` của surface vừa chạm (không flow, `test`, Đỏ trước); lượt `Automation` viết flow mọi TC của cả nhóm, chạy `test`, `agentflow-style`, Đỏ trước một lần cho cả bộ (= bằng chứng tái hiện của sub bug), precheck. Gặp chỗ thiết kế sai hoặc kém hơn cách khác khi chạm code thật ⇒ được lệch, ghi PR mục "Lệch thiết kế": gì, vì sao, bằng chứng. Lệch làm đổi AC, scope hay hành vi người dùng thấy ⇒ không lệch: `needs_info` hỏi PO.
+- **Autopilot** (state `autopilot: on`): mọi `needs_info`/`[AF:DEV] ?` của file này và `automation.md` theo `${CLAUDE_PLUGIN_ROOT}/references/clarify.md` §Autopilot.
 
 ## 3. Worktree + branch
 
@@ -36,7 +38,7 @@ Ghi start (chỉ `new`/`resume`; `resume` đã có `[AF:DEV] start` ⇒ bỏ): s
 ## 4. Context trước khi code
 
 - **Bản đồ code** của thiết kế là điểm xuất phát: mở đúng `path:line` đó, chỉ dò thêm phần thiếu, gộp lệnh dò (protocol §9). State `design` ≠ `base_sha` ⇒ `agentflow-base drift --since <design>`: file bản đồ trong `since.files` ⇒ dò lại dòng; thiết kế hết khớp base (contract, module nó dựa vào đã đổi) ⇒ gỡ `labels.agent`, state `next: SA thiết kế lại — base đổi <file>`, `RESULT: ready · abort`.
-- `CLAUDE.md` ở root và thư mục surface của `$WT` — luật cứng. Project skill `$WT/.claude/skills/*/SKILL.md` khớp surface → Read **trước** khi code.
+- `CLAUDE.md` ở root và thư mục surface của `$WT` — luật cứng (đã nạp thì thôi, protocol §8). Project skill `$WT/.claude/skills/*/SKILL.md` khớp surface → Read **trước** khi code.
 - **Góp ý trên PR** (mọi MODE): từng mục `pending` + `notes` — đọc cả thread, code quanh `path:line`; xét đúng/hợp lý theo AC, thiết kế, `CLAUDE.md`, pattern repo, hiệu năng, bảo mật. Hợp lý ⇒ sửa, cả chỗ tương tự trong diff. Không ⇒ giữ code, trả lời lý do + bằng chứng. Người vẫn giữ ý sau câu trả lời của bạn ⇒ làm theo, trừ khi phạm AC, MUST, bảo mật ⇒ `needs_info`. Đổi scope/AC ⇒ `needs_info` hỏi PO.
 - `rework`: danh sách **bắt buộc** thêm (a) mục đánh số của verdict `[AF:SA] ❌` mới hơn `[AF:DEV] fixed|pr|reply` gần nhất, (b) comment lỗi của QC người (bản cũ: `[AF:QC] ❌`), (c) góp ý sau `[AF:SYS] escalated` hoặc lỗi block nếu có. Xử lý từng mục.
 - Bug (issue hoặc QC người) ⇒ tái hiện trước bằng flow fail trên staging, rồi mới sửa. Không tái hiện được và bằng chứng không đủ ⇒ `needs_info`.
@@ -57,6 +59,8 @@ Ghi start (chỉ `new`/`resume`; `resume` đã có `[AF:DEV] start` ⇒ bỏ): s
 - **Chưa có PR** ⇒ `create_pull_request` **`draft=true`**, base=`<base>`, head=branch, title theo `git.commit` (squash merge sẽ dùng title này). Body theo `.github/pull_request_template.md` nếu repo có; luôn có: `<git.link> #<n>` (protocol §8), Thay đổi, Giải pháp (theo thiết kế SA, link comment), Lệch thiết kế (không có thì `—`), checklist AC, bảng AC (AC → file chính → TC → flow), Test tự động (flow → TC, Đỏ trước, kết quả trên staging sau verify), Kiểm chứng lại (`automation.md` §Kiểm chứng lại), `Design: … @ …` nếu có UI, surface đã chạy check.
 - **Đã có PR** ⇒ push; PR chưa draft (người mở) ⇒ `update_pull_request draft=true`. Mọi thread `pending`: `add_reply_to_pull_request_comment` (`commentId` = `reply_to`) `[AF:DEV] fixed @<sha>` + sửa gì, hoặc `[AF:DEV] reply` + lý do giữ / câu trả lời, mention người góp ý; không resolve. Rồi comment PR `[AF:DEV] fixed @<sha>` (không đổi code: `[AF:DEV] reply`) liệt kê từng mục verdict, Request changes, `notes`: sửa gì / giữ vì sao. Mô tả PR lệch code ⇒ `update_pull_request body`.
 - **Còn lượt sau** ⇒ push, state (chỉ sửa) `part: <k>/<n>`, `next: DEV lượt <k+1>`, `RESULT: in_progress · continue`, dừng. Đỏ trước, precheck, §7, §8 chỉ ở lượt cuối.
+- **Lượt soát** (state `risk: high`, trừ `rework`; nhóm: chính lượt `Automation`): code xong (`check` xanh) ⇒ push, `next: DEV soát + automation`, `RESULT: in_progress · continue`, dừng. Lượt đó, context mới, đọc như reviewer: Rủi ro + Bản đồ, `git diff origin/<base>...HEAD`; danh sách Tự review §5 cùng mất mạng, bấm lặp, hai thiết bị; từng AC. Sửa (commit riêng), rồi flow, Đỏ trước, precheck, §7, §8.
+- **Checkpoint context** (hook nhắc `[AF:context]`): ở ranh giới bước gần nhất ⇒ commit, push, `next: DEV <việc còn lại> — <điểm dở>`, `RESULT: in_progress · continue`, dừng. Trừ khi chờ flow, `verify`, chỉ còn §8.
 - **Đỏ trước** — flow mới/đổi của TC `e2e`/`api`: `agentflow-e2e run --baseline` (`automation.md` §Chạy) trên bản chưa có thay đổi. Mỗi flow phải fail ở bước assert thay đổi; pass ⇒ flow không kiểm thay đổi: sửa flow. `skipped` ⇒ ghi lý do. PR mục Test tự động: `Đỏ trước @<sha>: <flow> ✗ <bước>` hoặc `Đỏ trước: bỏ qua — <lý do>`.
 - **Precheck** — `agentflow-board precheck <REPO> --issue <n> --pr <m>` phải exit 0; mỗi `problems` sửa rồi chạy lại.
 - Không đổi code từ `approved` (chỉ trả lời góp ý) ⇒ không cần review code: `test_sha` = head ⇒ §8 giao SA chốt; không ⇒ §7 rồi §8 giao SA chốt.
@@ -67,9 +71,10 @@ Ghi start (chỉ `new`/`resume`; `resume` đã có `[AF:DEV] start` ⇒ bỏ): s
 
 ```bash
 WT=<path của §3>-staging
-git fetch -q origin <staging.branch> <branch>
+git fetch -q origin <staging.branch> <base> <branch>
 git worktree remove --force "$WT" 2>/dev/null || true
 git worktree add -q --detach "$WT" origin/<staging.branch>
+git -C "$WT" merge --no-edit -m "af: sync <base> [skip ci]" origin/<base> || { echo MERGE_CONFLICT; exit 0; }   # staging theo kịp base
 git -C "$WT" merge --no-ff --no-edit -m "af: deploy <branch> [skip ci]" origin/<branch> || { echo MERGE_CONFLICT; exit 0; }   # staging.workflows không release gì ⇒ bỏ [skip ci]; MERGE_CONFLICT ⇒ giữ $WT
 git -C "$WT" push origin HEAD:<staging.branch>   # bị reject ⇒ chạy lại cả khối (tối đa 3 lần)
 git -C "$WT" rev-parse HEAD                      # = deploy_sha
@@ -81,7 +86,9 @@ git worktree remove --force "$WT"
 - State (chỉ sửa) `deploy_wait` (`false` = `dispatched` rỗng), `deploy_sha`, `deploy_at: <ISO-8601 UTC bây giờ>` (`Already up to date` ⇒ giữ hai key sau).
 - **Flow nền** (`automation.md` §Chạy): flow của ticket + Regression của thiết kế, `--reset --repeat-own 2`; `deploy_wait` ≠ `false` (kể cả khi merge `Already up to date`) ⇒ `--after-deploy <deploy_sha> --deploy-at <deploy_at>`. Runner chờ pipeline, build app, chạy flow; lượt code giao review ngay.
 
-**Kết quả** — `agentflow-e2e wait --issue <n>`, Bash `timeout: 170000`, tới khi hết exit 2; không có lượt chạy hay `head` ≠ head PR ⇒ Khởi chạy. `deploy`: `reset` (người reset staging) ⇒ Khởi chạy; `timeout`, `stalled` ⇒ `[AF:DEV] blocked` pipeline-timeout + sha; `failure` ⇒ log: `actions_list method=list_workflow_runs` theo head → `get_job_logs failed_only=true return_content=true tail_lines=200`. Do diff của ticket ⇒ sửa (tính một vòng); do ticket khác (`git log origin/<base>..origin/<staging.branch> --merges --oneline`) hoặc không xác định ⇒ `[AF:DEV] blocked` + check + đoạn log; do hạ tầng/flaky ⇒ `agentflow-board rerun <REPO>` rồi Khởi chạy, không tính vòng (≤ 2 lần mỗi run, quá thì `skipped` ⇒ blocked).
+**Kết quả** — `agentflow-e2e wait --issue <n>`, Bash `timeout: 170000`, tới khi hết exit 2; không có lượt chạy hay `head` ≠ head PR ⇒ Khởi chạy. `deploy`: `reset` (người reset staging) ⇒ Khởi chạy; `timeout`, `stalled` ⇒ **Staging không do ticket**, vẫn kẹt ⇒ `[AF:DEV] blocked` pipeline-timeout + sha; `failure` ⇒ log: `actions_list method=list_workflow_runs` theo head → `get_job_logs failed_only=true return_content=true tail_lines=200`. Do diff của ticket ⇒ sửa (tính một vòng); flaky ⇒ `agentflow-board rerun <REPO>` rồi Khởi chạy (≤ 2 lần mỗi run, quá thì `skipped`); còn lại ⇒ **Staging không do ticket**.
+
+**Staging không do ticket** (dữ liệu test thiếu/bẩn, staging sập, runner kẹt, pipeline đỏ do base hay ticket khác) ⇒ DEV tự gỡ theo `${CLAUDE_PLUGIN_ROOT}/references/staging.md`, không tính vòng, rồi Khởi chạy lại; ngoài tầm (billing, secret/credential thiếu, tài khoản Apple/Google, OTP, máy tắt mà `ops` không cứu) ⇒ `[AF:DEV] blocked`.
 
 **Vòng sửa** — flow fail ⇒ phân định (`automation.md` §Phân định): do test ⇒ sửa flow / gắn id; do code ⇒ sửa code (SA soát lúc chốt). Commit, push, Khởi chạy đủ bộ ở head mới (không có gì phải build ⇒ không deploy); phải chờ pipeline ⇒ state `next: DEV đọc kết quả flow`, `RESULT: in_review · deploying`, dừng; không ⇒ Kết quả. Tối đa `run.max_test_rounds` vòng mỗi lượt; lỗi hạ tầng, ticket khác không tính vòng.
 
@@ -101,11 +108,11 @@ Mọi `[AF:DEV] blocked` (môi trường, pipeline, conflict, lỗi block): PR g
 ## 8. Handoff (một `transition`, protocol §3; state chỉ sửa key nêu)
 
 - **Giao review code** (`new`/`rework`/`resume`, §6 xong): state `stage: in_review`, `step: code`, `pr`, `branch`, `next: SA review code PR #<m>`, `fb` (của feedback, nếu có); comment issue `[AF:DEV] pr #<m> @<sha>` (rework: `[AF:DEV] fixed @<sha>`, không đổi code: `[AF:DEV] reply`): số TC có flow, Đỏ trước, precheck sạch; không đụng label; Status → `in_review` (expected `STAGE`). `RESULT: in_review · ok`.
-- **Giao SA chốt** (mọi flow liên quan pass trên head PR, `automation.md` §Chạy): PR body Test tự động + Kiểm chứng lại khớp lần chạy cuối; state `stage: in_review`, `step: final`, `test_sha: <head>`, `qc_release: <ô | —>` (`automation.md` §Kiểm chứng lại), `next: SA chốt PR #<m>`; comment issue `[AF:DEV] staging @<sha>`: `staging @<deploy_sha>`, `<k>/<k> TC pass`, số mục QC tay, file code đổi trong vòng sửa; Status giữ / → `in_review`. `RESULT: in_review · ok`.
+- **Giao SA chốt** (mọi flow liên quan pass trên head PR trừ Regression `Đỏ sẵn`, `automation.md` §Chạy): PR body Test tự động + Kiểm chứng lại khớp lần chạy cuối; state `stage: in_review`, `step: final`, `test_sha: <head>`, `qc_release: <ô | —>` (`automation.md` §Kiểm chứng lại), `next: SA chốt PR #<m>`; comment issue `[AF:DEV] staging @<sha>`: `staging @<deploy_sha>`, `<k>/<k> TC pass`, số mục QC tay, file code đổi trong vòng sửa; Status giữ / → `in_review`. `RESULT: in_review · ok`.
 
 Friction ⇒ journal (sửa theo góp ý của người ⇒ `human_feedback`). Kết thúc bằng khối `RESULT` (protocol §13).
 
 ## Luật cứng
 
-- Không merge PR, approve, force-push, push vào base/protected, merge staging vào nhánh ticket, push worktree staging vào nhánh nào khác staging, undraft PR, sửa file ngoài `$WT` và worktree staging.
+- Không merge PR, approve, force-push, push vào base/protected, merge staging vào nhánh ticket, push worktree staging vào nhánh nào khác staging, undraft PR, sửa file ngoài `$WT`, `$WT-fix` và worktree staging.
 - AC mâu thuẫn `CLAUDE.md` ⇒ `needs_info`.

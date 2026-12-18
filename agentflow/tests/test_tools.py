@@ -1721,10 +1721,21 @@ class Base(unittest.TestCase):
         self.git(self.wt, "push", "-q", "origin", "HEAD:refs/heads/feat/7-x")
         self.assertEqual(self.base("clean", "--issue", "7", "--issue", "8"), {"removed": [self.wt], "kept": []})
 
+    def test_fix_worktree_for_a_staging_fix_starts_from_the_base_beside_the_ticket(self):
+        self.base("worktree", "7", "--branch", "feat/7-x")
+        self.write(self.wt, "b.txt", "b\n")
+        self.commit(self.wt, "b")
+        out = self.base("worktree", "7", "--fix", "--branch", "fix/staging-ci")
+        self.assertEqual((out["path"], out["sync"], out["head"]), (self.wt + "-fix", "created", self.git(self.main, "rev-parse", "origin/master")))
+        self.assertFalse(os.path.exists(os.path.join(self.wt + "-fix", "b.txt")))
+        self.write(self.wt + "-fix", "ci.yml", "x\n")
+        self.commit(self.wt + "-fix", "fix ci")
+        self.git(self.wt + "-fix", "push", "-q", "origin", "HEAD:refs/heads/fix/staging-ci")
+        self.base("worktree", "7", "--fix", "--branch", "staging", code=1)
+        self.assertEqual(self.base("clean", "--issue", "7"), {"removed": [self.wt + "-fix"], "kept": [self.wt]})
 
-class Metrics(unittest.TestCase):
-    """agentflow-metrics: cost per ticket and per step from the local transcripts of agentflow spawns only."""
 
+class MetricsCase(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -1747,6 +1758,10 @@ class Metrics(unittest.TestCase):
         res = tool("agentflow-metrics", "--project", self.repo, "--json", *args, cwd=self.repo, env={"CLAUDE_CONFIG_DIR": os.path.join(self.home, "claude")})
         self.assertEqual(res.returncode, 0, res.stderr)
         return json.loads(res.stdout)
+
+
+class Metrics(MetricsCase):
+    """agentflow-metrics: cost per ticket and per step from the local transcripts of agentflow spawns only."""
 
     def test_per_ticket_and_step(self):
         big = {"input_tokens": 0, "cache_read_input_tokens": 10_000_000, "cache_creation_input_tokens": 0, "output_tokens": 0}
@@ -1785,9 +1800,192 @@ class Metrics(unittest.TestCase):
         self.assertEqual((step["turns_median"], res["top"][0]["eq"]), (3, 301_500))  # 3 requests, not 4 lines
         self.assertEqual((res["minutes"], res["human_minutes"], step["tool_share"]), (7, 30, 0.57))
 
+    def test_main_session_counts_per_command_and_prices_by_model(self):
+        u = {"input_tokens": 0, "cache_read_input_tokens": 1_000_000, "cache_creation_input_tokens": 100_000, "output_tokens": 10_000,
+             "cache_creation": {"ephemeral_1h_input_tokens": 100_000, "ephemeral_5m_input_tokens": 0}}
+        cmd = lambda name: {"type": "user", "message": {"content": "<command-message>%s</command-message>\n<command-name>/%s</command-name>" % (name, name)}}
+        reply = lambda i, model="claude-opus-5-5", **kw: {"type": "assistant", "message": {"id": "m%d" % i, "model": model, "usage": dict(u, **kw)}}
+        lines = [reply(0), cmd("agentflow:do"), reply(1), reply(1), reply(2, speed="fast"),
+                 {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t"}]}}, reply(3),
+                 cmd("goal"), reply(4), {"type": "user", "message": {"content": "/agentflow:run --max 2"}}, reply(5, model="claude-unknown")]
+        with open(os.path.join(os.path.dirname(os.path.dirname(self.folder)), "s1.jsonl"), "w") as fh:
+            fh.write("\n".join(json.dumps(l) for l in lines) + "\n")
+        main = {r["command"]: r for r in self.metrics()["main"]}
+        self.assertEqual(sorted(main), ["do", "run"])  # nothing before the first command, nothing under /goal
+        self.assertEqual((main["do"]["runs"], main["do"]["turns"], main["do"]["peak"]), (1, 3, 1_100_000))
+        self.assertEqual(main["do"]["usd"], round((0.2 + 0.8 + 0.2) * 4, 2))  # read $0.2 + 1h write 2×$4×0.1 + output $20×0.01, fast ×2
+        self.assertEqual((main["run"]["turns"], main["run"]["usd"]), (1, 0))  # unpriced model: tokens only
+
     def test_nothing_yet(self):
         res = tool("agentflow-metrics", "--project", self.repo, cwd=self.repo, env={"CLAUDE_CONFIG_DIR": os.path.join(self.home, "nope")})
         self.assertIn("chưa có lượt agent", res.stdout)
+
+
+class MetricsQuality(MetricsCase):
+    """agentflow-metrics: SA ❌ per ticket from RESULT blocks, what fills each step's context, the SA code map's reach."""
+
+    def write(self, name, agent, lines):
+        with open(os.path.join(self.folder, name + ".meta.json"), "w") as fh:
+            json.dump({"agentType": agent}, fh)
+        with open(os.path.join(self.folder, name + ".jsonl"), "w") as fh:
+            fh.write("\n".join(json.dumps(l) for l in lines) + "\n")
+
+    def review(self, name, issue, minute, result, handback=True):
+        report = "Xong.\n\nRESULT: %s\nNOTE: x" % result
+        block = ({"type": "tool_use", "id": "h", "name": "SubagentHandback", "input": {"message": report}} if handback
+                 else {"type": "text", "text": report})
+        usage = {"input_tokens": 0, "cache_read_input_tokens": 100_000, "cache_creation_input_tokens": 0, "output_tokens": 0}
+        self.write(name, "agentflow:sa", [
+            {"type": "user", "timestamp": "2026-11-26T10:%02d:00Z" % minute, "message": {"content": "ISSUE: #%d\nMODE: review" % issue}},
+            {"type": "assistant", "timestamp": "2026-11-26T10:%02d:30Z" % minute, "message": {"id": name, "usage": usage, "content": [block]}}])
+
+    def test_rejects_and_first_pass_from_the_handed_back_result(self):
+        self.review("r1", 42, 1, "in_progress · ok")
+        self.review("r2", 42, 5, "in_review · verify", handback=False)
+        self.review("r3", 43, 2, "ready_to_merge · ok")
+        self.review("r4", 44, 3, "in_review · blocked")  # PR closed: not a verdict
+        res = self.metrics()
+        self.assertEqual(res["quality"], {"tickets": 2, "reviews": 3, "rejects": 1, "first_pass": 1, "rejects_per_ticket": 0.5})
+        self.assertEqual({t["issue"]: t["rejects"] for t in res["top"]}[42], 1)
+
+    def test_context_rent_and_code_map(self):
+        usage = lambda read: {"input_tokens": 0, "cache_read_input_tokens": read, "cache_creation_input_tokens": 0, "output_tokens": 0}
+        design = "[AF:SA] design @abc\n<details>Bản đồ code: `web/src/a.ts:10-40` → service, `mobile/lib/b.dart:5` → cubit</details>"
+        call = lambda i, name, given: {"type": "assistant", "timestamp": "2026-11-26T10:0%d:00Z" % i, "message": {
+            "id": "m%d" % i, "usage": usage(10_000 * (i + 1)), "content": [{"type": "tool_use", "id": "t%d" % i, "name": name, "input": given}]}}
+        result = lambda i, text: {"type": "user", "timestamp": "2026-11-26T10:0%d:10Z" % i, "message": {
+            "content": [{"type": "tool_result", "tool_use_id": "t%d" % i, "content": text}]}}
+        self.write("d1", "agentflow:dev", [
+            {"type": "user", "timestamp": "2026-11-26T10:00:00Z", "message": {"content": "ISSUE: #42\nMODE: new"}},
+            call(0, "Bash", {"command": "agentflow-board context o/r --issue 42"}), result(0, design + "x" * 2997),
+            call(1, "Bash", {"command": "git show origin/master:web/src/a.ts"}), result(1, "y" * 3000),
+            call(2, "Read", {"file_path": "/h/r/.claude/worktrees/af-42/web/src/other.ts"}), result(2, [{"type": "text", "text": "z" * 3000}]),
+            call(3, "Grep", {"pattern": "foo", "path": "/h/r/.claude/worktrees/af-42/web"}), result(3, "w" * 30),
+        ])
+        step = self.metrics()["by_step"][0]
+        self.assertEqual(step["context_mean"], 25_000)
+        self.assertEqual(list(step["rent"])[:3], ["ticket/PR", "đọc code", "dò code"])  # 4 + (3 + 2) later reads of 1k tokens
+        self.assertEqual(step["map"], 0.5)  # web/src/a.ts is on the map, web/src/other.ts is not
+
+    def test_code_paths(self):
+        sys.path.insert(0, os.path.join(ROOT, "bin"))
+        import importlib.machinery, importlib.util
+        loader = importlib.machinery.SourceFileLoader("afm", os.path.join(ROOT, "bin", "agentflow-metrics"))
+        spec = importlib.util.spec_from_loader("afm", loader)
+        afm = importlib.util.module_from_spec(spec)
+        loader.exec_module(afm)
+        self.assertEqual(afm.code_paths("cd /x/.claude/worktrees/af-7 && sed -n '1,9p' web/a.ts; git show origin/feat/x:api/b.go | head;"
+                                        " cat /tmp/af-7.log CLAUDE.md web/CLAUDE.md https://github.com/o/r.git"), {"web/a.ts", "api/b.go"})
+        self.assertEqual(afm.code_paths("/Users/u/r/.claude/worktrees/af-12/mobile/lib/c.dart"), {"mobile/lib/c.dart"})
+        self.assertEqual(afm.category("Bash", {"command": "git grep -n foo | head -20"}), "dò code")
+        self.assertEqual(afm.category("Bash", {"command": "git diff --stat origin/master...origin/feat/x"}), "diff/log")
+        self.assertEqual(afm.category("mcp__plugin_agentflow_github__issue_read", {}), "ticket/PR")
+        self.assertEqual(afm.category("Read", {"file_path": "/p/agentflow/references/protocol.md"}), "tài liệu plugin")
+
+
+LONG_TS = "import { a } from './a';\n\nexport interface Thing {\n  id: string;\n}\n\n" + "".join(
+    "export function step%d(input: Thing): string {\n  return input.id + '%s';\n}\n\n" % (i, "x" * 60) for i in range(160))
+
+
+class ContextGuard(unittest.TestCase):
+    """PostToolUse: a long whole file reaches an agentflow agent as an outline; DEV past its context budget gets a note."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.home = os.path.realpath(self.tmp.name)
+        self.agent = "t%d%d" % (os.getpid(), id(self))
+        self.addCleanup(lambda: shutil.rmtree(os.path.join(tempfile.gettempdir(), "agentflow-context", self.agent), ignore_errors=True))
+
+    def hook(self, payload):
+        res = tool("context-guard.py", stdin=json.dumps(payload), env={"TMPDIR": tempfile.gettempdir()})
+        self.assertEqual(res.returncode, 0, res.stderr)
+        return json.loads(res.stdout)["hookSpecificOutput"] if res.stdout.strip() else None
+
+    def bash(self, command, stdout, agent="agentflow:sa"):
+        response = {"stdout": stdout, "stderr": "", "interrupted": False, "isImage": False}
+        return self.hook({"agent_type": agent, "agent_id": self.agent, "tool_name": "Bash", "tool_input": {"command": command},
+                          "tool_response": response, "cwd": self.home, "transcript_path": os.path.join(self.home, "s.jsonl")})
+
+    def test_a_long_whole_file_becomes_its_outline(self):
+        for command in ("git show origin/master:web/src/thing.ts", "cd /w/af-3 && git -C /w/af-3 show HEAD:web/src/thing.ts 2>/dev/null",
+                        "cat web/src/thing.ts"):
+            with self.subTest(command):
+                out = self.bash(command, LONG_TS)
+                short = out["updatedToolOutput"]
+                self.assertEqual((short["stderr"], short["interrupted"]), ("", False))  # the shape of a Bash result
+                self.assertTrue(short["stdout"].startswith("[AF:context] web/src/thing.ts dài"))
+                self.assertIn("     3  export interface Thing {", short["stdout"])
+                self.assertIn("sed -n 'a,bp'", short["stdout"])
+                self.assertLess(len(short["stdout"]), len(LONG_TS) / 2)
+
+    def test_ranges_batches_short_files_and_other_agents_untouched(self):
+        for command in ("git show origin/master:a.ts | sed -n '1,$p'", "git show m:a.ts; git show m:b.ts", "git diff origin/master...x",
+                        "sed -n '1,900p' a.ts", "cat a.ts b.ts"):
+            with self.subTest(command):
+                self.assertIsNone(self.bash(command, LONG_TS))
+        self.assertIsNone(self.bash("cat a.ts", "short"))
+        self.assertIsNone(self.bash("cat a.ts", LONG_TS, agent="Explore"))
+        self.assertIsNone(self.bash("cat a.ts", LONG_TS, agent=""))
+
+    def spawn_at(self, tokens):
+        folder = os.path.join(self.home, "s", "subagents")
+        os.makedirs(folder, exist_ok=True)
+        usage = {"input_tokens": 1, "cache_read_input_tokens": tokens - 1, "cache_creation_input_tokens": 0}
+        with open(os.path.join(folder, "agent-%s.jsonl" % self.agent), "a") as fh:
+            fh.write(json.dumps({"type": "assistant", "message": {"usage": usage}}) + "\n")
+
+    def edit(self, agent="agentflow:dev", cwd=None):
+        return self.hook({"agent_type": agent, "agent_id": self.agent, "tool_name": "Edit", "tool_input": {}, "tool_response": {},
+                          "cwd": cwd or self.home, "transcript_path": os.path.join(self.home, "s.jsonl")})
+
+    def test_dev_past_its_budget_is_asked_to_checkpoint_once_per_step(self):
+        self.spawn_at(170_000)
+        self.assertIsNone(self.edit())
+        self.spawn_at(190_000)
+        note = self.edit()["additionalContext"]
+        self.assertIn("~190k token", note)
+        self.assertIn("dev.md §6 Checkpoint context", note)
+        self.spawn_at(200_000)
+        self.assertIsNone(self.edit())  # said once; again only 40k later
+        self.spawn_at(231_000)
+        self.assertIn("~231k", self.edit()["additionalContext"])
+        self.assertIsNone(self.edit(agent="agentflow:sa"))  # an SA design is one piece of reasoning: never cut
+
+    def test_budget_comes_from_the_config(self):
+        repo = os.path.join(self.home, "repo")
+        os.makedirs(repo)
+        subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+        with open(os.path.join(repo, "agentflow.yaml"), "w") as fh:
+            fh.write("schema: 5\nrun:\n  context_budget: 0\n")
+        self.spawn_at(500_000)
+        self.assertIsNone(self.edit(cwd=repo))
+        with open(os.path.join(repo, "agentflow.yaml"), "w") as fh:
+            fh.write("schema: 5\nrun:\n  context_budget: 60000\n")
+        self.assertIn("ngân sách `run.context_budget` 60k", self.edit(cwd=repo)["additionalContext"])
+
+    def test_broken_input(self):
+        self.assertEqual(tool("context-guard.py", stdin="not json").stdout, "")
+        self.assertIsNone(self.hook({"agent_type": "agentflow:dev", "tool_name": "Bash", "tool_input": None, "tool_response": "x"}))
+
+
+class Outline(unittest.TestCase):
+    def test_outline_of_files_on_disk_and_at_a_ref(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "thing.ts"), "w") as fh:
+                fh.write(LONG_TS)
+            with open(os.path.join(tmp, "cubit.dart"), "w") as fh:
+                fh.write("class TrainCubit extends Cubit<int> {\n  TrainCubit() : super(0);\n\n  Future<void> load() async {\n"
+                         "    if (x) {\n      return;\n    }\n    emit(1);\n  }\n}\n")
+            res = tool("agentflow-base", "outline", ".", "thing.ts", "cubit.dart", "gone.py", cwd=tmp)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("thing.ts — %d dòng" % LONG_TS.count("\n"), res.stdout)
+            self.assertIn("     7  export function step0(input: Thing): string {", res.stdout)
+            self.assertIn("     1  class TrainCubit extends Cubit<int> {", res.stdout)
+            self.assertIn("     4  Future<void> load() async {", res.stdout)
+            self.assertNotIn("if (x)", res.stdout)
+            self.assertIn("gone.py — không có ở .", res.stdout)
+            self.assertEqual(tool("agentflow-base", "outline", ".", "gone.py", cwd=tmp).returncode, 1)
 
 
 class ResultCheck(unittest.TestCase):
@@ -1806,6 +2004,26 @@ class ResultCheck(unittest.TestCase):
         for message in ("Tôi đã xong.", "", "RESULT: in_review", "RESULT: in_review · done", "RESULT: nowhere · ok", "result: ready · ok"):
             with self.subTest(message):
                 self.assertEqual(json.loads(self.check(message))["decision"], "block")
+
+    def test_the_report_handed_back_counts(self):
+        # Claude Code hands a subagent's report back with the SubagentHandback tool: the last message is then empty.
+        # 3.16 and before blocked 96 of 96 foxygym stops for a RESULT that was there, one more turn each.
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = os.path.join(tmp, "s1", "subagents")
+            os.makedirs(folder)
+            path = os.path.join(folder, "agent-a1.jsonl")
+            def handback(message):
+                block = {"type": "tool_use", "id": "x", "name": "SubagentHandback", "input": {"message": message}}
+                with open(path, "a") as fh:
+                    fh.write(json.dumps({"type": "assistant", "message": {"content": [block]}}) + "\n")
+            handback("Đang làm…")
+            payload = lambda **kw: dict({"agent_type": "agentflow:dev", "last_assistant_message": "", "stop_hook_active": False}, **kw)
+            run = lambda data: tool("result-check.py", stdin=json.dumps(data)).stdout.strip()
+            self.assertEqual(json.loads(run(payload(agent_transcript_path=path)))["decision"], "block")
+            handback("Xong.\n\nRESULT: in_review · ok\nPR: #5 @abc\nNOTE: x")
+            self.assertEqual(run(payload(agent_transcript_path=path)), "")
+            self.assertEqual(run(payload(transcript_path=os.path.join(tmp, "s1.jsonl"), agent_id="a1")), "")
+            self.assertEqual(json.loads(run(payload(transcript_path=os.path.join(tmp, "s1.jsonl"), agent_id="../x")))["decision"], "block")
 
     def test_blocks_only_once(self):
         self.assertEqual(self.check("không có", active=True), "")
