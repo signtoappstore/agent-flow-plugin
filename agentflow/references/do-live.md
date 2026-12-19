@@ -19,10 +19,10 @@ Người dùng đang ngồi trước terminal: được hỏi **tối đa một 
 6. **`blocked` / `needs_info`** (`next` dừng, `next` đã gỡ chờ theo `waiting_on` nếu issue chờ đã đóng) → đọc comment chặn mới nhất, trình cho người: đã trả lời chưa? Người xác nhận đã gỡ → bỏ label rồi `next`; không thì dừng.
 7. **`ready_to_merge`** → `next` tự xử (PR đã merge → *done*, QC người đã pass → *qc-manual-pass*, góp ý → DEV `rework`). Dừng "chờ người merge" → báo, in link PR. Không bao giờ merge.
 8. `--model` → `next --model <m>` (DEV của ticket này). `--auto` / `--ask` → bật / tắt autopilot của ticket (clarify.md §Autopilot): `transition --set autopilot=on` / `--unset autopilot` kèm `[AF:SYS] decision`, trước chain.
-9. **Chế độ ask** (`clarify.implement`, mặc định): `next` giao SA design `CLARIFY: ask-live`. RESULT `decide`, hay ticket `needs_info` có state `plan: options|confirm` → cổng trong terminal theo clarify.md §Điều phối: người chọn phương án, rồi xác nhận Sẽ thực hiện, DEV mới bắt đầu.
+9. **Chế độ ask** (`clarify.implement`, mặc định): `next` giao SA design `CLARIFY: ask-live`. RESULT `decide`, hay ticket `needs_info` có state `plan: options|confirm` → cổng trong terminal theo clarify.md §Điều phối: người chọn phương án (chọn mọi đề xuất = xác nhận; khác đề xuất ⇒ xác nhận Sẽ thực hiện), DEV mới bắt đầu.
 
 ## Nhận lại ticket đã làm
 
-State có `design`/`pr` ⇒ trước chain: `agentflow-base drift --branch <branch> --since <design>` (bỏ phần thiếu), in ≤ 5 dòng **Nhận lại #n**: dừng ở đâu (Status, `step`, `part`, `next`), dùng lại gì (hợp đồng, flow @`test_sha` khi bằng head), base (`behind_base`, `overlap`, `conflict`, `since.files`), bước sẽ chạy.
+State có `design`/`pr` ⇒ trước chain: `agentflow-base drift --branch <branch> --since <design>` (bỏ phần thiếu), in ≤ 5 dòng **Nhận lại #n**: dừng ở đâu (Status, `step`, `next`), dùng lại gì (hợp đồng, flow @`test_sha` khi bằng head), base (`behind_base`, `overlap`, `conflict`, `since.files`), bước sẽ chạy.
 - `conflict` ở `in_qc`/`ready_to_merge` ⇒ hỏi "Sync <base> gỡ conflict? (về In Review + chạy lại flow)". Có ⇒ `agentflow-board sys . --issue <n> sync --expect <stage> --note "conflict <file>"` rồi `next`. Ở stage khác: DEV tự sync (protocol §8), lần chốt thấy conflict thì giao DEV verify.
 - Mở lại (OPEN, Status `done`): lý do = comment của người sau `[AF:SYS] done`; không có ⇒ hỏi, ghi `[AF:SYS] decision`. Rồi `agentflow-board sys . --issue <n> reopened --note "PR #<m> — <lý do>"` → `next` (SA thiết kế lại).

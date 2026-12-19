@@ -1971,14 +1971,13 @@ LONG_TS = "import { a } from './a';\n\nexport interface Thing {\n  id: string;\n
 
 
 class ContextGuard(unittest.TestCase):
-    """PostToolUse: a long whole file reaches an agentflow agent as an outline; DEV past its context budget gets a note."""
+    """PostToolUse: a long whole file reaches an agentflow agent as an outline."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.home = os.path.realpath(self.tmp.name)
         self.agent = "t%d%d" % (os.getpid(), id(self))
-        self.addCleanup(lambda: shutil.rmtree(os.path.join(tempfile.gettempdir(), "agentflow-context", self.agent), ignore_errors=True))
 
     def hook(self, payload):
         res = tool("context-guard.py", stdin=json.dumps(payload), env={"TMPDIR": tempfile.gettempdir()})
@@ -2018,42 +2017,6 @@ class ContextGuard(unittest.TestCase):
         self.assertIsNone(self.bash("cat a.ts", "short"))
         self.assertIsNone(self.bash("cat a.ts", LONG_TS, agent="Explore"))
         self.assertIsNone(self.bash("cat a.ts", LONG_TS, agent=""))
-
-    def spawn_at(self, tokens):
-        folder = os.path.join(self.home, "s", "subagents")
-        os.makedirs(folder, exist_ok=True)
-        usage = {"input_tokens": 1, "cache_read_input_tokens": tokens - 1, "cache_creation_input_tokens": 0}
-        with open(os.path.join(folder, "agent-%s.jsonl" % self.agent), "a") as fh:
-            fh.write(json.dumps({"type": "assistant", "message": {"usage": usage}}) + "\n")
-
-    def edit(self, agent="agentflow:dev", cwd=None):
-        return self.hook({"agent_type": agent, "agent_id": self.agent, "tool_name": "Edit", "tool_input": {}, "tool_response": {},
-                          "cwd": cwd or self.home, "transcript_path": os.path.join(self.home, "s.jsonl")})
-
-    def test_dev_past_its_budget_is_asked_to_checkpoint_once_per_step(self):
-        self.spawn_at(170_000)
-        self.assertIsNone(self.edit())
-        self.spawn_at(190_000)
-        note = self.edit()["additionalContext"]
-        self.assertIn("~190k token", note)
-        self.assertIn("dev-code.md §6 Checkpoint context", note)
-        self.spawn_at(200_000)
-        self.assertIsNone(self.edit())  # said once; again only 40k later
-        self.spawn_at(231_000)
-        self.assertIn("~231k", self.edit()["additionalContext"])
-        self.assertIsNone(self.edit(agent="agentflow:sa"))  # an SA design is one piece of reasoning: never cut
-
-    def test_budget_comes_from_the_config(self):
-        repo = os.path.join(self.home, "repo")
-        os.makedirs(repo)
-        subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
-        with open(os.path.join(repo, "agentflow.yaml"), "w") as fh:
-            fh.write("schema: 5\nrun:\n  context_budget: 0\n")
-        self.spawn_at(500_000)
-        self.assertIsNone(self.edit(cwd=repo))
-        with open(os.path.join(repo, "agentflow.yaml"), "w") as fh:
-            fh.write("schema: 5\nrun:\n  context_budget: 60000\n")
-        self.assertIn("ngân sách `run.context_budget` 60k", self.edit(cwd=repo)["additionalContext"])
 
     def test_broken_input(self):
         self.assertEqual(tool("context-guard.py", stdin="not json").stdout, "")

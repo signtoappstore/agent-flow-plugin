@@ -81,11 +81,6 @@ class Validate(unittest.TestCase):
     def test_template_is_valid(self):
         self.assertEqual(self.problems(filled_config()), [])
 
-    def test_context_budget_zero_turns_it_off(self):
-        cfg = filled_config()
-        cfg["run"]["context_budget"] = 0
-        self.assertEqual(self.problems(cfg), [])
-
     def test_each_problem_is_named(self):
         cases = [
             (lambda c: c["board"]["status"].pop("in_qc"), "board.status.in_qc"),
@@ -105,8 +100,6 @@ class Validate(unittest.TestCase):
             (lambda c: c.update(surfaces={"ci": {"path": "./", "e2e_dir": ".github/e2e"}}), "surfaces.ci.e2e_dir"),
             (lambda c: c.update(surfaces={"app": {"path": "mobile/", "install": ["flutter", "install"]}}), "surfaces.app.install"),
             (lambda c: c["run"].update(max_test_rounds=0), "run.max_test_rounds"),
-            (lambda c: c["run"].update(context_budget=20000), "run.context_budget"),
-            (lambda c: c["run"].update(context_budget="180k"), "run.context_budget"),
             (lambda c: c["staging"].update(ops=["curl health"]), "staging.ops"),
             (lambda c: c["staging"].update(ops={"Restart Stack": "x"}), "staging.ops"),
             (lambda c: c["staging"].update(ops={"seed": ["pnpm", "seed"]}), "staging.ops"),

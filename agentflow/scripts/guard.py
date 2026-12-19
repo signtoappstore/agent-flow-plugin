@@ -161,20 +161,23 @@ AUDIT_GH_READ = {"list", "view", "status", "diff", "checks"}
 
 # SA and DEV prompts are split by MODE (agents/<x>.md + references/<x>-<mode>.md): a spawn writes nothing that lasts
 # (issue/PR write, board transition, commit) before it has read its MODE's procedure; a DEV commit also needs dev-code.md
-# and engineering.md (verify reads them only to fix). From the spawn's own transcript; cannot tell → let it through.
-PROCEDURE = {"sa": {"design": "sa-design.md", "assist": "sa-assist.md"},
+# and engineering.md (verify reads them only to fix). A read-only mode (SA `check`, spawned by /agentflow:task) writes
+# nothing at all. From the spawn's own transcript; cannot tell → let it through.
+PROCEDURE = {"sa": {"design": "sa-design.md", "assist": "sa-assist.md", "check": "sa-check.md"},
              "dev": {"new": "dev-code.md", "rework": "dev-code.md", "resume": "dev-code.md", "verify": "dev-verify.md"}}
 COMMIT_READS = ("dev-code.md", "engineering.md")
+READ_ONLY_MODES = {"sa": ("check",)}
 GITHUB_WRITE = re.compile(r"(add_issue_comment|issue_write|pull_request_review_write|create_pull_request|update_pull_request"
                           r"|add_reply_to_pull_request_comment|projects_write)$")
 PLUGIN_REFS = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "references")
 
 
 def unread_procedure(session, commit=False):
+    """(MODE of the spawn, procedure files it has not read yet); (None, []) when its transcript cannot tell."""
     path, agent = str(session.transcript or ""), str(session.agent_id or "")
     if session.role not in PROCEDURE or not path.endswith(".jsonl") or not re.match(r"^[\w-]+$", agent):
-        return []
-    need, read = None, set()
+        return None, []
+    need, read, mode_name = None, set(), None
     try:
         with open(os.path.join(path[:-len(".jsonl")], "subagents", "agent-%s.jsonl" % agent), encoding="utf-8", errors="replace") as fh:
             for line in fh:
@@ -183,17 +186,21 @@ def unread_procedure(session, commit=False):
                 if need is None and entry.get("type") == "user":
                     text = content if isinstance(content, str) else " ".join(b.get("text", "") for b in content or [] if isinstance(b, dict))
                     mode = re.search(r"\bMODE\s*[:=]\s*`?(\w+)", text)
-                    need = [PROCEDURE[session.role].get(mode.group(1) if mode else "")] + list(COMMIT_READS if commit else [])
+                    mode_name = mode.group(1) if mode else None
+                    need = [PROCEDURE[session.role].get(mode_name or "")] + list(COMMIT_READS if commit else [])
                 for block_ in content if isinstance(content, list) else []:
                     if isinstance(block_, dict) and block_.get("type") == "tool_use":
                         read.update(re.findall(r"references/([\w-]+\.md)", json.dumps(block_.get("input"))))
     except (OSError, ValueError, AttributeError):
-        return []
-    return [n for n in dict.fromkeys(need or []) if n and n not in read]
+        return None, []
+    return mode_name, [n for n in dict.fromkeys(need or []) if n and n not in read]
 
 
 def check_procedure(session, commit=False):
-    missing = unread_procedure(session, commit)
+    mode, missing = unread_procedure(session, commit)
+    if mode in READ_ONLY_MODES.get(session.role, ()):
+        block("%s `MODE=%s` chỉ đọc — không ghi GitHub, board hay commit; kết quả nằm trong câu trả lời, kết thúc bằng khối RESULT."
+              % (ROLE_NAME[session.role], mode))
     if missing:
         block("chưa đọc quy trình của lượt này — Read cả file %s rồi làm lại bước đang dở theo đó (agents/%s.md)."
               % (", ".join("`%s`" % os.path.join(PLUGIN_REFS, n) for n in missing), session.role))

@@ -736,13 +736,17 @@ class GuardCase(unittest.TestCase):
             ("ALLOW", "dev", dev_verify, [], ("Bash", {"command": "git -C %s commit --no-edit" % STAGING_WT})),  # a staging merge
             ("ALLOW", "dev", dev_verify, [], ("mcp__plugin_agentflow_github__pull_request_read", {"method": "get"})),  # reads stay open
             ("ALLOW", "sa", "ISSUE: #7", [], transition),  # no MODE in the prompt: cannot tell
+            ("BLOCK", "sa", "ISSUE: #7\nMODE: check", [("Read", refs + "sa-check.md")], comment),  # /task's check only reads
+            ("BLOCK", "sa", "DRAFT: x\nMODE: check", [("Read", refs + "sa-check.md")], transition),
+            ("ALLOW", "sa", "ISSUE: #7\nMODE: check", [], ("mcp__plugin_agentflow_github__issue_read", {"method": "get"})),
+            ("ALLOW", "sa", "ISSUE: #7\nMODE: check", [], ("Bash", {"command": "agentflow-board context o/r --issue 7"})),
         ]
         for want, role, prompt, reads, (tool, ti) in cases:
             with self.subTest("%s %s %s %s" % (want, role, [r[1][-14:] for r in reads], tool)):
                 res = self.by_spawn(role, prompt, reads, tool, ti)
                 self.assertEqual(res.returncode, 2 if want == "BLOCK" else 0, res.stderr)
                 if want == "BLOCK":
-                    self.assertIn("references/", res.stderr)
+                    self.assertIn("chỉ đọc" if "check" in prompt else "references/", res.stderr)
         payload = {"tool_name": "Bash", "tool_input": transition[1], "cwd": self.repo, "agent_type": "agentflow:sa", "agent_id": "a1",
                    "transcript_path": "/nonexistent/s.jsonl"}
         res = subprocess.run([sys.executable, "-I", GUARD], input=json.dumps(payload), capture_output=True, text=True, timeout=15)

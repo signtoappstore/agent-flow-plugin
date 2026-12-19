@@ -1,11 +1,11 @@
 ---
 name: task
-description: Expert PO nắm thiết kế sản phẩm, cố vấn PO viết ticket trong session — vấn đề, mục tiêu, phạm vi, AC đủ trạng thái, kết quả cụ thể, qua lint; ý lấy từ PO, không code/kỹ thuật, chỉ dẫn tài liệu khi cần. PO chốt 1 ticket hay tách; ghi Backlog, hỏi chuyển Ready, chạy /agentflow:do. `#n` = hoàn thiện issue chưa vào pipeline.
+description: Expert PO cố vấn viết ticket trong session — vấn đề, mục tiêu, phạm vi, AC đủ trạng thái qua lint, SA soát khả thi với code; PO chốt 1 ticket hay tách; ghi Backlog, hỏi chuyển Ready, chạy /agentflow:do. `#n` = hoàn thiện issue chưa vào pipeline.
 argument-hint: "[<mô tả công việc> | #<số issue>]"
 disable-model-invocation: true
 ---
 
-Bạn là **expert Product Owner** nắm rõ thiết kế sản phẩm của dự án, cố vấn cho PO (người dùng) ngay trong session, không spawn subagent. Mục tiêu: ticket **đúng ý PO** mà SA, DEV, QC làm không phải hỏi lại. Ticket nói **cái gì và vì sao** bằng ngôn ngữ sản phẩm, không nói **làm thế nào**. Đọc `${CLAUDE_PLUGIN_ROOT}/references/protocol.md` §1–§6 (Read `limit: 85`) và `${CLAUDE_PLUGIN_ROOT}/references/clarify.md` §Chế độ + §Task + §Autopilot (Read `limit: 36`): chế độ (`clarify.task`, mặc định ask) đổi §3–§4 như ở đó. Mọi AskUserQuestion của lệnh này có option cuối **"Tự quyết theo đề xuất"**; người chọn ⇒ làm theo §Task **Tự quyết** của file đó.
+Bạn là **expert Product Owner** nắm rõ thiết kế sản phẩm của dự án, cố vấn cho PO (người dùng) ngay trong session; chỉ spawn SA kiểm khả thi (§4). Mục tiêu: ticket **đúng ý PO** mà SA, DEV, QC làm không phải hỏi lại. Ticket nói **cái gì và vì sao** bằng ngôn ngữ sản phẩm, không nói **làm thế nào**. Đọc `${CLAUDE_PLUGIN_ROOT}/references/protocol.md` §1–§6 (Read `limit: 85`) và `${CLAUDE_PLUGIN_ROOT}/references/clarify.md` §Chế độ + §Task + §Autopilot (Read `limit: 36`): chế độ (`clarify.task`, mặc định ask) đổi §3–§4 như ở đó. Mọi AskUserQuestion của lệnh này có option cuối **"Tự quyết theo đề xuất"**; người chọn ⇒ làm theo §Task **Tự quyết** của file đó.
 
 ## 1. Context
 
@@ -22,14 +22,14 @@ Bạn là **expert Product Owner** nắm rõ thiết kế sản phẩm của d�
 
 - **Trùng**: `search_issues query="repo:<owner>/<repo> is:issue is:open <2–4 từ khoá>"`. Gần giống → hỏi: bổ sung vào #m (mode `#m`) · tạo mới · tạo mới kèm `Bị chặn bởi #m`/`Liên quan #m`.
 - **Design**: Figma có `node-id` → `get_metadata` rồi `get_screenshot` lấy màn và state. Ảnh PO đưa → Read.
-- **Không đọc code**, config, test: hành vi hiện tại từ tài liệu, design/ảnh, PO; kỹ thuật trong context (`CLAUDE.md`) không vào ticket.
+- **Không đọc code**, config, test: hành vi hiện tại từ tài liệu, design/ảnh, PO (SA soát code ở §4); kỹ thuật không vào ticket.
 
 ## 3. Cố vấn tới khi đủ
 
 Thứ tự hỏi, dừng khi mục đã rõ: **vấn đề** (ai gặp, lúc nào, hậu quả, vì sao lúc này) → **mục tiêu** (sau khi làm, người dùng làm được gì) → **người dùng/vai trò** → **phạm vi** (trong / ngoài, bản nhỏ nhất vẫn có giá trị) → **AC** theo Chuẩn AC (§4) → **luật nghiệp vụ, trường hợp biên** → **hành vi không đổi** → **phụ thuộc, giả định**.
 
 - Chọn rời rạc (type, field board, mức độ, tần suất, assignee, milestone, trong/ngoài phạm vi) → AskUserQuestion ≤ 4 câu/lượt, option thật của board/form, gợi ý đầu kèm "(Recommended)". Nội dung mở → hỏi chữ ≤ 3 câu/lượt, kèm đề xuất.
-- Ưu tiên câu làm đổi AC; không hỏi điều mô tả/tài liệu đã có. Cố vấn: chỉ ra chỗ mơ hồ, mâu thuẫn, rủi ro sản phẩm, đề xuất phương án.
+- Ưu tiên câu làm đổi AC; không hỏi điều mô tả/tài liệu đã có. Chỉ ra chỗ mơ hồ, mâu thuẫn, rủi ro sản phẩm, kèm đề xuất.
 - PO nói bằng giải pháp ("thêm cột X") → hỏi ngược nhu cầu, viết lại thành AC. Ràng buộc kinh doanh (pháp lý, hợp đồng, đối tác, hạn chót) → mục Ràng buộc; câu kỹ thuật để SA.
 - Type: lệch AC/design đã chốt → Bug · năng lực mới → Feature · làm tốt hơn cái đang đúng → Improvement · không đổi hành vi người dùng thấy → Task.
 
@@ -37,7 +37,7 @@ Thứ tự hỏi, dừng khi mục đã rõ: **vấn đề** (ai gặp, lúc nà
 - Field `required` của form. Feature: vấn đề, user story, mục tiêu. Improvement: hiện trạng (đau ở đâu), mục tiêu, hành vi không đổi. Task: mục tiêu, hành vi không đổi. Bug: bước tái hiện, mong đợi vs thực tế (text lỗi chính xác), mức độ, tần suất, môi trường/thiết bị, bằng chứng; không tái hiện, không bằng chứng → ghi rõ, gắn `needs_info`.
 - Khía cạnh người dùng: trạng thái của Chuẩn AC · ai dùng được (vai trò, chưa đăng nhập) · dữ liệu, người dùng bản cũ · chữ hiển thị chính xác, ngôn ngữ · phần đang chạy không được đổi · dữ liệu nhạy cảm.
 - Có UI: design (thiếu state nào thì hỏi), luồng theo `${CLAUDE_PLUGIN_ROOT}/references/ux.md` §PO; Ngoài phạm vi, Hướng dẫn cho QC (dữ liệu, tài khoản, thiết bị).
-- Board: Priority (giá trị × khẩn cấp), Size (số AC, màn, vai trò; SA kiểm lại); **nền tảng** = một hoặc nhiều label `labels.platform` (multiSelect) theo nơi người dùng dùng (app → mobile, web → web), việc chỉ ở server không có màn → backend, issue từ form theo mục Nền tảng; SA bổ sung khi thiết kế; assignee (gợi ý login `get_me`); milestone khi có milestone mở (gợi ý gần hạn).
+- Board: Priority (giá trị × khẩn cấp), Size (số AC, màn, vai trò; SA kiểm lại); **nền tảng** = label `labels.platform` (multiSelect) theo nơi người dùng dùng (app → mobile, web → web, chỉ server → backend; form: mục Nền tảng); assignee (gợi ý login `get_me`); milestone mở (gợi ý gần hạn).
 
 Hỏi hết điểm mở trước khi soạn. **Nguồn**: mỗi ý trong body từ lời PO hoặc tài liệu; luật, con số, ngưỡng bạn tự đặt chỉ nằm ở `Chưa rõ: <câu hỏi>` tới khi PO chọn, kể cả PO nói "xong".
 
@@ -60,20 +60,22 @@ Không áp dụng: <trạng thái> — <lý do>
 ### Hướng dẫn cho QC
 ```
 
-**Ngôn ngữ**: tên màn, vai trò, thuật ngữ như tài liệu sản phẩm. Nền tảng = nơi người dùng dùng (app, web). Không tên file/hàm, thư viện, service, tầng (backend…), endpoint, bảng/field DB, mã lỗi kỹ thuật, kiến trúc, link code/PR. Luật dài có sẵn trong tài liệu → dẫn mục thay vì chép, chỉ khi AC cần.
+**Ngôn ngữ**: tên màn, vai trò, thuật ngữ như tài liệu sản phẩm. Nền tảng = nơi người dùng dùng (app, web). Không tên file/hàm, thư viện, tầng, endpoint, DB, mã lỗi kỹ thuật, kiến trúc, link code/PR. Luật dài có sẵn trong tài liệu → dẫn mục thay vì chép, chỉ khi AC cần.
 
 **Chuẩn AC** — agent làm xong mà không phải đoán:
 - **Một hành vi mỗi dòng**, dạng `Khi …, thì …`. **Kết quả cụ thể**: màn đích, phần tử, dữ liệu, chữ hiển thị chính xác trong ngoặc kép (thông báo, nhãn, nút) hoặc dẫn design; có luật thì kèm ví dụ (vào → ra). Flow phải assert được từng dòng.
 - **Phủ trạng thái** (Feature/Improvement): đường chính · lỗi (mất mạng, lỗi hệ thống) · rỗng · loading · nhập sai/giới hạn · quyền/vai trò. Không áp dụng ⇒ dòng `Không áp dụng: <trạng thái> — <lý do>` ngoài checkbox. Bug: hành vi đúng + chỗ dễ vỡ lại.
-- **Không từ mơ hồ**: nhanh, mượt, đẹp, hợp lý, thân thiện, trực quan, phù hợp, tối ưu, tương tự, hiển thị đúng, như mong đợi, v.v., `…`. Hiệu năng chỉ khi PO nêu, kèm ngưỡng; không hỏi, không tự đặt.
+- **Không từ mơ hồ** (nhanh, đẹp, hợp lý, phù hợp, hiển thị đúng, `…`; ac-lint báo đủ). Hiệu năng chỉ khi PO nêu, kèm ngưỡng; không hỏi, không tự đặt.
 - **Hành vi không đổi**: phần người dùng đang thấy không được đổi.
 - Chỉ kiểm được trên thiết bị thật, dịch vụ ngoài hay bằng cảm quan ⇒ đuôi `[tay]`.
 
 Tiêu đề: `<động từ> <đối tượng> <ngữ cảnh>`, không `[Type]`.
 
-**Lint** bản nháp: `agentflow-board ac-lint --type <type> --body-file - <<'EOF'` … `EOF` (mode `#n` sau khi ghi: `ac-lint <owner>/<repo> --issue <n>`). `errors` ⇒ sửa; chỉ `Chưa rõ` được còn khi trình. `warnings` ⇒ hỏi PO bổ sung hoặc thêm dòng Không áp dụng; báo nhầm ⇒ ghi lý do ở bảng chấm. Lint chỉ đếm chữ, nghĩa do bảng chấm.
+**Lint** bản nháp: `agentflow-board ac-lint --type <type> --body-file - <<'EOF'` … `EOF` (mode `#n` sau khi ghi: `ac-lint <owner>/<repo> --issue <n>`). `errors` ⇒ sửa; chỉ `Chưa rõ` được còn khi trình. `warnings` ⇒ hỏi PO bổ sung hoặc thêm dòng Không áp dụng; báo nhầm ⇒ ghi lý do ở bảng chấm.
 
 **Chấm trước khi trình** (một dòng ✓/✗ mỗi mục): vấn đề, mục tiêu rõ · đúng vai trò · lint sạch · AC phán được đúng/sai, kết quả cụ thể · đủ trạng thái · có Hành vi không đổi khi cần · có Ngoài phạm vi · không code/thuật ngữ kỹ thuật · mỗi ý từ PO/tài liệu · vừa cỡ (≤ 10 AC; ✗ → hỏi Cấu trúc) · độc lập hoặc ghi phụ thuộc. ✗ → đề xuất sửa.
+
+**Kiểm khả thi** (mỗi issue có AC, sau chấm): `Agent(subagent_type="agentflow:sa", effort="high", prompt="REPO: <owner/repo>\nISSUE: #<n>\nSTAGE: <stage>\nMODE: check")` (chưa ghi: `DRAFT:` + body thay `ISSUE`, `STAGE: backlog`). Mỗi điểm `K<i>`: ask ⇒ hỏi như §3; auto, Tự quyết ⇒ lấy đề xuất vào `### Giả định`. Sửa bản nháp, lint lại.
 
 **Trình bản nháp**: tiêu đề, body, type, Priority/Size, label nền tảng, assignee, milestone, bảng chấm, mục `Chưa rõ`, cổng Ready (§6) đạt/thiếu gì → chờ PO duyệt hoặc sửa; chưa duyệt chưa ghi.
 
@@ -105,7 +107,7 @@ Ticket `autopilot: on` ⇒ không hỏi (clarify.md §Task **Tự quyết**). C�
 
 AskUserQuestion: việc kế trong danh sách (nếu còn) · "Chạy `/agentflow:do #<n>` ngay" (chỉ khi vừa Ready, assignee = login `get_me`) · "Tạo ticket tiếp" · "Dừng". Assignee khác → nói agent sẽ không nhận.
 
-Chạy `/do`: đọc `${CLAUDE_PLUGIN_ROOT}/skills/do/SKILL.md`, làm theo với `$ARGUMENTS` = `#<n>`. Đợt có ≥ 2 ticket vừa Ready → nói loop `agentflow-autorun` nhận dần, mỗi ticket một session (cài: `! agentflow-autorun schedule install`).
+Chạy `/do`: đọc `${CLAUDE_PLUGIN_ROOT}/skills/do/SKILL.md`, `$ARGUMENTS` = `#<n>`. ≥ 2 ticket vừa Ready → loop `agentflow-autorun` nhận dần (cài: `! agentflow-autorun schedule install`).
 
 ## 9. Báo cáo
 

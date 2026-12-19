@@ -7,7 +7,7 @@ Session chính là **orchestrator** của **một** ticket: hỏi `agentflow-boa
 `agentflow-board next . --issue <n>` (`.` = repo của origin), thêm `--tick` khi chạy trong loop, `--model <m>` khi `/do --model`. Lệnh in **một** dòng JSON:
 
 - `spawn` → `agentflow-board preflight` trước: `push: false` ⇒ dừng, không spawn, báo `push_error` (mạng chặn push / credential); `missing_env` ⇒ nêu ở báo cáo. Rồi gọi `Agent(subagent_type=<spawn.subagent_type>, run_in_background=false, prompt=<spawn.prompt>)`, thêm `effort` / `model` khi `spawn` có. Chép y nguyên, không thêm dòng. Giữ `key` cho lần `next` sau.
-- `wait` → flow staging đang chạy. `--tick`: **dừng session**, loop chờ flow bằng code. Không `--tick`: `agentflow-e2e wait --issue <n>` (Bash `timeout: 170000`, gọi lại tới khi hết exit 2) rồi `next`.
+- `wait` → flow staging đang chạy. `--tick`: **dừng session**, loop chờ flow bằng code. Không `--tick`: `agentflow-e2e wait --issue <n> --max 14400` Bash `run_in_background: true`, không poll, không `sleep`; báo xong thì `next` (exit 2 ⇒ chạy lại).
 - `stop` → dừng ticket: `why`, `human: true` = việc của người. `sys` = lệnh đã ghi (`done`: worktree đã dọn, `kept` = còn sửa dở chưa push, nêu ở báo cáo).
 
 Exit ≠ 0 ⇒ journal `tool_error` (protocol §10, `--role run`), báo stderr, dừng ticket.

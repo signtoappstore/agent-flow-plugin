@@ -10,4 +10,4 @@ ISSUE: #42
 ITEM_ID: PVTI_42
 STAGE: ready
 MODE: design
-CLARIFY: ask
+CLARIFY: ask-live

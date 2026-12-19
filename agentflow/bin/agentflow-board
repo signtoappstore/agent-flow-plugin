@@ -55,6 +55,12 @@ Auth: the token `gh` uses ($GH_TOKEN, $GITHUB_TOKEN, else `gh auth token`). Neve
                                             open "Chưa rõ", vague word, many behaviours on a line) and warnings (state not
                                             covered, message not quoted, no "Hành vi không đổi", not "Khi …, thì …", > 10 AC);
                                             one JSON line per ticket, exit 1 on an error
+  design-lint <owner/repo> --issue N [--body-file FILE|-] [--sub N ...]
+                                            SA's handoff contract (newest `[AF:SA] design`, or a draft) against sa-design.md
+                                            §Viết: every part named, a TC<j>/L<k>/I<k> ID at the start of each row, every AC
+                                            (a group: of each sub) cited by a TC, TC level and an expectation with no vague
+                                            word, L/I with how they are checked, Regression within run.max_regression;
+                                            one JSON line, exit 1 on an error
   finalize <owner/repo> --issue N           close a ticket in code (no code review): every flow run of this machine
                                             green on the PR head, the PR's "Đối chiếu hợp đồng" meets every check of the
                                             design, no screenshot left for DEV verify; else `needs` (exit 4). To In QC: the
@@ -74,7 +80,9 @@ Auth: the token `gh` uses ($GH_TOKEN, $GITHUB_TOKEN, else `gh auth token`). Neve
                                             finalize, unblock, escalation past run.max_qc_rounds), then `spawn` (Agent call:
                                             subagent_type, prompt, effort by risk: SA design xhigh on a risky ticket — before
                                             the design by pre_design_risk — DEV new/resume xhigh on risk: high, DEV verify
-                                            medium when only screenshots are left), `wait` (flows still run) or `stop`. --prev:
+                                            medium when only screenshots are left; SA design in auto under --tick, ask-live
+                                            for a person's /do with clarify.implement ask; DEV only on a design that passes
+                                            design-lint, else SA with LINT), `wait` (flows still run) or `stop`. --prev:
                                             the key of the step before; the same key again = no progress ⇒ stuck. One JSON line
   unblock <owner/repo> [--issue N ...]      autopilot: open issues with needs_info whose state `waiting_on` names only closed
                                             issues → waiting_on removed, `[AF:SYS] unblocked`, needs_info removed; one JSON line
@@ -1603,6 +1611,121 @@ def cmd_ac_lint(a):
     sys.exit(0 if all(r["ok"] for r in rows) else 1)
 
 
+
+# ── design-lint: the handoff contract before DEV takes it (sa-design.md §Viết) ───────────────────────────────────────
+# There is no code review: what the design leaves out, nobody checks. Every AC needs a test case, every check an ID at the
+# start of its row and a way to be checked, a test case an expectation a flow can assert. SA lints its draft before it
+# writes; `next` lints the newest design before DEV starts and hands a failing one back to SA.
+DESIGN_PARTS = (("rủi ro", "Rủi ro"), ("test case", "Test case"), ("vòng đời", "Vòng đời"), ("bất biến", "Bất biến"),
+                ("dữ liệu staging", "Dữ liệu staging"), ("regression", "Regression"), ("bản đồ code", "Bản đồ code"))
+ID_ROW = re.compile(r"^\s*\|\s*\**\s*(TC|L|I)[-\s]?(\d+)\b\**\s*\|(.*)$", re.M)
+AC_REF = re.compile(r"(?:#(\d+)\s*/\s*)?\bAC\s*(\d+)\b(?:\s*[–-]\s*(?:AC\s*)?(\d+)\b)?", re.I)
+TEST_LEVEL = re.compile(r"\b(e2e|api|tay)\b", re.I)
+LINE_DECOR = re.compile(r"^[\s#>*_|-]*(?:\d+[a-z]?[.)]\s*)?[\s*_]*")
+FLOW_NAME = re.compile(r"[\w./-]+\.ya?ml\b")
+DESIGN_LINES = 70  # sa-design.md: the contract without its code map; a group gets GROUP_DESIGN_LINES
+GROUP_DESIGN_LINES = 100
+
+
+def _design_heads(text):
+    """The start of every line, lowercase, without Markdown decoration, numbering or tags: where a part's name stands."""
+    return [LINE_DECOR.sub("", re.sub(r"<[^>]+>", "", line)).lower() for line in text.splitlines() if line.strip()]
+
+
+def design_lint(design, acs, issue=None, max_regression=6, lang="vi"):
+    """Errors and warnings of an SA design against sa-design.md §Viết. acs: {None: AC count of the ticket (a group: its
+    parent), <sub number>: AC count of that sub}. A row cites `AC<i>`, `#<sub>/AC<i>` or a range `AC1–AC3`; a bare
+    `AC<i>` after a sub keeps that sub (`#231/AC3, AC4`)."""
+    text = re.sub(r"<!--.*?-->", "", design or "", flags=re.S)
+    errors, warnings = [], []
+    heads = _design_heads(text)
+    for key, name in DESIGN_PARTS:
+        if not any(h.startswith(key) for h in heads) and not re.search(r"\*\*\s*%s" % re.escape(key), text, re.I):
+            errors.append("thiếu mục %s (tên mục ở đầu dòng)" % name)
+    vague, perf = ((LINT_WORDS.get(lang) or {}).get(k) or [] for k in ("vague", "perf"))
+    covered, tcs = set(), 0
+    for kind, number, rest in ID_ROW.findall(text):
+        cid = "%s%d" % (kind.upper(), int(number))
+        cells = [c.strip() for c in rest.split("|")]
+        if cells and not cells[-1]:
+            cells.pop()  # the closing pipe
+        row = " ".join(cells)
+        if cid.startswith("TC"):
+            tcs += 1
+            if not (cells and TEST_LEVEL.search(cells[-1])):
+                errors.append("%s thiếu mức `e2e`/`api`/`tay` ở ô cuối" % cid)
+            has_number = bool(re.search(r"\d", row))
+            words = [w for w in vague if _word(w).search(row) and not (has_number and w in perf)]
+            words = [w for w in words if not any(w != o and w in o for o in words)]
+            if words:
+                errors.append("%s có kỳ vọng mơ hồ: %s — nói điều flow assert" % (cid, ", ".join('"%s"' % w for w in words)))
+            sub = None
+            for m in AC_REF.finditer(row):
+                if m.group(1):
+                    sub = None if issue and int(m.group(1)) == issue else int(m.group(1))
+                first = int(m.group(2))
+                covered.update((sub, i) for i in range(first, max(first, int(m.group(3) or first)) + 1))
+        elif len(cells) < 2 or cells[-1] in ("", "—", "-"):
+            errors.append("%s thiếu cột kiểm bằng (TC hay đọc code)" % cid)
+    if not tcs:
+        errors.append("không có bảng test case với ID `TC<j>` ở ô đầu mỗi dòng")
+    missing = ["AC%d" % i if sub is None else "#%d/AC%d" % (sub, i)
+               for sub, count in acs.items() for i in range(1, (count or 0) + 1) if (sub, i) not in covered]
+    if missing and tcs:
+        errors.append("%s chưa có test case nào (mỗi AC ≥ 1 TC, `tay` khi không tự động được)" % ", ".join(missing))
+    lines = text.splitlines()
+    start = next((i for i, h in enumerate(LINE_DECOR.sub("", re.sub(r"<[^>]+>", "", l)).lower() for l in lines)
+                  if h.startswith("regression")), None)
+    if start is not None:
+        flows = []
+        for i, line in enumerate(lines[start:]):
+            head = LINE_DECOR.sub("", re.sub(r"<[^>]+>", "", line)).lower()
+            if i and (head.startswith("đề xuất kiểm chứng thêm") or re.match(r"^\s*(#{1,6}\s|\*\*\d+\.|\d+\.\s)", line)):
+                break
+            flows += [f for f in FLOW_NAME.findall(line) if f not in flows and f != "agentflow.yaml"]
+        if len(flows) > max_regression:
+            errors.append("Regression %d flow > run.max_regression %d: phần dư vào \"Đề xuất kiểm chứng thêm\"" % (len(flows), max_regression))
+    body = re.sub(r"<details>.*?</details>", "", text, flags=re.S | re.I)
+    limit = GROUP_DESIGN_LINES if len(acs) > 1 else DESIGN_LINES
+    count = len([l for l in body.splitlines() if l.strip()])
+    if count > limit:
+        warnings.append("thiết kế %d dòng > %d (ngoài Bản đồ code)" % (count, limit))
+    return {"tc": tcs, "ac": sum(c or 0 for c in acs.values()), "errors": errors, "warnings": warnings}
+
+
+def _design_acs(slug, issue, body, subs, lang):
+    """{None: AC count of the ticket, sub: AC count of each sub} for design_lint, read from GitHub."""
+    acs = {None: ac_lint(body, lang=lang)["ac"]}
+    for n, node in (_issues(slug, subs).items() if subs else []):
+        acs[n] = ac_lint((node or {}).get("body"), lang=lang)["ac"]
+    return acs
+
+
+def _design_problems(slug, issue, body, cfg, subs, design=None):
+    """design_lint of the newest `[AF:SA] design` (or `design`, a draft) of a ticket: the result row."""
+    lang = str(cfg.get("lang") or "vi")
+    if design is None:
+        design = _latest_design(_rest_pages("/repos/%s/issues/%d/comments" % (slug, issue)))
+    if not design:
+        return {"tc": 0, "ac": 0, "errors": ["chưa có `[AF:SA] design`"], "warnings": []}
+    limit = int((cfg.get("run") or {}).get("max_regression") or 6)
+    return design_lint(design, _design_acs(slug, issue, body, subs, lang), issue, limit, lang)
+
+
+def cmd_design_lint(a):
+    cfg = afconfig.load_config(afconfig.repo_root() or ".") or {}
+    issue = http("GET", "/repos/%s/issues/%d" % (a.slug, a.issue))
+    subs = a.sub or _numbers(_state_block(issue.get("body")).get("group"))
+    design = None
+    if a.body_file:
+        with (sys.stdin if a.body_file == "-" else open(a.body_file, encoding="utf-8")) as fh:
+            design = fh.read()
+    row = dict(issue=a.issue, **_design_problems(a.slug, a.issue, issue.get("body"), cfg, subs, design))
+    row["ok"] = not row["errors"]
+    print(json.dumps(row, ensure_ascii=False))
+    sys.exit(0 if row["ok"] else 1)
+
+
 def cmd_group_sync(a):
     """Sub-issues of a group follow the Status of their parent, so the board shows where each one is."""
     cfg, ref = _group_cfg()
@@ -2136,10 +2259,10 @@ def pre_design_risk(title, body, labels, size=None, sizes=(), platforms=(), grou
     return ("high" if why else "normal"), why
 
 
-def route(row, lab, me, flows_running=False, pr=None, ask=True):
+def route(row, lab, me, flows_running=False, pr=None):
     """dispatch.md's table: the first row that matches decides. row: stage, labels, assignees, state, in_group, unblock ·
-    lab: labels.* key → name · pr: {state, pending} of the ticket's PR (None = not read) · ask: clarify.implement is ask and
-    the ticket has no autopilot. Returns bucket (work · flows · human · skip), why, act (a write done in code, no session:
+    lab: labels.* key → name · pr: {state, pending} of the ticket's PR (None = not read). `plan` (sa-ask.md) exists only
+    where a person was asked: `options` sends the ticket back to SA, `confirm` (label removed) is the person's yes. Returns bucket (work · flows · human · skip), why, act (a write done in code, no session:
     unblock, finalize, done, stuck, qc-manual-pass), rank (the loop's order), spawn ((agent, mode) of the session; after
     finalize: when it cannot close), sys (the SYS event written right before that spawn), note (of stuck)."""
     have, stage, state = set(row["labels"]), row["stage"], row.get("state") or {}
@@ -2165,9 +2288,9 @@ def route(row, lab, me, flows_running=False, pr=None, ask=True):
         if lab["qc_failed"] in have:
             return out("work", "QC người trả về", rank=3, spawn=("dev", "rework"))
         plan = state.get("plan") or ""
-        if not state.get("design") or (ask and plan in ("", "options")):
+        if not state.get("design") or plan == "options":
             return out("work", "Ready — SA thiết kế", rank=4, spawn=("sa", "design"))
-        if ask and plan == "confirm":
+        if plan == "confirm":
             return out("work", "Ready — người đã xác nhận kế hoạch", rank=4, spawn=("dev", "new"), sys_event="confirmed")
         return out("work", "Ready — DEV nhặt", rank=4, spawn=("dev", "new"))
     if not agent:
@@ -2308,8 +2431,8 @@ def cmd_next(a):
         if lab["agent"] in labels and stage in ("in_review", "in_qc", "ready_to_merge") and not need and lab["blocked"] not in labels:
             fb = _feedback(a.slug, a.issue)
             pr = {"state": fb.get("state"), "pending": len(fb.get("pending") or [])}
-        ask = ((cfg.get("clarify") or {}).get("implement") or "ask") != "auto" and state.get("autopilot") != "on"
-        r = route(row, lab, me, stage == "in_review" and _runs_active(a.issue), pr, ask)
+        ask = ((cfg.get("clarify") or {}).get("implement") or "ask") != "auto" and state.get("autopilot") != "on" and not a.tick
+        r = route(row, lab, me, stage == "in_review" and _runs_active(a.issue), pr)
         res["why"] = r["why"]
         if r["bucket"] in ("skip", "human"):
             return answer("stop", human=r["bucket"] == "human")
@@ -2349,13 +2472,19 @@ def cmd_next(a):
                 except (ValueError, IndexError):
                     pass
             return answer("stop", sys=r["act"], human=r["act"] != "stuck")
-        key = _next_key(spawn, stage, labels, state)
-        if a.prev and a.prev == key:
-            note = "%s %s xong mà ticket vẫn như trước (%s)" % (spawn[0].upper(), spawn[1], stage)
-            _quiet(cmd_sys, argparse.Namespace(slug=a.slug, issue=a.issue, event="stuck", expect=None, note=note, group=None, plan=False))
-            return answer("stop", sys="stuck", why=note)
         if sys_event == "confirmed" and _people_after_design(a.slug, a.issue):
             spawn, sys_event, res["why"] = ("sa", "design"), None, "người góp ý sau thiết kế"
+        lint = None
+        if spawn == ("dev", "new"):  # the contract DEV works and checks itself against (design-lint)
+            lint = _design_problems(a.slug, a.issue, node.get("body"), cfg, group["group"] or [])["errors"] or None
+            if lint:
+                spawn, sys_event, res["why"], res["lint"] = ("sa", "design"), None, "thiết kế chưa qua design-lint", lint
+        key = _next_key(spawn, stage, labels, state)
+        if a.prev and a.prev == key:
+            note = ("thiết kế vẫn chưa qua design-lint: " + "; ".join(lint))[:300] if lint else \
+                "%s %s xong mà ticket vẫn như trước (%s)" % (spawn[0].upper(), spawn[1], stage)
+            _quiet(cmd_sys, argparse.Namespace(slug=a.slug, issue=a.issue, event="stuck", expect=None, note=note, group=None, plan=False))
+            return answer("stop", sys="stuck", why=note)
         if sys_event:
             code, printed = _quiet(cmd_sys, argparse.Namespace(slug=a.slug, issue=a.issue, event=sys_event, expect=stage, note=None, group=None, plan=False))
             if code == 3:  # qc-failed past run.max_qc_rounds
@@ -2381,7 +2510,7 @@ def cmd_next(a):
                     sizes = [o["name"] for o in (field(get_project(cfg["board"]["url"]), size_name) or {}).get("options") or []]
                 risk, res["risk"] = pre_design_risk(node.get("title"), node.get("body"), labels, size, sizes,
                                                     afconfig.platform_labels(cfg).values(), bool(group["subs"] or group["group"]))
-            effort = "xhigh" if risk == "high" else "high"
+            effort = "xhigh" if risk == "high" and not lint else "high"
         elif spawn in (("dev", "new"), ("dev", "resume")) and risk == "high":
             effort = "xhigh"
         elif spawn == ("dev", "verify") and res.get("needs") == [SCREENS_ONLY]:
@@ -2390,7 +2519,9 @@ def cmd_next(a):
         if spawn[0] == "dev" and size:
             lines.append("SIZE: " + size)
         if spawn == ("sa", "design"):
-            lines.append("CLARIFY: " + ("auto" if not ask else "ask" if a.tick else "ask-live"))
+            lines.append("CLARIFY: " + ("ask-live" if ask and not lint else "auto"))
+            if lint:
+                lines.append("LINT: " + "; ".join(lint)[:600])
             subs = group["group"] or group["subs"]
             if subs:
                 lines.append("GROUP: " + " ".join("#%d" % n for n in subs))
@@ -2962,6 +3093,9 @@ def main():
     s.add_argument("--pr", type=int, help="PR của ticket (mặc định state block `pr`)")
     s = sub.add_parser("ac-lint"); s.add_argument("slug", nargs="?"); s.add_argument("--issue", type=int, action="append")
     s.add_argument("--body-file", help="bản nháp chưa ghi (- = stdin)"); s.add_argument("--type", help="tên type/label (mặc định theo issue)")
+    s = sub.add_parser("design-lint"); s.add_argument("slug"); s.add_argument("--issue", type=int, required=True)
+    s.add_argument("--body-file", help="bản nháp chưa ghi (- = stdin); mặc định [AF:SA] design mới nhất")
+    s.add_argument("--sub", type=int, action="append", help="sub gộp của nhóm (mặc định state group)")
     s = sub.add_parser("doctor"); s.add_argument("--root")
     s = sub.add_parser("preflight"); s.add_argument("--root")
     a = p.parse_args()
@@ -2971,7 +3105,7 @@ def main():
                "status-apply": cmd_status_apply, "ensure-field": cmd_ensure_field, "create": cmd_create,
                "workflows": cmd_workflows, "dispatch": cmd_dispatch, "rerun": cmd_rerun, "cancel": cmd_cancel,
                "labels": cmd_labels, "repo": cmd_repo, "milestones": cmd_milestones, "issue-types": cmd_issue_types, "metrics": cmd_metrics, "checks": cmd_checks,
-               "feedback": cmd_feedback, "precheck": cmd_precheck, "ac-lint": cmd_ac_lint, "group": cmd_group, "group-sync": cmd_group_sync, "finalize": cmd_finalize, "context": cmd_context, "transition": cmd_transition, "sys": cmd_sys, "next": cmd_next, "unblock": cmd_unblock, "ops": cmd_ops,
+               "feedback": cmd_feedback, "precheck": cmd_precheck, "ac-lint": cmd_ac_lint, "design-lint": cmd_design_lint, "group": cmd_group, "group-sync": cmd_group_sync, "finalize": cmd_finalize, "context": cmd_context, "transition": cmd_transition, "sys": cmd_sys, "next": cmd_next, "unblock": cmd_unblock, "ops": cmd_ops,
                "doctor": cmd_doctor, "preflight": cmd_preflight}[a.cmd]
     try:
         handler(a)

@@ -1385,20 +1385,95 @@ class SysTransitions(TicketIO):
 
 
 
+DESIGN_OK = """[AF:SA] design @abc
+1. Phân tích: AC1 → nút Lưu
+3. Thiết kế: `web/src/Save.tsx`. **Dữ liệu staging**: giữ.
+6. **Rủi ro**: thấp → TC1
+7. **Test case**
+| TC | AC/rủi ro | điểm vào → bước → kỳ vọng | mức |
+|---|---|---|---|
+| TC1 | AC1 | /settings → bấm Lưu → nút có màu `#FF8800` | e2e |
+**Regression**: `web/.maestro/login.yaml` — đăng nhập dùng chung nút
+8. **Vòng đời**: —
+9. **Bất biến**
+| I1 | không đổi API lưu | đọc code |
+<details><summary>Bản đồ code</summary>
+
+- `web/src/Save.tsx:10-20` → nút
+</details>"""
+
+
+class DesignLint(unittest.TestCase):
+    """design-lint: SA's handoff contract is what DEV builds, tests and checks itself against — no review reads the code."""
+
+    def lint(self, design, acs=None, issue=42, limit=6):
+        return board.design_lint(design, acs if acs is not None else {None: 1}, issue, limit)
+
+    def test_a_complete_design_passes(self):
+        self.assertEqual(self.lint(DESIGN_OK), {"tc": 1, "ac": 1, "errors": [], "warnings": []})
+
+    def test_every_part_is_named(self):
+        res = self.lint(DESIGN_OK.replace("8. **Vòng đời**: —\n", "").replace("**Dữ liệu staging**: giữ.", ""))
+        self.assertEqual(res["errors"], ["thiếu mục Vòng đời (tên mục ở đầu dòng)", "thiếu mục Dữ liệu staging (tên mục ở đầu dòng)"])
+
+    def test_every_ac_has_a_test_case(self):
+        self.assertEqual(self.lint(DESIGN_OK, {None: 3})["errors"], ["AC2, AC3 chưa có test case nào (mỗi AC ≥ 1 TC, `tay` khi không tự động được)"])
+        cited = DESIGN_OK.replace("| TC1 | AC1 |", "| TC1 | #42/AC1, AC2 |")  # the ticket's own number, then a bare AC
+        self.assertEqual(self.lint(cited, {None: 2})["errors"], [])
+
+    def test_a_group_cites_each_sub(self):
+        rows = "| TC1 | #231/AC1, AC2 | a → b → c = 3 | e2e |\n| TC2 | #232/AC1 | a → b → \"Xong\" | tay |\n| TC3 | AC1 | a → b → 200 | api |"
+        group = DESIGN_OK.replace("| TC1 | AC1 | /settings → bấm Lưu → nút có màu `#FF8800` | e2e |", rows)
+        self.assertEqual(self.lint(group, {None: 1, 231: 2, 232: 2}, issue=229)["errors"],
+                         ["#232/AC2 chưa có test case nào (mỗi AC ≥ 1 TC, `tay` khi không tự động được)"])
+        ranged = group.replace("| TC2 | #232/AC1 |", "| TC2 | #232/AC1–AC2 |")  # a range covers each AC in it
+        self.assertEqual(self.lint(ranged, {None: 1, 231: 2, 232: 2}, issue=229)["errors"], [])
+        self.assertEqual(self.lint(DESIGN_OK.replace("| TC1 | AC1 |", "| TC1 | AC1-3 |"), {None: 4})["errors"],
+                         ["AC4 chưa có test case nào (mỗi AC ≥ 1 TC, `tay` khi không tự động được)"])
+
+    def test_ids_levels_and_expectations(self):
+        numbered = DESIGN_OK.replace("| TC1 | AC1 |", "| 1 | AC1 |")  # no ID at the start of the row: nothing checks it later
+        self.assertIn("không có bảng test case với ID `TC<j>` ở ô đầu mỗi dòng", self.lint(numbered)["errors"])
+        no_level = DESIGN_OK.replace("`#FF8800` | e2e |", "`#FF8800` | |")
+        self.assertEqual(self.lint(no_level)["errors"], ["TC1 thiếu mức `e2e`/`api`/`tay` ở ô cuối"])
+        vague = DESIGN_OK.replace("nút có màu `#FF8800`", "nút hiển thị đúng")
+        self.assertEqual(self.lint(vague)["errors"], ['TC1 có kỳ vọng mơ hồ: "hiển thị đúng" — nói điều flow assert'])
+        unchecked = DESIGN_OK.replace("| I1 | không đổi API lưu | đọc code |", "| I1 | không đổi API lưu | — |")
+        self.assertEqual(self.lint(unchecked)["errors"], ["I1 thiếu cột kiểm bằng (TC hay đọc code)"])
+
+    def test_regression_within_the_limit(self):
+        many = DESIGN_OK.replace("`web/.maestro/login.yaml` — đăng nhập dùng chung nút", "a.yaml, b.yaml, c.yaml")
+        self.assertEqual(self.lint(many, limit=2)["errors"], ['Regression 3 flow > run.max_regression 2: phần dư vào "Đề xuất kiểm chứng thêm"'])
+        self.assertEqual(self.lint(many + "\nĐề xuất kiểm chứng thêm: d.yaml", limit=3)["errors"], [])
+
+
+class DesignLintCli(BoardCase):
+    def test_a_draft_from_stdin_or_the_newest_design(self):
+        self.gh.on("GET", "/issues/42/comments", [{"body": DESIGN_OK.replace("| TC1 | AC1 |", "| TC1 | AC9 |"), "author_association": "OWNER", "user": {"login": "sa"}},
+                                                  {"body": DESIGN_OK, "author_association": "OWNER", "user": {"login": "sa"}}])
+        self.gh.on("GET", "/issues/42", {"body": "### Tiêu chí nghiệm thu\n- [ ] Khi bấm Lưu, thì nút đổi màu", "labels": []})
+        with mock.patch.object(afconfig, "load_config", return_value={"lang": "vi", "run": {"max_regression": 6}}):
+            code, out = self.run_cmd("design-lint", "o/r", "--issue", "42")
+            self.assertEqual((code, json.loads(out.splitlines()[-1])["ok"]), (0, True))
+            with mock.patch.object(sys, "stdin", io.StringIO(DESIGN_OK.replace("| TC1 | AC1 |", "| TC1 | AC9 |"))):
+                code, out = self.run_cmd("design-lint", "o/r", "--issue", "42", "--body-file", "-")
+        row = json.loads(out.splitlines()[-1])
+        self.assertEqual((code, row["ok"], row["errors"]), (1, False, ["AC1 chưa có test case nào (mỗi AC ≥ 1 TC, `tay` khi không tự động được)"]))
+
+
 class Route(unittest.TestCase):
     """route(): dispatch.md's table in code, for the loop (wake) and the session (`next`)."""
     LAB = {"agent": "agentflow", "blocked": "blocked", "needs_info": "needs-info", "changes_requested": "changes-requested",
            "qc_failed": "qc-failed", "qc_manual": "qc-manual"}
 
-    def go(self, stage, labels=("agentflow",), state=None, pr=None, ask=True, **row):
-        r = board.route(dict({"stage": stage, "labels": list(labels), "assignees": [], "state": state or {}}, **row), self.LAB, "me",
-                        pr=pr, ask=ask)
+    def go(self, stage, labels=("agentflow",), state=None, pr=None, **row):
+        r = board.route(dict({"stage": stage, "labels": list(labels), "assignees": [], "state": state or {}}, **row), self.LAB, "me", pr=pr)
         return r["spawn"], r["sys"], r["act"]
 
     def test_ready(self):
         self.assertEqual(self.go("ready", ()), (("sa", "design"), None, None))  # not designed, nobody's
-        self.assertEqual(self.go("ready", state={"design": "abc"}), (("sa", "design"), None, None))  # ask: no plan yet
-        self.assertEqual(self.go("ready", state={"design": "abc"}, ask=False), (("dev", "new"), None, None))
+        self.assertEqual(self.go("ready", state={"design": "abc"}), (("dev", "new"), None, None))  # nobody was asked
+        self.assertEqual(self.go("ready", state={"design": "abc", "plan": "options"}), (("sa", "design"), None, None))  # answered: SA again
         self.assertEqual(self.go("ready", state={"design": "abc", "plan": "ok"}), (("dev", "new"), None, None))
         self.assertEqual(self.go("ready", state={"design": "abc", "plan": "confirm"}), (("dev", "new"), "confirmed", None))
         self.assertEqual(self.go("ready", ("agentflow", "qc-failed"), state={"design": "abc"}), (("dev", "rework"), None, None))
@@ -1461,13 +1536,15 @@ class Next(TicketIO):
         self.assertEqual(self.writes(), [])
         self.assertTrue(res["key"].startswith("sa-design-"))
 
-    def test_a_plain_ticket_designs_at_high_and_the_loop_asks_on_github(self):
+    def test_a_plain_ticket_designs_at_high_and_the_loop_decides_itself(self):
+        # The loop asks nobody: /task checked the draft against the code with the person there (sa-check.md).
         self.ticket(status="Ready", body="AC1: Khi bấm Lưu, thì nút màu cam", labels=())
         res = self.nxt("--tick")
-        self.assertEqual((res["spawn"]["effort"], res["spawn"]["prompt"].splitlines()[-1]), ("high", "CLARIFY: ask"))
+        self.assertEqual((res["spawn"]["effort"], res["spawn"]["prompt"].splitlines()[-1]), ("high", "CLARIFY: auto"))
 
     def test_dev_new_on_a_risky_design_thinks_harder_and_takes_the_model_flag(self):
         self.ticket(status="Ready", body="Spec\n<!-- agentflow:state\ndesign: abc\nplan: ok\nrisk: high\n-->", labels=("agentflow",), size="L")
+        self.comments(DESIGN_OK)
         res = self.nxt("--model", "sonnet")
         self.assertEqual(res["spawn"], {"subagent_type": "agentflow:dev", "effort": "xhigh", "model": "sonnet", "prompt":
                                         "REPO: acme/app\nISSUE: #42\nITEM_ID: PVTI_42\nSTAGE: ready\nMODE: new\nSIZE: L"})
@@ -1485,10 +1562,24 @@ class Next(TicketIO):
         before = self.node("Ready", "Spec\n<!-- agentflow:state\nstage: ready\ndesign: abc\nplan: confirm\n-->", labels=("agentflow",))
         after = self.node("Ready", "Spec\n<!-- agentflow:state\nstage: ready\ndesign: abc\nplan: ok\n-->", labels=("agentflow",))
         self.ticket(nodes=[before, before, before, after])
-        self.comments("[AF:SA] design @abc\nkế hoạch")
+        self.comments(DESIGN_OK)
         res = self.nxt()
         self.assertEqual((res["sys"], res["agent"], res["mode"]), ("confirmed", "dev", "new"))
         self.assertTrue(self.sent()["/issues/42/commentsPOST"]["body"].startswith("[AF:SYS] confirmed"))
+
+    def test_dev_waits_for_a_design_that_passes_design_lint(self):
+        self.ticket(status="Ready", body="### Tiêu chí nghiệm thu\n- [ ] Khi bấm Lưu, thì nút màu cam\n- [ ] Khi lỗi mạng, thì hiện \"Thử lại\"\n"
+                    "<!-- agentflow:state\ndesign: abc\nplan: ok\nrisk: high\n-->", labels=("agentflow",))
+        self.comments(DESIGN_OK)
+        res = self.nxt("--tick")
+        self.assertEqual((res["agent"], res["mode"], res["why"]), ("sa", "design", "thiết kế chưa qua design-lint"))
+        self.assertIn("AC2 chưa có test case", res["lint"][0])
+        lines = res["spawn"]["prompt"].splitlines()
+        self.assertEqual((res["spawn"]["effort"], lines[-2]), ("high", "CLARIFY: auto"))  # a fix, not a new design
+        self.assertTrue(lines[-1].startswith("LINT: AC2 chưa có test case"))
+        again = self.nxt("--tick", "--prev", res["key"])  # SA wrote, the design still fails
+        self.assertEqual((again["action"], again["sys"]), ("stop", "stuck"))
+        self.assertIn("thiết kế vẫn chưa qua design-lint", self.sent()["/issues/42/commentsPOST"]["body"])
 
     def test_a_person_after_the_design_sends_it_back_to_sa(self):
         self.ticket(status="Ready", body="Spec\n<!-- agentflow:state\nstage: ready\ndesign: abc\nplan: confirm\n-->", labels=("agentflow",))

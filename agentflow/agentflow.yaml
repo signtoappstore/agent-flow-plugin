@@ -102,8 +102,8 @@ staging:
 # Thiếu key (hoặc thiếu cả block) ⇒ ask.
 clarify:
   task: ask                    # /agentflow:task — ask: hỏi PO, xác nhận danh sách issue sẽ ghi · auto: tự chọn, ghi mục "Giả định" vào ticket
-  implement: ask               # trước khi DEV code — auto: SA tự chọn giải pháp · ask: SA đưa phương án ([AF:SA] options), người chọn + xác nhận
-                               # "Sẽ thực hiện" (/do hỏi trong terminal, /run hỏi qua GitHub với label needs_info)
+  implement: ask               # trước khi DEV code — auto: SA tự chọn giải pháp · ask: /do có người hỏi trong terminal ([AF:SA] options),
+                               # chọn mọi đề xuất = xác nhận; loop agentflow-autorun luôn tự quyết như auto
 # Autopilot theo ticket: chọn "Tự quyết theo đề xuất" ở câu hỏi bất kỳ, trả lời AUTO trên GitHub hay /agentflow:do #n --auto
 # ⇒ agent tự quyết mọi cổng quyết định của riêng ticket đó (kể cả Ready), ghi căn cứ; QC tay và merge vẫn của người.
 
@@ -137,7 +137,6 @@ run:
   max_qc_rounds: 2             # số lần QC người fail cho đến khi pass; lần kế tiếp → escalate
   max_test_rounds: 3           # số vòng DEV tự sửa khi flow fail trên staging; hết vòng → SA gỡ, DEV thêm một vòng, vẫn fail → lỗi block
   max_regression: 6            # số flow có sẵn tối đa SA chọn chạy lại mỗi ticket (ngoài flow của ticket); phần dư → Đề xuất kiểm chứng thêm
-  context_budget: 180000       # token context một lượt DEV; vượt ⇒ hook nhắc DEV checkpoint ở ranh giới bước gần nhất, lượt sau context mới (0 = tắt)
   # Model + effort của SA/DEV/Audit do plugin quyết (frontmatter agent + luật rủi ro), không khai ở đây: nâng plugin là mọi repo đồng bộ
 
 # ── NOTIFY ───────────────────────────────────────────────────────────────────

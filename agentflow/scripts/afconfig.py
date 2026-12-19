@@ -30,7 +30,7 @@ TOP_KEYS = {"schema", "lang", "board", "classify", "types", "labels", "git", "su
 # does anything instead of believing it still does.
 SECTION_KEYS = {"board": {"url", "status", "fields"}, "git": {"base", "protected", "branch", "commit", "link"},
                 "design": {"figma", "repo"}, "staging": {"branch", "url", "notes", "workflows", "ops"},
-                "run": {"max_qc_rounds", "max_test_rounds", "max_regression", "context_budget"}, "notify": {"telegram", "events"}}
+                "run": {"max_qc_rounds", "max_test_rounds", "max_regression"}, "notify": {"telegram", "events"}}
 SURFACE_KEYS = {"path", "platform", "check", "test", "e2e", "e2e_dir", "install"}
 WORKFLOW_KEYS = {"file", "inputs"}
 CLARIFY_GATES = ("task", "implement")
@@ -585,9 +585,6 @@ def validate_config(cfg):
         fail("e2e_map phải là map glob path → danh sách tag của flow, vd \"backend/services/inbox/**\": [inbox]")
     for key in ("max_qc_rounds", "max_test_rounds", "max_regression"):
         positive_int("run", key)
-    budget = (cfg.get("run") or {}).get("context_budget")
-    if budget is not None and (isinstance(budget, bool) or not isinstance(budget, int) or (budget and budget < 50000)):
-        fail("run.context_budget phải là số token ≥ 50000, hoặc 0 để tắt (đang là %r)" % (budget,))
     ops = (cfg.get("staging") or {}).get("ops")
     if ops is not None and (not isinstance(ops, dict) or not all(
             OPS_NAME.match(str(k)) and isinstance(v, str) for k, v in ops.items())):

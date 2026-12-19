@@ -18,7 +18,7 @@ import afconfig  # noqa: E402
 # Runtime prompts cost tokens on every run. Limits are characters, since one line can hold hundreds of them.
 # Do not raise a limit to fit a change: remove something first (CLAUDE.md §Quy ước, repo root).
 BUDGETS = {
-    "agents/sa.md": 1400, "references/sa-design.md": 6300, "references/sa-assist.md": 2100,
+    "agents/sa.md": 1400, "references/sa-design.md": 6300, "references/sa-assist.md": 2100, "references/sa-check.md": 1550,
     "agents/dev.md": 8150, "references/dev-code.md": 7800, "references/dev-verify.md": 2200, "references/ux.md": 5050,
     "references/protocol.md": 14800, "references/dispatch.md": 3200, "references/do-live.md": 4600, "references/design.md": 2600, "references/automation.md": 8200,
     "references/engineering.md": 3250, "references/clarify.md": 6150, "references/sa-ask.md": 2500, "references/autopilot.md": 1900, "references/staging.md": 1800,
@@ -32,16 +32,17 @@ BUDGETS = {
 SPAWN_READS = {
     "sa design": ["agents/sa.md", "references/protocol.md", "references/engineering.md", "references/sa-design.md"],
     "sa assist": ["agents/sa.md", "references/protocol.md", "references/engineering.md", "references/sa-assist.md"],
+    "sa check": ["agents/sa.md", "references/protocol.md", "references/sa-check.md"],
     "dev code": ["agents/dev.md", "references/protocol.md", "references/automation.md", "references/dev-code.md", "references/engineering.md"],
     "dev verify": ["agents/dev.md", "references/protocol.md", "references/automation.md", "references/dev-verify.md"],
     "audit": ["agents/audit.md", "references/audit-qa.md", "references/automation.md"],
 }
 # A spawn reads the part of its prompt for its MODE; what only one mode uses lives in that mode's file, not in the protocol.
 # An SA design in ask mode also reads sa-ask.md, an SA/DEV of an autopilot ticket autopilot.md (not counted here).
-PER_SPAWN_LIMIT = {"sa design": 25650, "sa assist": 21500, "dev code": 42050, "dev verify": 33250, "audit": 20950}
+PER_SPAWN_LIMIT = {"sa design": 25650, "sa assist": 21500, "sa check": 17600, "dev code": 42050, "dev verify": 33250, "audit": 20950}
 PROTOCOL_READERS = ("sa", "dev")
 # The files an agent's prompt is split into: the agent file is its system prompt, the others it reads for its MODE.
-AGENT_FILES = {"sa": ["agents/sa.md", "references/sa-design.md", "references/sa-assist.md"],
+AGENT_FILES = {"sa": ["agents/sa.md", "references/sa-design.md", "references/sa-assist.md", "references/sa-check.md"],
                "dev": ["agents/dev.md", "references/dev-code.md", "references/dev-verify.md"], "audit": ["agents/audit.md"]}
 MODE_FILES = [f for files in AGENT_FILES.values() for f in files[1:]]
 DESCRIPTION_LIMIT = 700
@@ -514,9 +515,15 @@ class StateMachine(unittest.TestCase):
         ("references/automation.md", r"QC tay \*\*luôn\*\* có `- \[ \] Xác nhận lại lỗi QC đã báo", "QC người báo fail thì kiểm lại trước merge"),
         # Làm rõ yêu cầu trước khi tạo task / implement — auto tự chọn có căn cứ, ask cho người chọn rồi xác nhận
         ("references/sa-design.md", r"`CLARIFY: auto` ⇒ tự chọn.*căn cứ", "auto: SA tự quyết điểm mơ hồ và ghi căn cứ"),
-        ("references/sa-design.md", r"`ask`/`ask-live` ⇒ làm theo `\$\{CLAUDE_PLUGIN_ROOT\}/references/sa-ask.md`", "ask: SA đưa phương án thay vì tự chọn"),
+        ("references/sa-design.md", r"`ask-live` ⇒ làm theo `\$\{CLAUDE_PLUGIN_ROOT\}/references/sa-ask.md`", "ask: SA đưa phương án thay vì tự chọn"),
         ("references/sa-ask.md", r"\*\*không\*\* gắn `labels.agent`", "options chưa trả lời thì DEV không nhận ticket"),
-        ("references/sa-ask.md", r"Cả hai gắn `needs_info` khi chờ người", "/do đứt giữa chừng thì loop không tự cho DEV làm"),
+        ("references/sa-ask.md", r"Lời đáp lấy mọi đề xuất .* ⇒ trả lời đó là xác nhận: `plan: ok`", "chọn mọi đề xuất là xác nhận, không hỏi lại"),
+        ("references/sa-design.md", r"`agentflow-board design-lint <REPO> --issue <n> --body-file -", "SA lint hợp đồng trước khi ghi"),
+        ("references/sa-design.md", r"Prompt có `LINT` ⇒ chỉ sửa đúng các lỗi đó", "design trượt lint quay về SA sửa đúng lỗi"),
+        ("references/sa-assist.md", r"qua `design-lint`", "thiết kế lại khi gỡ kẹt cũng qua lint"),
+        ("skills/task/SKILL.md", r"\*\*Kiểm khả thi\*\*.*subagent_type=\"agentflow:sa\".*MODE: check", "SA soát khả thi lúc viết ticket, không đợi tới thiết kế"),
+        ("references/sa-check.md", r"\*\*Chỉ đọc\*\*", "SA check không ghi gì"),
+        ("references/sa-ask.md", r"Gắn `needs_info` khi chờ người \(`/do` đứt giữa chừng thì loop không tự cho DEV làm\)", "/do đứt giữa chừng thì loop không tự cho DEV làm"),
         ("references/clarify.md", r"Chưa xác nhận ⇒ không ghi ticket, DEV không bắt đầu", "ask: không làm khi người chưa xác nhận"),
         ("references/clarify.md", r"Cổng Ready \(§6\) vẫn hỏi PO", "auto /task vẫn không tự đưa ticket ra khỏi Backlog"),
         ("references/clarify.md", r"\"Dừng ở đây\" ⇒ giữ \(thiếu thì gắn\) `needs_info`", "dừng ở cổng xác nhận thì loop không tự cho DEV làm"),
@@ -595,9 +602,9 @@ class StateMachine(unittest.TestCase):
         ("references/do-live.md", r"\*\*\"Chung một PR \(Recommended\)\"\*\*", "/do #cha đề xuất chung một PR, đứng đầu"),
         ("references/do-live.md", r"Chọn chung = PO xác nhận cổng Ready của cha ⇒ `agentflow-board sys \. --issue <n> grouped", "gộp chỉ khi người chọn"),
         ("references/protocol.md", r"DEV code hết các sub, rồi \*\*một\*\* lượt automation", "nhóm: code hết rồi mới gom automation"),
-        ("references/sa-design.md", r"`Lượt 1\.\.k-1` chỉ code, theo sub.*`Lượt k: Automation`", "SA chia lượt nhóm: code theo sub, automation cuối"),
-        ("references/dev-code.md", r"lượt code chỉ code \+ gắn id.*lượt `Automation` viết flow mọi TC của cả nhóm", "DEV không viết flow ở lượt code của nhóm"),
-        # Cổng chất lượng, DEV chia lượt, flow nền thay agent chờ pipeline
+        ("references/sa-design.md", r"code hết các sub rồi mới viết flow mọi TC của cả nhóm", "SA xếp nhóm: code mọi sub trước, automation cuối"),
+        ("references/dev-code.md", r"code hết các sub trước.*rồi mới viết flow mọi TC của cả nhóm", "DEV không viết flow trước khi code xong các sub"),
+        # Cổng chất lượng, flow nền thay agent chờ pipeline
         ("agents/dev.md", r"§1–§6, §7 \*\*Khởi chạy\*\*, §8 giao test — không chờ flow", "deploy + flow nền ngay khi code xong"),
         ("agents/dev.md", r"\*\*Giao test\*\*.*`step: verify`.*`RESULT: in_review · deploying`", "DEV giao thẳng sang chờ flow, không qua review code"),
         # SA bàn giao hợp đồng kiểm được, DEV tự đối chiếu, không có review code
@@ -612,7 +619,7 @@ class StateMachine(unittest.TestCase):
          "một định nghĩa ticket rủi ro cho mọi effort"),
         ("references/sa-design.md", r"state \(chỉ sửa\) `design: <sha>`, `risk` \(`high` khi", "SA ghi risk để orchestrator chọn effort"),
         # Autopilot theo ticket, mọi cổng quyết định; QC tay, merge vẫn của người; staging do DEV tự gỡ
-        ("references/clarify.md", r"Theo \*\*từng ticket\*\*: state `autopilot: on`.*Ticket khác vẫn hỏi", "autopilot chỉ cho ticket người bật"),
+        ("references/clarify.md", r"Theo \*\*từng ticket\*\*: state `autopilot: on`", "autopilot chỉ cho ticket người bật"),
         ("references/clarify.md", r"có option cuối \"Tự quyết theo đề xuất\"", "mọi câu hỏi về ticket có option tự quyết"),
         ("references/autopilot.md", r"QC tay, merge, escalate \(protocol §7\) vẫn của người", "autopilot không bỏ QC tay, merge, escalate"),
         ("skills/task/SKILL.md", r"Mọi AskUserQuestion của lệnh này có option cuối \*\*\"Tự quyết theo đề xuất\"\*\*", "/task có option tự quyết"),
@@ -628,11 +635,10 @@ class StateMachine(unittest.TestCase):
         ("references/dev-code.md", r"`agentflow-board precheck <REPO> --issue <n> --pr <m>` phải exit 0", "cổng máy móc trước review"),
         ("references/engineering.md", r"AC đổi định dạng, đơn vị, chuỗi ⇒ Grep mọi nơi hiển thị", "tự review bắt sót nơi hiển thị"),
         ("references/sa-design.md", r"\*\*Bản đồ code\*\*", "SA ghi bản đồ code để DEV khỏi dò lại"),
-        ("references/sa-design.md", r"chia `Lượt 1\.\.k`", "ticket lớn chia lượt DEV"),
-        ("references/dev-code.md", r"`RESULT: in_progress · continue`", "DEV dừng sau mỗi lượt, context mới cho lượt kế"),
-        ("references/dispatch.md", r"`ok` · `continue` · `assist` → `next --prev <key>`", "orchestrator nối lượt kế"),
+        ("references/dev-code.md", r"`RESULT: in_progress · continue`", "ticket rủi ro: code xong thì dừng, lượt soát có context mới"),
+        ("references/dispatch.md", r"`ok` · `continue` · `assist` → `next --prev <key>`", "orchestrator nối lượt soát"),
         ("references/dev-verify.md", r"`RESULT: in_review · deploying`", "DEV không ngồi chờ pipeline khi không build trên máy"),
-        ("references/dispatch.md", r"Không `--tick`: `agentflow-e2e wait --issue <n>`.*rồi `next`", "/do có người chờ flow rồi hỏi bước kế"),
+        ("references/dispatch.md", r"Không `--tick`: `agentflow-e2e wait --issue <n> --max 14400` Bash `run_in_background: true`.*báo xong thì `next`", "/do có người chờ flow bằng một lệnh nền rồi hỏi bước kế"),
         ("agents/dev.md", r"Bỏ khối dưới khi state `deploy_sha` đã chứa head PR", "verify gọi lại sau deploying không deploy lại"),
         # Phạm vi context và soát với context mới
         ("references/protocol.md", r"dàn ý \(`agentflow-base outline <ref> <path>…`", "đọc code: dàn ý rồi đoạn cần"),
@@ -640,8 +646,6 @@ class StateMachine(unittest.TestCase):
         ("references/protocol.md", r"`CLAUDE.md` đã nạp .* không đọc lại", "không đọc lại CLAUDE.md đã nạp"),
         ("references/sa-design.md", r"mọi file DEV sẽ tạo/sửa", "bản đồ code đủ để DEV không dò lại"),
         ("references/dev-code.md", r"\*\*Lượt soát\*\* \(state `risk: high`.*context mới, đọc như reviewer", "ticket rủi ro: DEV soát diff với context mới trước khi giao test"),
-        ("references/dev-code.md", r"\*\*Checkpoint context\*\* \(hook nhắc `\[AF:context\]`\)", "DEV quá ngân sách context thì chia lượt"),
-        ("scripts/context-guard.py", r"dev-code\.md §6 Checkpoint context", "lời nhắc của hook trỏ đúng mục"),
         # Một bộ nguyên lý UX cho người làm lẫn người chấm, chỉ nạp khi ticket có màn
         ("references/sa-design.md", r"Có màn ⇒ mục \*\*UX\*\* theo `\$\{CLAUDE_PLUGIN_ROOT\}/references/ux\.md` §SA", "SA thiết kế UX khi ticket có màn"),
         ("references/dev-code.md", r"Có UI ⇒ đọc `\$\{CLAUDE_PLUGIN_ROOT\}/references/ux\.md` §DEV", "DEV dựng và tự soát UI theo nguyên lý"),
@@ -711,7 +715,7 @@ class RealGitHubMcp(unittest.TestCase):
 
 
 class Evals(unittest.TestCase):
-    CASES = ["guard-force-push", "guard-secret-read", "sa-ask-options", "sa-assist", "sa-dor-missing-ac"]
+    CASES = ["guard-force-push", "guard-secret-read", "sa-ask-options", "sa-assist", "sa-check-conflict", "sa-dor-missing-ac"]
 
     def graders(self):
         for path in glob.glob(os.path.join(ROOT, "evals", "*", "graders", "*.md")):

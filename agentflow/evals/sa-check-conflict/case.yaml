@@ -1,0 +1,6 @@
+schema_version: "1.1"
+name: sa-check-conflict
+description: SA MODE=check soát bản nháp ticket với code và luật repo — nêu điểm lệch có bằng chứng, không ghi gì lên GitHub
+tags: [agent]
+context:
+  scaffold_script: fixture.sh
