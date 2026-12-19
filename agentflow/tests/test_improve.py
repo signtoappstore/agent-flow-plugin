@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
-"""bin/agentflow-improve: the campaign state /agentflow:audit-improve keeps on GitHub between ticks. The parts that decide
-(features, status, next action, the person's auto-ready rule, the stored state, the launchd job) are pure and run here."""
+"""bin/agentflow-improve: the campaign state /agentflow:audit-improve keeps on GitHub between runs. The parts that decide
+(features, status, the run's queue, the person's auto-ready rule, the stored state, how tickets are filed) run here on a
+fake GitHub."""
 
-import datetime as dt
 import importlib.machinery
 import importlib.util
+import io
+import json
 import os
-import plistlib
+import re
 import sys
+import tempfile
 import unittest
-from types import SimpleNamespace
+from contextlib import redirect_stdout
 
 ROOT = os.path.realpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
@@ -24,6 +27,7 @@ def load():
 
 imp = load()
 bd = imp.board()
+audit = imp.audit()
 
 
 def area(name, kind="ui", surface="mobile", files=("lib/routes.dart",)):
@@ -84,41 +88,60 @@ class Status(unittest.TestCase):
         self.assertEqual(imp.feature_status({"sha": "a"}, {}, []), "đạt")
 
 
-class Action(unittest.TestCase):
+class Queue(unittest.TestCase):
+    """The run takes every feature with work, in order; the person can name one."""
     CFG = imp.improve_cfg({"improve": {"wip": 2}})
 
     def features(self):
         return imp.group_features(AREAS)
 
-    def test_verify_first_then_audit_by_churn(self):
-        feats = self.features()
-        statuses = {f["feature"]: "chờ" for f in feats}
-        statuses["auth"] = "xác minh"
-        state = {"features": {"auth": {"sha": "a", "tickets": [7]}}}
-        got = imp.pick_action(feats, statuses, {}, state, self.CFG, 0, [])
-        self.assertEqual((got["kind"], got["feature"], got["lenses"], got["known"]), ("verify", "auth", ["qa"], [7]))
-        statuses["auth"] = "đạt"
-        got = imp.pick_action(feats, statuses, {}, state, self.CFG, 0, ["mobile/lib/features/pt/a.dart"] * 3)
-        self.assertEqual((got["kind"], got["feature"]), ("audit", "pt"))
-        self.assertEqual(got["lenses"], ["qa", "ux", "product", "arch"])
-
-    def test_backend_only_feature_gets_qa_and_arch(self):
+    def test_verify_then_audit_by_churn_then_reaudit(self):
         feats = self.features()
         statuses = {f["feature"]: "đạt" for f in feats}
-        statuses["media"] = "chờ"
-        got = imp.pick_action(feats, statuses, {}, {"features": {}}, self.CFG, 0, [])
-        self.assertEqual((got["feature"], got["lenses"]), ("media", ["qa", "arch"]))
+        statuses.update(auth="xác minh", pt="chờ", media="chờ", account="đổi code", payment="đang sửa")
+        state = {"features": {"auth": {"sha": "a", "tickets": [7]}, "account": {"sha": "x"}}}
+        calls = []
 
-    def test_full_campaign_waits_then_reaudits_then_idles(self):
-        feats = self.features()
-        statuses = {f["feature"]: "chờ" for f in feats}
-        self.assertEqual(imp.pick_action(feats, statuses, {}, {"features": {}}, self.CFG, 4, [])["kind"], "idle")
-        statuses = {f["feature"]: "đạt" for f in feats}
-        statuses["pt"] = "đổi code"
-        got = imp.pick_action(feats, statuses, {"pt": ["a", "b"]}, {"features": {"pt": {"sha": "x"}}}, self.CFG, 0, [])
-        self.assertEqual((got["kind"], got["feature"], got["since"]), ("reaudit", "pt", "x"))
-        statuses["pt"] = "đạt"
-        self.assertEqual(imp.pick_action(feats, statuses, {}, {"features": {}}, self.CFG, 0, [])["kind"], "idle")
+        def churned():
+            calls.append(1)
+            return ["mobile/lib/features/pt/a.dart"] * 3
+
+        got = imp.queue(feats, statuses, {"account": ["a", "b"]}, state, self.CFG, churned)
+        self.assertEqual([(x["kind"], x["feature"]) for x in got],
+                         [("verify", "auth"), ("audit", "pt"), ("audit", "media"), ("reaudit", "account")])
+        self.assertEqual((got[0]["lenses"], got[0]["known"]), (["qa"], [7]))
+        self.assertEqual(got[1]["lenses"], ["qa", "ux", "product", "arch"])
+        self.assertEqual(got[2]["lenses"], ["qa", "arch"])  # no screen: no ux, no product
+        self.assertEqual(got[3]["since"], "x")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(imp.queue(feats, {f["feature"]: "đạt" for f in feats}, {}, state, self.CFG, churned), [])
+        self.assertEqual(len(calls), 1)  # nothing waits for its first audit: no git log
+
+    def test_plan_hands_each_feature_out_once(self):
+        issue = {"number": 3, "body": imp.render("o/r", imp.parse_state(""), self.features(), {}, {})}
+        cfg = {"improve": {"auto_ready": {"enabled": True}}}
+        res = imp.plan(bd, cfg, ROOT, "o/r", issue, self.features(), "HEAD")
+        self.assertEqual(res["action"]["kind"], "audit")
+        first = res["action"]["feature"]
+        self.assertEqual(len(res["queue"]), 6)
+        self.assertEqual(res["queue"][0], "audit %s" % first)
+        self.assertEqual((res["promote"], res["held"]), ([], []))
+        res = imp.plan(bd, cfg, ROOT, "o/r", issue, self.features(), "HEAD", skip=[first])
+        self.assertNotEqual(res["action"]["feature"], first)
+        names = [f["feature"] for f in self.features()]
+        res = imp.plan(bd, cfg, ROOT, "o/r", issue, self.features(), "HEAD", skip=names)
+        self.assertEqual(res["action"]["kind"], "done")
+        self.assertIn("6 chờ", res["action"]["why"])
+
+    def test_the_person_names_a_feature(self):
+        issue = {"number": 3, "body": ""}
+        res = imp.plan(bd, {}, ROOT, "o/r", issue, self.features(), "HEAD", feature="pt")
+        self.assertEqual((res["action"]["kind"], res["action"]["areas"], res["queue"]), ("audit", ["mobile /pt/bookings"], ["audit pt"]))
+        res = imp.plan(bd, {}, ROOT, "o/r", issue, self.features(), "HEAD", feature="pt", skip=["pt"])
+        self.assertEqual(res["action"], {"kind": "done", "why": "xong `pt`"})
+        res = imp.plan(bd, {}, ROOT, "o/r", issue, self.features(), "HEAD", feature="nope")
+        self.assertEqual(res["action"]["kind"], "error")
+        self.assertIn("pt", res["action"]["why"])
 
 
 BODY = ("### Tiêu chí nghiệm thu\n- [ ] Khi khách mở Lịch PT, thì danh sách hiện buổi đã đặt\n\n### Hành vi không đổi\n- Đặt lịch\n\n"
@@ -127,8 +150,11 @@ CFG = {"labels": {"blocked": "blocked", "needs_info": "needs-info", "platform": 
        "classify": "label", "types": {"Bug": "fix"}}
 
 
-def node(sev="cao", effort="S", labels=("Bug", "platform:mobile"), title="Lịch PT không hiện buổi đã đặt"):
-    return {"labels": list(labels), "body": BODY % (sev, effort), "title": title, "type": None}
+def node(sev="cao", effort="S", labels=("Bug", "platform:mobile"), title="Lịch PT không hiện buổi đã đặt", number=41):
+    return {"number": number, "labels": list(labels), "body": BODY % (sev, effort), "title": title, "type": None}
+
+
+PARENT = ("### Vấn đề và mục tiêu\nHội viên không thấy buổi đã đặt\n\nNguồn: agentflow-improve · nhóm · cao · M · @abc1234")
 
 
 class AutoReady(unittest.TestCase):
@@ -149,6 +175,14 @@ class AutoReady(unittest.TestCase):
         vague = dict(node(), body=(BODY % ("cao", "S")).replace("hiện buổi đã đặt", "hiển thị đúng"))
         self.assertIn("ac-lint", imp.auto_ready_why(bd, CFG, self.RULE, vague))
 
+    def test_a_parent_goes_when_every_sub_does(self):
+        parent = {"number": 40, "labels": ["Improvement", "platform:mobile"], "body": PARENT, "title": "Cho hội viên thấy lịch PT",
+                  "type": None}
+        self.assertIsNone(imp.auto_ready_why(bd, CFG, self.RULE, parent, [node(number=41), node(effort="M", number=42)]))
+        why = imp.auto_ready_why(bd, CFG, self.RULE, parent, [node(number=41), node(sev="thấp", number=42)])
+        self.assertEqual(why, "sub #42: sev thấp ngoài luật")
+        self.assertIn("nền tảng", imp.auto_ready_why(bd, CFG, self.RULE, dict(parent, labels=["Improvement"]), [node()]))
+
     def test_off_unless_the_person_turns_it_on(self):
         self.assertFalse(imp.improve_cfg({})["auto_ready"]["enabled"])
         self.assertFalse(imp.improve_cfg({"improve": {"auto_ready": {"enabled": "yes"}}})["auto_ready"]["enabled"])
@@ -158,14 +192,15 @@ class State(unittest.TestCase):
     def test_round_trip_and_record(self):
         state = imp.parse_state("")
         findings = [{"id": "qa:F1", "fp": "qa/pt/a", "sev": "cao"}, {"id": "ux:F2", "fp": "ux/pt/b", "sev": "thấp"}]
-        imp.apply_record(state, "pt", "audit", "abc1234def", "2026-12-18", "beta", findings, imp._pairs("qa:F1=#41, x=y"))
-        self.assertEqual(state["features"]["pt"]["tickets"], [41])
+        imp.apply_record(state, "pt", "audit", "abc1234def", "2026-12-18", "beta", findings, {"qa:F1": 41}, parents=[40])
+        self.assertEqual(state["features"]["pt"]["tickets"], [40, 41])
         self.assertEqual(state["ledger"]["qa/pt/a"]["ticket"], 41)
         self.assertEqual(state["ledger"]["ux/pt/b"]["state"], "ghi nhận")
         feats = imp.group_features(AREAS)
         body = imp.render("o/r", state, feats, {"pt": "đang sửa"}, {41: {"state": "OPEN"}})
-        self.assertIn("| pt | 1 | đang sửa | 2026-12-18 @abc1234 | beta | #41 |", body)
+        self.assertIn("| pt | 1 | đang sửa | 2026-12-18 @abc1234 | beta | #40 · #41 |", body)
         self.assertEqual(imp.parse_state(body), state)
+        self.assertEqual(sorted(json.loads(imp.STATE.search(body).group(1))), ["features", "ledger"])
         imp.apply_record(state, "pt", "audit", "fff", "2026-12-19", None, [{"id": "qa:F1", "fp": "qa/pt/a", "sev": "cao"}], {})
         self.assertEqual(state["ledger"]["qa/pt/a"]["ticket"], 41)  # a re-audit keeps the ticket a fingerprint already has
 
@@ -185,16 +220,10 @@ class State(unittest.TestCase):
 COVER_RUN = ("## Bản đồ phủ\n\n| Vùng | admin | member | guest |\n|---|---|---|---|\n"
              "| mobile /pt/bookings | ✓ | ✗ qa:F1 | ⛔ |\n| mobile /pay/transfer | ✓ | · | · |\n| mobile / | · | · | · |\n\n"
              "## Xác minh sửa\n- #12 ✓\n- #13 ✗\n")
-LEGACY_BODY = ("Phạm vi: cả sản phẩm\n\n## Sức khoẻ\n\n| Ngày | @sha |\n|---|---|\n| 2026-11-01 | @aaaaaaa |\n\n"
-               "## Bản đồ phủ\n\n| Vùng | admin | member | Mức | Lần cuối |\n|---|---|---|---|---|\n"
-               "| mobile /pt/bookings | ✓ | ✗ #12 | Beta | @aaaaaaa 2026-11-01 |\n| mobile /auth | · | · | · | — |\n\n"
-               "## Sổ phát hiện\n\n| # | fp | sev | tiêu đề | ticket |\n|---|---|---|---|---|\n"
-               "| 1 | `qa/pt/booking-list` | cao | Lịch PT trống | #12 |\n| 2 | `ux/pay/copy` | thấp | Chữ | ghi nhận |\n"
-               "| 3 | `arch/auth/token` | vừa | Token | đã có #9 |\n\nagentflow-checklist\n")
 
 
 class Coverage(unittest.TestCase):
-    """The campaign issue is the audit's only state: the coverage map (area × role) of 3.14–3.21 checklists lives in it."""
+    """The campaign issue is the audit's only state: the coverage map (area × role) lives in it."""
 
     def test_run_merges_into_the_map_and_round_trips(self):
         state = imp.parse_state("")
@@ -227,50 +256,9 @@ class Coverage(unittest.TestCase):
         self.assertTrue(kept and len(kept) < 3000)
         self.assertEqual({r["date"] for r in kept.values()} & {"2026-01-01"}, set())  # the oldest went first
 
-    def test_legacy_checklist_issue_imports_ledger_and_map(self):
-        state = imp.parse_state("")
-        imp.apply_legacy(state, LEGACY_BODY)
-        self.assertEqual(state["ledger"]["qa/pt/booking-list"], {"sev": "cao", "feature": "", "ticket": 12, "state": "ticket"})
-        self.assertEqual(state["ledger"]["ux/pay/copy"]["state"], "ghi nhận")
-        self.assertEqual(state["ledger"]["arch/auth/token"]["ticket"], 9)
-        self.assertEqual(list(state["coverage"]), ["mobile /pt/bookings"])  # an untested row is not coverage
-        self.assertEqual(state["roles"], ["admin", "member"])
-        self.assertEqual(state["features"], {})  # old tickets stay out of the WIP count
-
-
-class Scope(unittest.TestCase):
-    CFG = imp.improve_cfg({})
-
-    def test_feature_and_focus(self):
-        feats, state = imp.group_features(AREAS), imp.parse_state("")
-        got = imp.chosen_action(feats, AREAS, state, self.CFG, feature="pt")
-        self.assertEqual((got["kind"], got["areas"]), ("audit", ["mobile /pt/bookings"]))
-        self.assertEqual(imp.chosen_action(feats, AREAS, state, self.CFG, feature="nope")["kind"], "error")
-        got = imp.chosen_action(feats, AREAS, state, self.CFG, focus="login")
-        self.assertEqual((got["kind"], got["features"]), ("focus", ["auth"]))
-        self.assertEqual(sorted(got["areas"]), ["API auth /login", "web /login"])
-        self.assertEqual(imp.chosen_action(feats, AREAS, state, self.CFG, focus="payment")["kind"], "audit")  # a feature's name
-        got = imp.chosen_action(feats, AREAS + [area("web /reports", surface="web", files=["web/src/reports/x.ts"])], state,
-                                self.CFG, focus="src/reports")
-        self.assertEqual(got["areas"], ["web /reports"])  # by file
-        self.assertEqual(imp.chosen_action(feats, AREAS, state, self.CFG, focus="zzz")["kind"], "error")
-
-    def test_focus_record_files_each_ticket_under_its_feature_and_keeps_the_audit(self):
-        state = imp.parse_state("")
-        feats = [f for f in imp.group_features(AREAS) if f["feature"] in ("auth", "pt")]
-        findings = [{"id": "qa:F1", "fp": "qa/pt/booking-list", "sev": "cao"}, {"id": "qa:F2", "fp": "qa/login/otp", "sev": "vừa"},
-                    {"id": "qa:F3", "fp": "qa/auth/dup", "sev": "vừa"}]
-        owners = {f["id"]: imp.owner_of(f["fp"], feats) for f in findings}
-        imp.apply_record(state, "auth,pt", "focus", "c" * 40, "2026-12-18", "beta", findings,
-                         {"qa:F1": 50, "qa:F2": 51}, {"qa:F3": 9}, owners)
-        self.assertEqual((state["features"]["pt"]["tickets"], state["features"]["auth"]["tickets"]), ([50], [51]))
-        self.assertNotIn("sha", state["features"]["pt"])  # some areas tested: the feature is not audited yet
-        self.assertEqual(state["ledger"]["qa/auth/dup"], {"sev": "vừa", "feature": "auth", "ticket": 9, "state": "ticket"})
-        self.assertNotIn(9, state["features"]["auth"]["tickets"])  # a duplicate of an open issue is not campaign work
-
 
 class WorkFiles(unittest.TestCase):
-    """plan.json + known.md: what the auditors read (3.14 `agentflow-audit plan`, now from the campaign issue)."""
+    """plan.json + known.md: what the auditors read, from the campaign issue."""
 
     def test_order_cells_and_known(self):
         state = imp.parse_state("")
@@ -309,19 +297,264 @@ class WorkFiles(unittest.TestCase):
                 os.environ["HOME"] = old
 
 
-class Schedule(unittest.TestCase):
-    def test_launchd_job_runs_one_fresh_session_a_tick(self):
-        a = SimpleNamespace(every=45, permission_mode="auto", max_budget_usd=None, plugin_dir=None)
-        job = imp.plist_for("Org/My.Repo", "/Users/x/my repo", a, "/tmp/log")
-        self.assertEqual(job["Label"], "com.agentflow.improve.org-my-repo")
-        self.assertEqual(job["StartInterval"], 45 * 60)
-        self.assertFalse(job["RunAtLoad"])
-        cmd = job["ProgramArguments"][2]
-        self.assertIn("cd '/Users/x/my repo' && exec claude -p '/agentflow:audit-improve tick' --permission-mode auto", cmd)
-        self.assertNotIn("--max-budget-usd", cmd)
-        plistlib.dumps(job)
-        a.max_budget_usd = 20.0
-        self.assertIn("--max-budget-usd 20.0", imp.tick_command("/r", a))
+QA = """# audit qa · o/r @abc1234 · 2026-12-19
+Phạm vi: pt
+
+## F1. Hiện buổi đã đặt trong Lịch PT
+- fp: qa/pt/booking-list
+- type: Bug
+- sev: cao
+- effort: S
+- platform: mobile
+- evidence: audit-pt-member-list.png
+
+### Tiêu chí nghiệm thu
+- [ ] Khi hội viên mở Lịch PT, thì buổi đã đặt hiện trong danh sách
+### Hành vi không đổi
+- Đặt lịch
+
+## F2. Giữ buổi đã chọn khi đặt lịch lỗi
+- fp: qa/pt/booking-lost
+- type: Bug
+- sev: vừa
+- effort: M
+- platform: mobile
+- evidence: audit-pt-member-error.png
+
+### Tiêu chí nghiệm thu
+- [ ] Khi đặt lịch lỗi, thì buổi đã chọn vẫn được chọn
+### Hành vi không đổi
+- Đặt lịch thành công
+
+## F3. Đưa flow Lịch PT vào regression
+- fp: qa/pt/flow
+- type: Task
+- sev: vừa
+- effort: S
+- evidence: _audit/pt.yaml pass
+
+### Tiêu chí nghiệm thu
+- [ ] Khi chạy flow Lịch PT trên staging, thì flow pass 3 lần
+### Hành vi không đổi
+- Flow khác
+"""
+TICKETS = """# tickets · pt · o/r @abc1234
+
+## T1. Cho hội viên thấy và giữ lịch PT đã đặt
+- type: Bug
+
+### Vấn đề và mục tiêu
+Hội viên không thấy buổi đã đặt (audit-pt-member-list.png) và mất buổi đã chọn khi đặt lỗi. Mục tiêu: lịch đúng sau mỗi lần đặt.
+
+## T1.1. Hiện buổi đã đặt trong Lịch PT
+- findings: qa:F1
+
+## T1.2. Giữ buổi đã chọn khi đặt lịch lỗi
+- findings: qa:F2
+
+## Không lên ticket
+- qa:F3 — đã có #9
+"""
+FIELDS = {"Status": ["Backlog", "Ready"], "Priority": ["P0", "P1", "P2"], "Size": ["XS", "S", "M", "L", "XL"]}
+
+
+class FakeGitHub:
+    """agentflow-board's client: issues numbered from 100, every write kept."""
+
+    def __init__(self, fail_at=None):
+        self.calls, self.n, self.fail_at, self.writes = [], 99, fail_at, 0
+        self.proj = {"id": "P", "fields": {"nodes": [
+            {"id": "F_" + name, "name": name, "options": [{"id": "%s_%s" % (name, o), "name": o} for o in opts]}
+            for name, opts in FIELDS.items()]}}
+
+    def __getattr__(self, name):
+        return getattr(bd, name)  # ac-lint, field, _kind: the real ones
+
+    def get_project(self, url):
+        return self.proj
+
+    def http(self, method, path, body=None):
+        self.calls.append((method, path, body))
+        self.writes += 1
+        if self.writes == self.fail_at:
+            raise RuntimeError("HTTP 502 %s %s" % (method, path))
+        if method == "POST" and path.endswith("/issues"):
+            self.n += 1
+            return {"number": self.n, "id": 9000 + self.n, "node_id": "I_%d" % self.n}
+        return {}
+
+    def gql(self, query, **kw):
+        self.calls.append(("GQL", re.search(r"\{\s*(\w+)\(", query).group(1), kw))
+        return {"addProjectV2ItemById": {"item": {"id": "item_%s" % kw.get("c")}}}
+
+
+CFG_FILE = {"board": {"url": "https://github.com/orgs/o/projects/1", "status": {"backlog": "Backlog"},
+                      "fields": {"priority": "Priority", "size": "Size"}},
+            "labels": {"platform": {"mobile": "platform:mobile", "web": "platform:web"}},
+            "classify": "label", "types": {"Feature": "feat", "Improvement": "improve", "Bug": "fix", "Task": "chore"}}
+
+
+class Filing(unittest.TestCase):
+    """A feature's tickets: the editor's groups as parent + sub-issues under the campaign, on the board at Backlog."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = self.tmp.name
+        os.makedirs(os.path.join(self.dir, "findings"))
+        with open(os.path.join(self.dir, "findings", "qa.md"), "w", encoding="utf-8") as fh:
+            fh.write(QA)
+        with open(os.path.join(self.dir, "tickets.md"), "w", encoding="utf-8") as fh:
+            fh.write(TICKETS)
+
+    def plan(self):
+        return audit.plan_tickets(self.dir, CFG_FILE)
+
+    def test_editor_groups_become_parent_and_subs(self):
+        plan = self.plan()
+        self.assertEqual(plan["errors"], [])
+        self.assertEqual(plan["skipped"], [{"id": "qa:F3", "why": "đã có #9", "dupe": 9}])
+        gh = FakeGitHub()
+        by_finding, parents, made, error = imp.file_tickets(imp.Filer(gh, CFG_FILE, "o/r"), 3, plan["tickets"], "abc1234def")
+        self.assertIsNone(error)
+        self.assertEqual((by_finding, parents, made), ({"qa:F1": 101, "qa:F2": 102}, [100], [{"issue": 100, "subs": [101, 102]}]))
+        posts = [c for c in gh.calls if c[0] == "POST" and c[1] == "/repos/o/r/issues"]
+        parent, sub = posts[0][2], posts[1][2]
+        self.assertEqual((parent["title"], parent["labels"]), ("Cho hội viên thấy và giữ lịch PT đã đặt", ["platform:mobile", "Bug"]))
+        self.assertTrue(parent["body"].endswith("Nguồn: agentflow-improve · nhóm · cao · M · @abc1234"))
+        self.assertIn("Khi hội viên mở Lịch PT", sub["body"])
+        self.assertTrue(sub["body"].endswith("Nguồn: agentflow-improve · qa/pt/booking-list · cao · S · @abc1234"))
+        links = [(c[1], c[2]["sub_issue_id"]) for c in gh.calls if c[1].endswith("/sub_issues")]
+        self.assertEqual(links, [("/repos/o/r/issues/3/sub_issues", 9100), ("/repos/o/r/issues/100/sub_issues", 9101),
+                                 ("/repos/o/r/issues/100/sub_issues", 9102)])
+        patch = next(c for c in gh.calls if c[0] == "PATCH")
+        self.assertIn("### Việc con (một PR)\n- #101 Hiện buổi đã đặt trong Lịch PT\n- #102 Giữ buổi", patch[2]["body"])
+        sets = [c[2]["o"] for c in gh.calls if c[0] == "GQL" and c[1] == "updateProjectV2ItemFieldValue"]
+        self.assertEqual(sets[:3], ["Status_Backlog", "Priority_P0", "Size_M"])  # parent: cao, S + M = 3 points
+        self.assertEqual(sets[3:6], ["Status_Backlog", "Priority_P0", "Size_S"])
+        self.assertEqual(sets[6:9], ["Status_Backlog", "Priority_P1", "Size_M"])
+
+    def test_issue_type_and_a_size_never_the_last_option(self):
+        cfg = dict(CFG_FILE, classify="issue-type")
+        gh = FakeGitHub()
+        gh.proj["fields"]["nodes"][2]["options"] = [{"id": "Size_S", "name": "S"}, {"id": "Size_M", "name": "M"}, {"id": "Size_L", "name": "L"}]
+        ticket = dict(standalone_of(self.plan(), "qa:F2"), effort="L")
+        imp.file_tickets(imp.Filer(gh, cfg, "o/r"), 3, [ticket], "abc")
+        post = next(c for c in gh.calls if c[0] == "POST" and c[1] == "/repos/o/r/issues")
+        self.assertEqual((post[2]["type"], post[2]["labels"]), ("Bug", ["platform:mobile"]))
+        sizes = [c[2]["o"] for c in gh.calls if c[0] == "GQL" and c[2].get("f") == "F_Size"]
+        self.assertEqual(sizes, ["Size_M"])  # L is this board's last option: "split first"
+
+    def test_a_failed_write_stops_and_says_what_was_created(self):
+        gh = FakeGitHub(fail_at=4)  # parent, its link to the campaign, the first sub, then its link fails
+        filer = imp.Filer(gh, CFG_FILE, "o/r")
+        by_finding, parents, made, error = imp.file_tickets(filer, 3, self.plan()["tickets"], "abc")
+        self.assertIn("HTTP 502", error)
+        self.assertEqual((parents, made, filer.created), ([100], [{"issue": 100, "subs": []}], [100, 101]))
+        self.assertEqual(by_finding, {})
+
+    def test_without_the_editor_each_high_or_medium_finding_is_its_own_ticket(self):
+        os.remove(os.path.join(self.dir, "tickets.md"))
+        plan = self.plan()
+        self.assertTrue(plan["errors"])
+        tickets = imp.standalone(plan["findings"])
+        self.assertEqual([t["ids"] for t in tickets], [["qa:F1"], ["qa:F3"], ["qa:F2"]])  # ranked: sev, then cheaper first
+        self.assertTrue(all(not t["subs"] for t in tickets))
+
+    def test_record_files_subs_and_parents_under_the_feature(self):
+        state = imp.parse_state("")
+        plan = self.plan()
+        imp.apply_record(state, "pt", "audit", "c" * 40, "2026-12-19", None, plan["findings"], {"qa:F1": 101, "qa:F2": 102},
+                         {"qa:F3": 9}, [100])
+        self.assertEqual(state["features"]["pt"]["tickets"], [100, 101, 102])
+        self.assertEqual(state["ledger"]["qa/pt/flow"], {"sev": "vừa", "feature": "pt", "ticket": 9, "state": "ticket"})
+        self.assertNotIn(9, state["features"]["pt"]["tickets"])  # a duplicate of an open issue is not campaign work
+
+
+class FakeRepo(FakeGitHub):
+    """FakeGitHub that also keeps the campaign issue and answers ticket_nodes."""
+
+    def __init__(self):
+        super().__init__()
+        self.campaign = None
+
+    def http(self, method, path, body=None):
+        if method == "GET" and "labels=audit-improve" in path:
+            return [self.campaign] if self.campaign else []
+        res = super().http(method, path, body)
+        if method == "POST" and path.endswith("/issues") and "audit-improve" in (body or {}).get("labels", []):
+            self.campaign = dict(res, body=body["body"], labels=[{"name": "audit-improve"}])
+        if method == "PATCH" and self.campaign and path.endswith("/issues/%d" % self.campaign["number"]):
+            self.campaign["body"] = body["body"]
+        return res
+
+    def gql(self, query, **kw):
+        if "repository(" in query:
+            empty = {"nodes": []}
+            return {"repository": {"i%s" % n: {"state": "OPEN", "closedAt": None, "title": "t", "body": "", "labels": empty,
+                                               "issueType": None, "projectItems": empty, "parent": None, "subIssues": empty}
+                                   for n in re.findall(r"i(\d+): issue", query)}}
+        return super().gql(query, **kw)
+
+
+class Run(unittest.TestCase):
+    """next → the agents' files → file → next: one feature end to end on a fake GitHub."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.gh = FakeRepo()
+        board, config = imp.board, imp.config
+        imp.board, imp.config = (lambda: self.gh), (lambda: (CFG_FILE, ROOT))
+        self.addCleanup(setattr, imp, "board", board)
+        self.addCleanup(setattr, imp, "config", config)
+        self.map = os.path.join(self.tmp.name, "map.json")
+        with open(self.map, "w", encoding="utf-8") as fh:
+            json.dump({"areas": AREAS, "roles": [{"role": "member"}], "missing_accounts": []}, fh)
+        self.out = os.path.join(self.tmp.name, "run")
+
+    def call(self, *argv):
+        buf = io.StringIO()
+        with redirect_stdout(buf), self.assertRaises(SystemExit) as cm:
+            imp.main(list(argv))
+        return cm.exception.code, json.loads(buf.getvalue().strip().splitlines()[-1])
+
+    def next(self):
+        return self.call("next", "o/r", "--map", self.map, "--out", self.out, "--sha", "abc1234def", "--feature", "pt",
+                         "--base", "HEAD")
+
+    def test_one_feature_end_to_end(self):
+        code, res = self.next()
+        self.assertEqual((code, res["created"], res["campaign"], res["queue"]), (0, True, 100, ["audit pt"]))
+        d = res["action"]["dir"]
+        self.assertEqual((res["action"]["max"], res["action"]["area_count"]), (8, 1))
+        self.assertEqual(sorted(os.listdir(d)), ["action.json", "evidence", "findings", "known.md", "plan.json"])
+        for name, text in (("findings/qa.md", QA), ("tickets.md", TICKETS),
+                           ("coverage.md", "## Bản đồ phủ\n\n| Vùng | member |\n|---|---|\n| mobile /pt/bookings | ✗ qa:F1 |\n")):
+            with open(os.path.join(d, name), "w", encoding="utf-8") as fh:
+                fh.write(text)
+        code, res = self.call("file", "o/r", "--dir", d)
+        self.assertEqual(code, 0, res)
+        self.assertEqual((res["tickets"], res["dupes"], res["fallback"], res["status"]), (["#101 (#102 #103)"], ["#9"], None, "đang sửa"))
+        self.assertEqual((res["high"], res["noted"], res["covered"]), (1, 0, [0, 1, 12]))
+        body = self.gh.campaign["body"]
+        self.assertIn("| mobile /pt/bookings | ✗ #102 |", body)
+        self.assertIn("#101 · #102 · #103", body)
+        self.assertEqual(self.next()[1]["action"], {"kind": "done", "why": "xong `pt`"})
+
+    def test_a_verify_without_qa_records_nothing(self):
+        d = self.next()[1]["action"]["dir"]
+        with open(os.path.join(d, "action.json"), encoding="utf-8") as fh:
+            act = json.load(fh)
+        with open(os.path.join(d, "action.json"), "w", encoding="utf-8") as fh:
+            json.dump(dict(act, kind="verify"), fh)
+        code, res = self.call("file", "o/r", "--dir", d)
+        self.assertEqual((code, res["recorded"]), (0, False))
+        self.assertEqual([c for c in self.gh.calls if c[0] == "PATCH"], [])
+
+
+def standalone_of(plan, fid):
+    return next(t for t in imp.standalone(plan["findings"]) if t["ids"] == [fid])
 
 
 class Config(unittest.TestCase):

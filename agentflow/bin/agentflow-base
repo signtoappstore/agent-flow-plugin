@@ -184,7 +184,7 @@ def recorded_branch(path):
         with open(branch_file(path) or "", encoding="utf-8") as fh:
             return fh.read().strip() or None
     except OSError:
-        return out(path, "symbolic-ref", "--short", "-q", "HEAD")  # made by the DEV of 3.7 and before: on a local branch
+        return None
 
 
 def unpushed(path):
@@ -195,8 +195,6 @@ def unpushed(path):
 def refresh(path, branch, remote, start):
     """Bring an existing worktree to `branch` without losing what it holds. → sync value."""
     old = recorded_branch(path)
-    if out(path, "symbolic-ref", "-q", "HEAD"):  # worktree of the DEV of 3.7 and before, on a local branch: detach, keep HEAD + edits
-        git(path, "checkout", "-q", "--detach")
     dirty = bool(out(path, "status", "--porcelain"))
     if old and old != branch:
         if dirty or unpushed(path):

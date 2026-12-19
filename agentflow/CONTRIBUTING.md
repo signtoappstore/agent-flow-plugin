@@ -25,7 +25,7 @@ Repo không dùng CI: chạy tầng không tốn token trên máy trước khi p
 
 ## Quy ước
 
-Một chỗ cho người và Claude: [`CLAUDE.md`](../CLAUDE.md) ở root repo (Claude Code tự nạp) — prompt runtime và trần ký tự, model/effort, script stdlib, file sinh ra trên máy, tài liệu ba file, version và schema change.
+Một chỗ cho người và Claude: [`CLAUDE.md`](../CLAUDE.md) ở root repo (Claude Code tự nạp) — prompt runtime và trần ký tự, model/effort, script stdlib, file sinh ra trên máy, tài liệu ba file, version và schema change, không lưu quá trình thay đổi.
 
 ## Phân phối cho team
 

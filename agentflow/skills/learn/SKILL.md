@@ -53,13 +53,12 @@ Gộp entry cùng gốc thành **≤ 5 bài học**, mỗi bài một dòng: `ag
 | Soát của `/audit-improve` | `agents/audit.md`, `references/audit-*.md` |
 | Lệnh nguy hiểm lọt qua / chặn nhầm | `scripts/guard.py`, `scripts/shellparse.py` |
 | Setup / chẩn đoán board | `bin/agentflow-board`, `skills/init/…` |
-| Vì sao thiết kế như vậy | `DESIGN-NOTES.md` |
 
 ## 5. Soạn diff — ngân sách token là luật
 
 - Đọc file đích trước. Sửa **ít nhất có thể**: một dòng, một mục list, một câu. Đã có ý tương tự → làm rõ câu đó, không thêm câu mới.
 - Mỗi dòng thêm vào `agents/*`, `references/*`, `skills/*` bị trả giá ở **mọi** lần chạy. Trần theo **ký tự** nằm ở `tests/test_contract.py` (`BUDGETS`), không theo dòng vì một dòng có thể dài vài trăm ký tự. Vượt → phải gộp/xoá câu khác trong cùng lượt, không nâng trần.
-- Dòng chỉ giải thích *vì sao* → `DESIGN-NOTES.md`; file runtime chỉ giữ mệnh lệnh.
+- Chỉ ghi trạng thái hiện tại: không lý do, version, lịch sử (lý do vào commit); sửa câu cũ tại chỗ, bỏ đường cho bản cũ.
 - Một fact một chỗ: `grep -rn` trước khi thêm.
 
 Trình **một lần**: danh sách bài học → file → diff → mức bump (`patch` mặc định; thêm năng lực → `minor`). Chờ duyệt. Chưa duyệt chưa ghi gì.

@@ -1,11 +1,9 @@
 ---
 name: sa
-description: "AgentFlow SA (solution architect, không sửa code): MODE=design viết hợp đồng bàn giao (giải pháp, rủi ro, test case, vòng đời, bất biến) cho ticket Ready; MODE=assist gỡ khi DEV kẹt. Chỉ /agentflow:do spawn."
+description: "AgentFlow SA (expert solution architect): MODE=design viết hợp đồng bàn giao (giải pháp, rủi ro, test case, vòng đời, bất biến) cho ticket Ready; MODE=assist gỡ khi DEV kẹt. Chỉ /agentflow:do spawn."
 model: opus
 effort: xhigh
 color: orange
-maxTurns: 100
-autoCompactWindow: 300000
 tools: Read, Bash, Grep, Glob, ToolSearch, Skill, WebFetch, WebSearch, mcp__plugin_agentflow_github__*, mcp__plugin_agentflow_figma__*
 ---
 

@@ -21,11 +21,18 @@ HOME_SECRETS = (".ssh/", ".aws/credentials", ".config/gh/hosts.yml", ".claude/.c
 
 STAGES = ["backlog", "ready", "in_progress", "in_review", "in_qc", "ready_to_merge", "done"]
 LABEL_KEYS = ["agent", "blocked", "needs_info", "changes_requested", "qc_failed", "qc_manual"]
-PLATFORM_KEY = "platform"  # labels.platform: platform name → label, optional (3.7 replaced the board field Platform)
+PLATFORM_KEY = "platform"  # labels.platform: platform name → label, optional
 WORKFLOW_FILE = re.compile(r"^[\w.-]+\.ya?ml$")
 INPUT_NAME = re.compile(r"^[A-Za-z_][\w-]*$")
 TOP_KEYS = {"schema", "lang", "board", "classify", "types", "labels", "git", "surfaces", "e2e_map", "forbidden", "design", "staging",
             "clarify", "audit", "improve", "people", "run", "notify"}
+# What the plugin reads under each section: anything else is named in validate_config, so a repo drops what no longer
+# does anything instead of believing it still does.
+SECTION_KEYS = {"board": {"url", "status", "fields"}, "git": {"base", "protected", "branch", "commit", "link"},
+                "design": {"figma", "repo"}, "staging": {"branch", "url", "notes", "workflows", "ops"},
+                "run": {"max_qc_rounds", "max_test_rounds", "max_regression", "context_budget"}, "notify": {"telegram", "events"}}
+SURFACE_KEYS = {"path", "platform", "check", "test", "e2e", "e2e_dir", "install"}
+WORKFLOW_KEYS = {"file", "inputs"}
 CLARIFY_GATES = ("task", "implement")
 CLARIFY_MODES = ("ask", "auto")
 NOTIFY_EVENTS = {"blocked", "needs_info", "qc_manual", "ready_to_merge"}
@@ -475,9 +482,6 @@ def _check_platform(cfg, fail, warn):
         return
     if not labels:
         warn("labels.platform chưa khai — ticket không ghi được nền tảng (mobile/web/backend); /agentflow:init thêm")
-    if "platform" in ((cfg.get("board") or {}).get("fields") or {}):
-        warn("board.fields.platform không còn dùng (3.7: nền tảng là label labels.platform) — chuyển dữ liệu: "
-             "agentflow-board platform-migrate, rồi xoá key")
     keys = {str(k).lower() for k in labels or {}}
     for key, surface in (cfg.get("surfaces") or {}).items():
         platform = isinstance(surface, dict) and surface.get("platform")
@@ -486,13 +490,7 @@ def _check_platform(cfg, fail, warn):
 
 
 def _check_workflows(cfg, fail, warn):
-    staging = cfg.get("staging") or {}
-    for key, why in (("skip_ci", "plugin tự gắn [skip ci] khi có staging.workflows"), ("timeout_min", "DEV chờ tới khi run kết thúc"),
-                     ("build", "app cho QC do agent phát, comment [AF:SYS] qc-build nêu run"),
-                     ("skip_checks", "DEV không chờ bản build QC agent phát, tự nhận ra")):
-        if key in staging:
-            warn("staging.%s không còn cần (%s) — xoá được" % (key, why))
-    items = staging.get("workflows")
+    items = (cfg.get("staging") or {}).get("workflows")
     if items is None:
         return
     if not isinstance(items, list):
@@ -510,9 +508,8 @@ def _check_workflows(cfg, fail, warn):
         seen.add(file)
         if not isinstance(item, dict):
             continue
-        old = sorted(k for k in ("when", "platform", "toggles", "wipe") if k in item)
-        if old:
-            warn("%s: %s không còn dùng — agent đọc ô (input boolean) của workflow; ghi gọn `- %s`" % (name, ", ".join(old), file))
+        for key in sorted(set(item) - WORKFLOW_KEYS):
+            warn("key lạ `%s.%s` — plugin không đọc" % (name, key))
         inputs = item.get("inputs")
         if inputs is not None and (not isinstance(inputs, dict) or any(isinstance(v, (dict, list)) for v in inputs.values())):
             fail("%s.inputs phải là map tên → giá trị đơn (input không phải boolean), vd {env: staging}" % name)
@@ -536,6 +533,13 @@ def validate_config(cfg):
     for key in cfg:
         if key not in TOP_KEYS:
             warn("key lạ `%s` — plugin không đọc" % key)
+    for section, known in SECTION_KEYS.items():
+        part = cfg.get(section)
+        for key in sorted(set(part) - known) if isinstance(part, dict) else ():
+            warn("key lạ `%s.%s` — plugin không đọc" % (section, key))
+    for name, surface in (cfg.get("surfaces") or {}).items() if isinstance(cfg.get("surfaces"), dict) else ():
+        for key in sorted(set(surface) - SURFACE_KEYS) if isinstance(surface, dict) else ():
+            warn("key lạ `surfaces.%s.%s` — plugin không đọc" % (name, key))
     board = cfg.get("board") or {}
     status = board.get("status") or {}
     names = [status.get(s) for s in STAGES]
@@ -572,8 +576,6 @@ def validate_config(cfg):
             fail("surfaces.%s.e2e_dir phải là thư mục con của surface, không `.`, `..`, thư mục CI/config như `.github` (đang là %r)" % (key, e2e_dir))
         elif surface.get("e2e") and not e2e_dir:
             warn("surfaces.%s có e2e mà thiếu e2e_dir — test tự động không commit được vào PR" % key)
-        if "e2e_ci" in surface:
-            warn("surfaces.%s.e2e_ci không còn dùng (3.0: DEV tự chạy flow trên staging) — xoá được" % key)
         if not isinstance(surface.get("install") or "", str):
             fail("surfaces.%s.install phải là một lệnh (chuỗi)" % key)
     e2e_map = cfg.get("e2e_map")
@@ -586,9 +588,6 @@ def validate_config(cfg):
     budget = (cfg.get("run") or {}).get("context_budget")
     if budget is not None and (isinstance(budget, bool) or not isinstance(budget, int) or (budget and budget < 50000)):
         fail("run.context_budget phải là số token ≥ 50000, hoặc 0 để tắt (đang là %r)" % (budget,))
-    skip = (cfg.get("staging") or {}).get("skip_checks")
-    if skip is not None and not all(isinstance(x, str) and x for x in as_list(skip)):
-        fail("staging.skip_checks phải là danh sách tên check (glob), vd [\"distribute-mobile*\"]")
     ops = (cfg.get("staging") or {}).get("ops")
     if ops is not None and (not isinstance(ops, dict) or not all(
             OPS_NAME.match(str(k)) and isinstance(v, str) for k, v in ops.items())):
@@ -597,13 +596,6 @@ def validate_config(cfg):
     _check_clarify(cfg.get("clarify"), fail, warn)
     _check_audit(cfg.get("audit"), fail, warn)
     _check_improve(cfg.get("improve"), fail, warn)
-    if "models" in (cfg.get("run") or {}):
-        warn("run.models không còn đọc (3.21: model + effort theo plugin, nâng plugin là đồng bộ) — xoá được")
-    if "max_review_rounds" in (cfg.get("run") or {}):
-        warn("run.max_review_rounds không còn đọc (3.26: bỏ hẳn SA review code của ticket trước 3.24) — xoá được")
-    for key in ("parallel", "max_tasks"):
-        if key in (cfg.get("run") or {}):
-            warn("run.%s không còn đọc (3.25: loop agentflow-autorun làm tuần tự, mỗi ticket một session) — xoá được" % key)
     for event in as_list((cfg.get("notify") or {}).get("events")):
         if event not in NOTIFY_EVENTS:
             fail("notify.events có %r — chỉ nhận: %s" % (event, ", ".join(sorted(NOTIFY_EVENTS))))

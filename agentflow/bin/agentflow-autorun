@@ -5,7 +5,7 @@ Code reads the board, ranks the work with the table `agentflow-board next` runs 
 Ready by Priority), and opens a fresh `claude -p "/agentflow:do #<n> --tick"` for the first ticket only: one session holds
 one ticket, so no context carries over from ticket to ticket, and a board with nothing to do costs no token. Board moves
 that only write (PR merged → done, PR closed → stuck, QC passed → qc-manual-pass, an awaited issue closed → unblock, green
-flows → finalize, a ticket designed before 3.24 → stuck) run here in code, with no session. While a ticket's staging flows
+flows → finalize, In Review off the verify/final step → stuck) run here in code, with no session. While a ticket's staging flows
 run, the next ticket gets its session; the flows are awaited here, never by a session. State stays where it is (GitHub,
 the runner's files); this script keeps its log and which tickets wait for a retry.
 
@@ -439,8 +439,6 @@ def tick(a, cfg, root):
 
 def locked_tick(a, cfg, root, f):
     mem = memo(f)
-    for key in ("stuck_fp", "retry_after"):  # 3.20–3.24 parked the whole board
-        mem.pop(key, None)
     held = {k: v for k, v in (mem.get("held") or {}).items() if float(v.get("until") or 0) > time.time()}
     sessions, flow_deadline = 0, time.time() + a.wait_flows * 60
     tried, by_session = {}, set()  # code moves made this tick (issue, act) → fingerprint · tickets a code move left to a session
@@ -666,7 +664,6 @@ def tick_flags(s):
     s.add_argument("--permission-mode", default="auto")
     s.add_argument("--max-budget-usd", type=float)
     s.add_argument("--plugin-dir")
-    s.add_argument("--run-args", default="", help=argparse.SUPPRESS)  # 3.20–3.24 lịch cũ còn truyền: bỏ qua
     s.add_argument("--dry-run", action="store_true")
 
 

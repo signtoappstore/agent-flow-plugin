@@ -40,7 +40,7 @@ Loop: <log cuối · chờ thử lại #… | chưa cài: `! agentflow-autorun s
 - Status `(trống)` → card chưa vào luồng.
 - Ticket **không** mang `labels.agent` ở `in_progress`…`in_qc` → người làm tay hay thiếu label, agent bỏ qua; muốn agent tiếp quản: `/agentflow:do #n`.
 - Ticket mang `labels.agent` ở `in_progress` không có rework label → DEV run trước có thể đã chết; loop hay `/agentflow:do #n` resume.
-- Ticket mang `labels.agent` ở `in_qc` không có `labels.qc_manual` → luồng cũ, loop bỏ qua: kéo về Ready hoặc đóng.
+- Ticket mang `labels.agent` ở `in_qc` không có `labels.qc_manual` → loop bỏ qua: kéo về Ready hoặc đóng.
 - `.claude/worktrees/af-<n>` của issue đã đóng → loop dọn cuối nhịp, hoặc `agentflow-base clean --issue <n>`.
 
 Sạch → `✓ không có bất thường`.

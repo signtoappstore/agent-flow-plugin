@@ -7,11 +7,11 @@ and the re-run cap; never by the SA), no force-push or remote
 branch delete, no repo or package delete (the token has full scope), no push to protected branches (the staging
 branch is not one; force-push stays blocked there too), no direct file write to staging via MCP, no edit/read/print
 of forbidden (secret) paths, no secret value in a tool call.
-Role rules apply inside an agentflow subagent, read from `agent_type` of the hook payload: SA reads and reviews, changes
+Role rules apply inside an agentflow subagent, read from `agent_type` of the hook payload: SA reads and designs, changes
 no file and pushes nothing; DEV writes only in its worktrees `af-<n>`, `af-<n>-fix` and `af-<n>-staging`, pushes
 staging only from that staging worktree and nothing else from it, never merges staging into its branch, never undrafts.
 Audit (/agentflow:audit-improve) reads like the SA, writes scratch only in its worktree `af-audit` or outside the repo, and
-changes nothing on GitHub: the command files the tickets (after the person picks them, or by `clarify.task: auto`).
+changes nothing on GitHub: the command files the tickets its editor grouped (`agentflow-improve file`).
 
 Active only for paths inside a repo that has agentflow.yaml at its root. Commands are parsed, wrappers and nested
 scripts unwrapped; what cannot be read statically (a script written and run later, `make deploy`, decoded payloads)
@@ -159,7 +159,7 @@ AUDIT_BOARD_READ = {"whoami", "inspect", "items", "milestones", "metrics", "chec
 AUDIT_GH_READ = {"list", "view", "status", "diff", "checks"}
 
 
-# SA and DEV prompts are split by MODE (agents/<x>.md + references/<x>-<mode>.md, 3.23): a spawn writes nothing that lasts
+# SA and DEV prompts are split by MODE (agents/<x>.md + references/<x>-<mode>.md): a spawn writes nothing that lasts
 # (issue/PR write, board transition, commit) before it has read its MODE's procedure; a DEV commit also needs dev-code.md
 # and engineering.md (verify reads them only to fix). From the spawn's own transcript; cannot tell → let it through.
 PROCEDURE = {"sa": {"design": "sa-design.md", "assist": "sa-assist.md"},
@@ -694,7 +694,7 @@ def check_gh(args, session, scope, cmd):
         block("%s chỉ đọc — không đổi head của PR." % ROLE_NAME[session.role])
     if session.role == "audit" and head[:1] not in (["api"], ["search"]) and head != ["auth", "status"] and head[1:2] and head[1] not in AUDIT_GH_READ:
         block("Audit chỉ đọc GitHub (`gh … list|view|status|diff|checks`, `gh search`, `gh api` GET) — ticket do /agentflow:audit-improve tạo.")
-    if head == ["pr", "ready"] and session.role in ("dev", "sa") and "--undo" not in args:  # 3.26: SA reviews no code, undrafts nothing
+    if head == ["pr", "ready"] and session.role in ("dev", "sa") and "--undo" not in args:  # code undrafts (`agentflow-board finalize`)
         block(MSG_UNDRAFT)
     if head == ["pr", "create"] and session.role == "dev" and "--draft" not in args and "-d" not in args:
         block(MSG_DRAFT)
@@ -1000,9 +1000,8 @@ def check_base_tool(args, session):
 def check_improve_tool(args, session):
     sub = next((a for a in args if not a.startswith("-")), "")
     if session.role and sub != "features":
-        block("issue chiến dịch do /agentflow:audit-improve (orchestrator) ghi — subagent chỉ đọc `agentflow-improve features`.")
-    if sub == "schedule" and "install" in args:
-        block("lịch launchd do người tự cài: gõ `! agentflow-improve schedule install --every <phút>` trong prompt.")
+        block("ticket và issue chiến dịch do /agentflow:audit-improve (orchestrator) ghi bằng `agentflow-improve file` — subagent "
+              "chỉ đọc `agentflow-improve features`.")
 
 
 def check_board_tool(args, session):
@@ -1011,8 +1010,6 @@ def check_board_tool(args, session):
         block("%s chỉ đọc — DEV chạy workflow và lệnh ops trên staging." % ROLE_NAME[session.role])
     if session.role == "audit" and sub and sub not in AUDIT_BOARD_READ:
         block("Audit chỉ đọc board (`agentflow-board %s`)." % "|".join(sorted(AUDIT_BOARD_READ)))
-    if sub == "platform-migrate" and session.role:
-        block("subagent không chuyển dữ liệu board — `/agentflow:init` làm, người duyệt.")
     if sub == "sys" and session.role:
         block("SYS transition do orchestrator chạy (`agentflow-board sys`) — agent ghi bằng `transition`.")
     if sub == "next" and session.role:
@@ -1327,7 +1324,7 @@ def check_write(path, ti, session, tool):
 
 SPAWN_TOOLS = ("Agent", "Task")
 # A turn that opens AgentFlow: a command typed (`/agentflow:do #12`), or the prompt of a headless session
-# (`claude -p "/agentflow:do #12 --tick"`, what agentflow-autorun opens). /loop never does (3.25): one session would hold
+# (`claude -p "/agentflow:do #12 --tick"`, what agentflow-autorun opens). /loop never does: one session would hold
 # every round, and agentflow-autorun is the loop — the prompt a /loop firing hands back stays closed too.
 FLOW_COMMAND = re.compile(r"<command-name>/agentflow:[\w-]+</command-name>")
 FLOW_PROMPT = re.compile(r"\A\s*/agentflow:[\w-]+")

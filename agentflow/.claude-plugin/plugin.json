@@ -1,7 +1,7 @@
 {
   "name": "agentflow",
-  "version": "3.26.0",
-  "description": "Team agent PO · SA · DEV (kiêm automation test trên staging) chạy ticket trên GitHub Projects board tới cổng của người (chốt việc, QC tay, merge); /agentflow:audit-improve kiểm thử theo role cùng hội đồng UX, sản phẩm, kiến trúc qua từng tính năng, lên ticket cải tiến có bằng chứng và xác minh lại. Một loop agentflow-autorun: lần lượt từng ticket, mỗi ticket một session mới; code từ origin trong worktree riêng, tối ưu token, tự học.",
+  "version": "3.28.0",
+  "description": "Team agent PO · SA · DEV (kiêm automation test trên staging) chạy ticket trên GitHub Projects board tới cổng của người (chốt việc, QC tay, merge); /agentflow:audit-improve kiểm thử theo role cùng hội đồng UX, sản phẩm, kiến trúc qua từng tính năng, gom phát hiện có bằng chứng thành ticket cha + sub-issue và xác minh lại. Một loop agentflow-autorun: lần lượt từng ticket, mỗi ticket một session mới; code từ origin trong worktree riêng, tối ưu token, tự học.",
   "author": {
     "name": "Wem",
     "email": "huynh.developer@gmail.com"

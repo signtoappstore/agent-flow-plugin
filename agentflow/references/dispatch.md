@@ -16,7 +16,7 @@ Exit ≠ 0 ⇒ journal `tool_error` (protocol §10, `--role run`), báo stderr, 
 
 Đọc khối `RESULT` (bỏ qua narrative):
 
-1. Không có `RESULT`: agent còn chạy nền ⇒ chờ thông báo xong. Đã dừng hẳn (`maxTurns`, chết giữa chừng) ⇒ `SendMessage` (ToolSearch) cho chính agent đó **một lần**: "làm nốt, kết thúc bằng khối RESULT" (tính một spawn). Vẫn không có ⇒ `agentflow-board sys . --issue <n> stuck --note "<agent> dừng không có RESULT, ticket ở <stage>"`, journal `tool_error`, dừng.
+1. Không có `RESULT`: agent còn chạy nền ⇒ chờ thông báo xong. Đã dừng hẳn (chết giữa chừng) ⇒ `SendMessage` (ToolSearch) cho chính agent đó **một lần**: "làm nốt, kết thúc bằng khối RESULT" (tính một spawn). Vẫn không có ⇒ `agentflow-board sys . --issue <n> stuck --note "<agent> dừng không có RESULT, ticket ở <stage>"`, journal `tool_error`, dừng.
 2. `ok` · `continue` · `assist` → `next --prev <key>`. Ticket không đổi sau lượt đó ⇒ `next` tự ghi *stuck* và trả `stop`.
 3. `deploying` → như `wait`.
 4. `decide` → `--tick`: dừng (người chọn trên GitHub). Không `--tick`: cổng trong terminal theo `${CLAUDE_PLUGIN_ROOT}/references/clarify.md` §Điều phối, rồi `next`.

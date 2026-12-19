@@ -107,7 +107,6 @@ class Validate(unittest.TestCase):
             (lambda c: c["run"].update(max_test_rounds=0), "run.max_test_rounds"),
             (lambda c: c["run"].update(context_budget=20000), "run.context_budget"),
             (lambda c: c["run"].update(context_budget="180k"), "run.context_budget"),
-            (lambda c: c["staging"].update(skip_checks=[""]), "staging.skip_checks"),
             (lambda c: c["staging"].update(ops=["curl health"]), "staging.ops"),
             (lambda c: c["staging"].update(ops={"Restart Stack": "x"}), "staging.ops"),
             (lambda c: c["staging"].update(ops={"seed": ["pnpm", "seed"]}), "staging.ops"),
@@ -134,22 +133,20 @@ class Validate(unittest.TestCase):
         self.assertTrue(any("oops" in m for m in warns))
         self.assertTrue(any("git.protected" in m for m in warns))
 
-    def test_models_are_the_plugins_not_the_repos(self):
+    def test_keys_the_plugin_does_not_read_are_named(self):
         cfg = filled_config()
-        self.assertNotIn("models", cfg["run"])
-        cfg["run"]["models"] = {"dev": {"default": "sonnet"}, "sa": "sonnet"}
-        self.assertEqual(self.problems(cfg), [])
+        self.assertFalse([m for level, m in afconfig.validate_config(cfg) if "key lạ" in m])  # the template reads clean
+        cfg["run"]["oops"] = 2
+        cfg["staging"]["oops"] = True
+        cfg["staging"]["workflows"] = [{"file": "d.yml", "oops": "x"}]
+        cfg["surfaces"] = {"web": {"path": "web/", "check": "true", "oops": 1}}
+        self.assertEqual(self.problems(cfg), [])  # a warning: the plugin still runs
         warns = [m for level, m in afconfig.validate_config(cfg) if level == "warn"]
-        self.assertTrue(any("run.models" in m and "xoá được" in m for m in warns), warns)
+        for key in ("run.oops", "staging.oops", "staging.workflows[0].oops", "surfaces.web.oops"):
+            self.assertTrue(any("key lạ `%s`" % key in m for m in warns), (key, warns))
 
-    def test_the_loop_is_sequential_whatever_an_old_config_says(self):
-        cfg = filled_config()
-        self.assertFalse({"parallel", "max_tasks"} & set(cfg["run"]))
-        cfg["run"].update(parallel=2, max_tasks=0)  # 3.24 and before; a bad value no longer matters
-        self.assertEqual(self.problems(cfg), [])
-        warns = [m for level, m in afconfig.validate_config(cfg) if level == "warn"]
-        for key in ("run.parallel", "run.max_tasks"):
-            self.assertTrue(any(key in m and "xoá được" in m for m in warns), warns)
+    def test_models_are_the_plugins_not_the_repos(self):
+        self.assertNotIn("models", filled_config()["run"])
 
     def test_agent_reads_the_inputs_of_the_workflow_itself(self):
         text = """name: staging
@@ -202,16 +199,6 @@ jobs:
         nested = {"surfaces": {"app": {"path": ".", "install": "x"}, "api": {"path": "server"}}}
         self.assertEqual(afconfig.release_paths(nested, ["server/a.go", "lib/b.dart"]), ["server/a.go"], "surface sâu nhất quyết")
 
-    def test_keys_of_earlier_versions_still_read_and_named_for_removal(self):
-        cfg = filled_config()
-        cfg["staging"].update(skip_ci=False, timeout_min=30, build="TestFlight", skip_checks=["Distribute*"],
-                              workflows=[{"file": "deploy.yml", "when": "push", "toggles": {"mobile": "mobile"}, "wipe": "wipe_data"}])
-        self.assertEqual(self.problems(cfg), [])
-        warns = " ".join(m for level, m in afconfig.validate_config(cfg) if level == "warn")
-        for key in ("staging.skip_ci", "staging.timeout_min", "staging.build", "staging.skip_checks", "staging.workflows[0]: toggles, when, wipe"):
-            self.assertIn(key, warns)
-        self.assertEqual(afconfig.staging_workflows(cfg), [{"file": "deploy.yml", "inputs": {}}])
-
     def test_staging_ops(self):
         cfg = filled_config()
         cfg["staging"]["ops"] = {"health": "curl -fsS $STAGING_URL/health", "restart": " ssh mini 'docker compose up -d' ", "seed": ""}
@@ -225,10 +212,8 @@ jobs:
         cfg = filled_config()
         cfg["staging"]["workflows"] = [{"file": "deploy-staging.yml", "inputs": {"env": "staging"}}, "apk.yaml"]
         cfg["surfaces"] = {"app": {"path": "mobile/", "platform": "Mobile"}, "site": {"path": "web/", "platform": "desktop"}}
-        cfg["board"]["fields"] = {"priority": "Priority", "platform": "Platform"}
         self.assertEqual(self.problems(cfg), [])
         warns = [m for level, m in afconfig.validate_config(cfg) if level == "warn"]
-        self.assertTrue(any("board.fields.platform" in m and "platform-migrate" in m for m in warns), warns)
         self.assertTrue(any("surfaces.site.platform" in m for m in warns), warns)
         self.assertFalse(any("surfaces.app" in m for m in warns), warns)
         self.assertEqual([w["file"] for w in afconfig.staging_workflows(cfg)], ["deploy-staging.yml", "apk.yaml"])
@@ -259,17 +244,9 @@ jobs:
         del cfg["audit"]
         self.assertEqual(self.problems(cfg), [])
 
-    def test_legacy_e2e_ci_only_warns(self):
-        cfg = filled_config()
-        cfg["surfaces"] = {"web": {"path": "web/", "e2e_dir": ".maestro", "e2e_ci": True}, "api": {"path": "api/", "e2e_ci": False}}
-        self.assertEqual(self.problems(cfg), [])
-        warns = [m for level, m in afconfig.validate_config(cfg) if level == "warn"]
-        self.assertTrue(any("surfaces.web.e2e_ci" in m for m in warns))
-
-    def test_mobile_install_and_skipped_checks_are_valid(self):
+    def test_mobile_install_is_valid(self):
         cfg = filled_config()
         cfg["surfaces"] = {"app": {"path": "mobile/", "e2e_dir": ".maestro", "install": "flutter install --flavor staging"}}
-        cfg["staging"]["skip_checks"] = ["distribute-mobile*"]
         self.assertEqual(self.problems(cfg), [])
 
     def test_e2e_without_folder_warns(self):

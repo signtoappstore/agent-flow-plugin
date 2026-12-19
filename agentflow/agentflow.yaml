@@ -13,7 +13,7 @@ board:
     backlog: "Backlog"               # PO — agent chỉ tạo issue vào đây
     ready: "Ready"                   # PO đã kéo vào — SA thiết kế (giải pháp, rủi ro, test case), rồi DEV nhặt
     in_progress: "In Progress"       # DEV code + flow automation theo hợp đồng của SA, tự đối chiếu, deploy staging
-    in_review: "In Review"           # flow chạy trên staging — DEV tự sửa, xanh thì tự chốt (không có SA review code)
+    in_review: "In Review"           # flow chạy trên staging — DEV tự sửa, xanh thì tự chốt
     in_qc: "In QC"                   # chờ QC người test mục QC tay của PR
     ready_to_merge: "Ready to Merge" # người approve + merge
     done: "Done"

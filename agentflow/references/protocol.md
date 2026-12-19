@@ -17,7 +17,7 @@ Contract chung cho mọi agent và lệnh `/agentflow:*`.
 | `backlog` | PO | Chỉ PO đưa sang `ready`: tự kéo, hoặc xác nhận trong `/agentflow:task` (bật autopilot của ticket = xác nhận trước). |
 | `ready` | SA → DEV | SA viết hợp đồng bàn giao (giải pháp, rủi ro, TC, vòng đời, bất biến) + gắn `labels.agent` → DEV nhận → `in_progress`. Có `qc_failed` = QC người trả về, DEV sửa trước việc mới |
 | `in_progress` | DEV | Code + flow, flow mới đỏ trên bản chưa có thay đổi, Đối chiếu hợp đồng, `agentflow-board precheck`, draft PR, deploy + flow nền → `in_review` (`step: verify`). Thiết kế chia lượt ⇒ mỗi spawn một lượt (`part`) |
-| `in_review` | DEV · code | Không có SA review code. `step: verify` — flow xanh trên head, không ảnh màn hình ⇒ chốt bằng code (`agentflow-board finalize`); fail hay có màn ⇒ DEV verify (soát ảnh, tự sửa ≤ `run.max_test_rounds` vòng; vượt ⇒ SA `assist`, thêm một vòng; vẫn fail ⇒ lỗi block + `blocked`) → `step: final` → chốt bằng code: PR có mục QC tay → `in_qc` + `qc_manual`; không → undraft → `ready_to_merge` |
+| `in_review` | DEV · code | `step: verify` — flow xanh trên head, không ảnh màn hình ⇒ chốt bằng code (`agentflow-board finalize`); fail hay có màn ⇒ DEV verify (soát ảnh, tự sửa ≤ `run.max_test_rounds` vòng; vượt ⇒ SA `assist`, thêm một vòng; vẫn fail ⇒ lỗi block + `blocked`) → `step: final` → chốt bằng code: PR có mục QC tay → `in_qc` + `qc_manual`; không → undraft → `ready_to_merge` |
 | `in_qc` | NGƯỜI (QC) | Test mục QC tay trên staging. Pass: tick + kéo card → SYS undraft → `ready_to_merge` · fail: `qc_failed` + comment → `ready` |
 | `ready_to_merge` | NGƯỜI | Approve + merge → `done` |
 | `done` | — | Terminal |
@@ -65,7 +65,7 @@ Dòng đầu cố định `[AF:<ROLE>] <event>` (máy đọc), phần sau bằng
 | Dòng đầu | Nghĩa |
 |---|---|
 | `[AF:SPEC] created` · `[AF:SPEC] refined` | `/task` tạo / hoàn thiện issue |
-| `[AF:SPEC] auto-ready` · `[AF:IMPROVE] <ngày>` | audit-improve: sang Ready theo luật · tổng hợp ngày |
+| `[AF:SPEC] auto-ready` | audit-improve: sang Ready theo luật |
 | `[AF:SA] design @<sha>` | thiết kế giải pháp + rủi ro + test case |
 | `[AF:SA] options @<sha>` | phương án cho người chọn (chế độ ask) |
 | `[AF:DEV] start` · `[AF:DEV] pr #<m> @<sha>` · `[AF:DEV] fixed @<sha>` · `[AF:DEV] reply` · `[AF:DEV] staging @<sha>` | nhận việc · giao test · đã sửa, giao test lại · trả lời góp ý, không đổi code · flow pass trên staging, giao chốt |

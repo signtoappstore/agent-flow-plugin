@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """AgentFlow ticket claims: a ticket is worked by one Claude session at a time, across every session on this machine — a
-scheduled tick of `agentflow-autorun`, `/agentflow:do #n` a person typed, an audit-improve tick. Without it, two sessions
-reading the same board spawn two agents on one ticket (one branch, one worktree, one staging run).
+scheduled tick of `agentflow-autorun`, `/agentflow:do #n` a person typed, `/agentflow:audit-improve` promoting a ticket.
+Without it, two sessions reading the same board spawn two agents on one ticket (one branch, one worktree, one staging run).
 
 The PreToolUse guard claims the ticket when an orchestrator spawns `agentflow:sa|dev` for it (`ISSUE: #n` of the prompt), and
 refuses a spawn or a board write (`agentflow-board transition|finalize|group-sync --issue n`) of another session while the
@@ -14,7 +14,7 @@ import re
 import subprocess
 import time
 
-TTL = 6 * 3600  # longer than any spawn (DEV maxTurns 300 with flows) — a claim whose process is unknown ends here
+TTL = 6 * 3600  # longer than any spawn (DEV with flows) — a claim whose process is unknown ends here
 ISSUE = re.compile(r"^ISSUE:\s*#(\d+)\s*$", re.M)
 CLAUDE = re.compile(r"(^|/)claude(\s|$)|claude-code|/claude/versions/")
 SPAWNED = ("agentflow:sa", "agentflow:dev")  # the auditor works on no ticket

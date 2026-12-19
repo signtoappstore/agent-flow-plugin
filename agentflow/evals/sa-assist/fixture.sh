@@ -23,7 +23,7 @@ labels: {agent: agentflow, blocked: blocked, needs_info: needs-info, changes_req
 git: {base: master, protected: [], branch: "{type}/{issue}-{slug}", commit: "{type}: {subject}", link: Closes}
 forbidden: []
 design: {figma: false, repo: []}
-staging: {branch: staging, url: "", build: "", notes: "", timeout_min: 30}
+staging: {branch: staging, url: "", notes: ""}
 people: {po: [acme-po], qc: [acme-qc], reviewers: [acme-rev]}
 run: {max_qc_rounds: 2, max_test_rounds: 3}
 notify: {telegram: false, events: [blocked]}

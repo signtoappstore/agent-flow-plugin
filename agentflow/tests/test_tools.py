@@ -1066,6 +1066,169 @@ MAP_FILES = {
 }
 
 
+PAY_QA = """# audit qa · o/r @abc1234 · 2026-12-19
+Phạm vi: payment
+
+## F1. Báo lỗi khi bấm Thanh toán lúc mất mạng
+- fp: qa/checkout/offline
+- type: Bug
+- sev: cao
+- effort: S
+- platform: web
+- evidence: audit-checkout-offline.png
+
+### Các bước tái hiện
+1. Tắt mạng, bấm Thanh toán
+### Tiêu chí nghiệm thu
+- [ ] Khi mất mạng và bấm "Thanh toán", thì màn hiện "Mất kết nối, thử lại"
+### Hành vi không đổi
+- Thanh toán khi có mạng
+
+## F2. Giữ giỏ hàng sau khi thanh toán lỗi
+- fp: qa/checkout/cart-lost
+- type: Bug
+- sev: vừa
+- effort: M
+- platform: web
+- evidence: audit-checkout-error.png
+
+### Tiêu chí nghiệm thu
+- [ ] Khi thanh toán lỗi, thì giỏ hàng còn đủ món đã chọn
+### Hành vi không đổi
+- Giỏ hàng khi thanh toán thành công
+
+## F3. Ghi flow thanh toán vào regression
+- fp: qa/checkout/flow
+- type: Task
+- sev: thấp
+- effort: S
+- evidence: _audit/checkout.yaml pass
+
+### Tiêu chí nghiệm thu
+- [ ] Khi chạy flow checkout trên staging, thì flow pass 3 lần
+### Hành vi không đổi
+- Flow khác
+"""
+PAY_UX = """# audit ux · o/r @abc1234 · 2026-12-19
+
+## F1. Tăng tương phản nút Thanh toán ở dark mode
+- fp: ux/checkout/contrast
+- type: Improvement
+- sev: vừa
+- effort: S
+- platform: web
+- evidence: audit-checkout-dark.png
+
+### Tiêu chí nghiệm thu
+- [ ] Khi mở màn Thanh toán ở dark mode, thì nút "Thanh toán" có tương phản 4.5:1
+### Hành vi không đổi
+- Light mode
+
+## F2. Thanh toán lỗi hiện mã kỹ thuật
+- fp: ux/checkout/error-copy
+- type: Bug
+- sev: vừa
+- effort: S
+- platform: web
+- evidence: audit-checkout-error.png
+
+### Tiêu chí nghiệm thu
+- [ ] Khi thanh toán lỗi, thì màn hiện "Thanh toán chưa xong, thử lại"
+### Hành vi không đổi
+- Thông báo thành công
+"""
+PAY_TICKETS = """# tickets · payment · o/r @abc1234
+
+## T1. Giữ việc của khách khi thanh toán lỗi hay mất mạng
+- type: Bug
+
+### Vấn đề và mục tiêu
+Khách mất giỏ hàng và không biết vì sao khi thanh toán lỗi (audit-checkout-error.png). Mục tiêu: lỗi nào cũng nói rõ và giữ giỏ.
+### Ngoài phạm vi
+- Đổi cổng thanh toán
+
+## T1.1. Báo lỗi khi bấm Thanh toán lúc mất mạng
+- findings: qa:F1
+
+## T1.2. Báo lỗi dễ hiểu và giữ giỏ khi thanh toán lỗi
+- findings: qa:F2, ux:F2
+
+### Các bước tái hiện
+1. Thanh toán bằng thẻ bị từ chối
+### Tiêu chí nghiệm thu
+- [ ] Khi thanh toán lỗi, thì giỏ hàng còn đủ món đã chọn
+- [ ] Khi thanh toán lỗi, thì màn hiện "Thanh toán chưa xong, thử lại"
+### Hành vi không đổi
+- Thanh toán thành công
+
+## T2. Tăng tương phản nút Thanh toán ở dark mode
+- findings: ux:F1
+
+## Không lên ticket
+"""
+
+
+class AuditTickets(RepoCase):
+    """tickets: the editor groups one feature's findings into parent + sub-issues; code checks the shape before filing."""
+
+    write = Style.write
+
+    def setUp(self):
+        super().setUp()
+        self.write("agentflow.yaml", AUDIT_CONFIG)
+        self.write("f/findings/qa.md", PAY_QA)
+        self.write("f/findings/ux.md", PAY_UX)
+
+    def tickets(self, text, code=0, *args):
+        self.write("f/tickets.md", text)
+        res = tool("agentflow-audit", "tickets", "f", *args, cwd=self.repo)
+        self.assertEqual(res.returncode, code, res.stdout + res.stderr)
+        return res.stdout if args else json.loads(res.stdout)
+
+    def errors(self, text):
+        return " | ".join("%s: %s" % (e.get("id"), e["error"]) for e in self.tickets(text, 1)["errors"])
+
+    def test_a_parent_with_subs_and_a_standalone_ticket(self):
+        out = self.tickets(PAY_TICKETS)
+        parent, single = out["tickets"]
+        self.assertEqual((parent["type"], parent["sev"], parent["effort"], parent["ids"]), ("Bug", "cao", "M", []))
+        self.assertEqual([(s["key"], s["sev"], s["effort"], sorted(s["ids"]), s["ac"]) for s in parent["subs"]],
+                         [("T1.1", "cao", "S", ["qa:F1"], 1), ("T1.2", "vừa", "M", ["qa:F2", "ux:F2"], 2)])
+        self.assertEqual((single["type"], single["ids"], single["subs"]), ("Improvement", ["ux:F1"], []))
+        self.assertEqual(out["noted"], ["qa:F3"])  # thấp: only the ledger
+        self.assertEqual({w["id"] for w in out["warnings"]}, {"T2"})  # ac-lint warnings: states an Improvement leaves out
+        body = self.tickets(PAY_TICKETS, 0, "--body", "T1.1")
+        self.assertTrue(body.startswith("### Các bước tái hiện"))  # one finding, no body: the auditor's body
+
+    def test_every_high_or_medium_finding_has_one_place(self):
+        text = PAY_TICKETS.replace("## T2. Tăng tương phản nút Thanh toán ở dark mode\n- findings: ux:F1\n", "")
+        self.assertIn("ux:F1: mục vừa chưa có chỗ", self.errors(text))
+        out = self.tickets(text.replace("## Không lên ticket\n", "## Không lên ticket\n- ux:F1 — đã có #45\n"))
+        self.assertEqual(out["skipped"], [{"id": "ux:F1", "why": "đã có #45", "dupe": 45}])
+        twice = PAY_TICKETS.replace("- findings: ux:F1", "- findings: ux:F1, qa:F1")
+        self.assertIn("qa:F1: mục nằm ở 2 ticket", self.errors(twice))
+
+    def test_group_shape(self):
+        one_sub = PAY_TICKETS.replace("## T1.2. Báo lỗi dễ hiểu và giữ giỏ khi thanh toán lỗi\n- findings: qa:F2, ux:F2",
+                                      "## T3. Báo lỗi dễ hiểu và giữ giỏ khi thanh toán lỗi\n- findings: qa:F2, ux:F2")
+        self.assertIn("T1: 1 sub", self.errors(one_sub))
+        self.assertIn("T1: cha không có AC", self.errors(PAY_TICKETS.replace("- Đổi cổng thanh toán", "- [ ] Khi x, thì y")))
+        self.assertIn("T1: body cha thiếu `### Vấn đề và mục tiêu`", self.errors(PAY_TICKETS.replace("### Vấn đề và mục tiêu", "### Bối cảnh")))
+        self.assertIn("T1: cha không mang `- findings:`", self.errors(PAY_TICKETS.replace("- type: Bug\n", "- findings: qa:F3\n")))
+        self.write("f/findings/qa.md", PAY_QA.replace("effort: S\n- platform: web\n- evidence: audit-checkout-offline",
+                                                      "effort: L\n- platform: web\n- evidence: audit-checkout-offline")
+                   .replace("effort: M", "effort: L"))
+        self.assertIn("T1: nhóm 8 điểm effort", self.errors(PAY_TICKETS))
+
+    def test_bodies_follow_the_ticket_standard(self):
+        merged = PAY_TICKETS.replace(PAY_TICKETS[PAY_TICKETS.index("### Các bước tái hiện\n1. Thanh toán"):PAY_TICKETS.index("## T2.")], "")
+        self.assertIn("T1.2: gộp 2 mục ⇒ viết body chung", self.errors(merged))
+        vague = PAY_TICKETS.replace("thì giỏ hàng còn đủ món đã chọn", "thì giỏ hàng hiển thị đúng")
+        self.assertIn("T1.2: ac-lint: AC1 có từ mơ hồ", self.errors(vague))
+        self.assertIn("T1.1: findings: không có mục qa:F9", self.errors(PAY_TICKETS.replace("- findings: qa:F1", "- findings: qa:F9")))
+        self.assertIn("T2: type phải là", self.errors(PAY_TICKETS.replace("- findings: ux:F1", "- findings: ux:F1\n- type: Epic")))
+
+
 class AuditMap(RepoCase):
     """agentflow-audit map: the whole product, every role and its test accounts (the coverage map is agentflow-improve's)."""
 
@@ -1592,17 +1755,6 @@ class Base(unittest.TestCase):
         out = self.base("worktree", "7", "--branch", "fix/7-y")
         self.assertEqual((out["sync"], out["head"]), ("switched", self.git(self.main, "rev-parse", "origin/master")))
 
-    def test_worktree_of_the_old_dev_on_a_local_branch_is_detached_in_place(self):
-        self.git(self.main, "worktree", "add", "-q", self.wt, "-b", "feat/7-x", "origin/master")
-        self.write(self.wt, "b.txt", "b\n")
-        self.commit(self.wt, "b")
-        local = self.git(self.main, "rev-parse", "feat/7-x")
-        out = self.base("worktree", "7", "--branch", "feat/7-x")
-        self.assertEqual((out["sync"], out["head"], out["ahead"]), ("kept", local, 1))
-        self.assertEqual(self.git(self.wt, "rev-parse", "--abbrev-ref", "HEAD"), "HEAD")
-        self.git(self.main, "switch", "-q", "feat/7-x")  # free for the person now
-        self.assertEqual(self.git(self.main, "rev-parse", "feat/7-x"), local)
-
     def test_audit_worktree_is_reset_to_the_fresh_base_each_time(self):
         wt = os.path.join(self.main, ".claude", "worktrees", "af-audit")
         out = self.base("audit")
@@ -1699,16 +1851,16 @@ class Metrics(MetricsCase):
     def test_per_ticket_and_step(self):
         big = {"input_tokens": 0, "cache_read_input_tokens": 10_000_000, "cache_creation_input_tokens": 0, "output_tokens": 0}
         self.spawn("a1", "agentflow:dev", "REPO: o/r\nISSUE: #42\nMODE: new", [big, dict(big, output_tokens=200_000)], minutes=30)
-        self.spawn("a2", "agentflow:sa", "REPO: o/r\nISSUE: #42\nMODE: review", [dict(big, speed="fast")])
-        self.spawn("a3", "agentflow:sa", [{"type": "text", "text": "ISSUE: #43\nMODE: review"}], [big])
+        self.spawn("a2", "agentflow:sa", "REPO: o/r\nISSUE: #42\nMODE: design", [dict(big, speed="fast")])
+        self.spawn("a3", "agentflow:sa", [{"type": "text", "text": "ISSUE: #43\nMODE: design"}], [big])
         self.spawn("a4", "general-purpose", "ISSUE: #42", [big])  # not an agentflow spawn
         res = self.metrics()
         self.assertEqual((res["tickets"], res["spawns"]), (2, 3))
         top = res["top"][0]
-        self.assertEqual((top["issue"], top["eq"], top["sa_reviews"], top["minutes"]), (42, 4_000_000, 1, 40))
+        self.assertEqual((top["issue"], top["eq"], top["minutes"]), (42, 4_000_000, 40))
         steps = {r["step"]: r for r in res["by_step"]}
         self.assertEqual((steps["dev/new"]["turns_median"], steps["dev/new"]["peak_median"], steps["dev/new"]["share"]), (2, 10_000_000, 0.6))
-        self.assertEqual((steps["sa/review"]["fast_share"], steps["dev/new"]["fast_share"]), (0.5, 0))  # which requests ran in fast mode
+        self.assertEqual((steps["sa/design"]["fast_share"], steps["dev/new"]["fast_share"]), (0.5, 0))  # which requests ran in fast mode
         self.assertEqual(self.metrics("--issue", "43")["tickets"], 1)
 
     def test_one_reply_written_as_many_lines_is_one_request_and_a_persons_answer_is_not_agent_time(self):
@@ -1740,14 +1892,14 @@ class Metrics(MetricsCase):
         reply = lambda i, model="claude-opus-5-5", **kw: {"type": "assistant", "message": {"id": "m%d" % i, "model": model, "usage": dict(u, **kw)}}
         lines = [reply(0), cmd("agentflow:do"), reply(1), reply(1), reply(2, speed="fast"),
                  {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t"}]}}, reply(3),
-                 cmd("goal"), reply(4), {"type": "user", "message": {"content": "/agentflow:run --max 2"}}, reply(5, model="claude-unknown")]
+                 cmd("goal"), reply(4), {"type": "user", "message": {"content": "/agentflow:audit-improve --feature payment"}}, reply(5, model="claude-unknown")]
         with open(os.path.join(os.path.dirname(os.path.dirname(self.folder)), "s1.jsonl"), "w") as fh:
             fh.write("\n".join(json.dumps(l) for l in lines) + "\n")
         main = {r["command"]: r for r in self.metrics()["main"]}
-        self.assertEqual(sorted(main), ["do", "run"])  # nothing before the first command, nothing under /goal
+        self.assertEqual(sorted(main), ["audit-improve", "do"])  # nothing before the first command, nothing under /goal
         self.assertEqual((main["do"]["runs"], main["do"]["turns"], main["do"]["peak"]), (1, 3, 1_100_000))
         self.assertEqual(main["do"]["usd"], round((0.2 + 0.8 + 0.2) * 4, 2))  # read $0.2 + 1h write 2×$4×0.1 + output $20×0.01, fast ×2
-        self.assertEqual((main["run"]["turns"], main["run"]["usd"]), (1, 0))  # unpriced model: tokens only
+        self.assertEqual((main["audit-improve"]["turns"], main["audit-improve"]["usd"]), (1, 0))  # unpriced model: tokens only
 
     def test_nothing_yet(self):
         res = tool("agentflow-metrics", "--project", self.repo, cwd=self.repo, env={"CLAUDE_CONFIG_DIR": os.path.join(self.home, "nope")})
@@ -1755,7 +1907,7 @@ class Metrics(MetricsCase):
 
 
 class MetricsQuality(MetricsCase):
-    """agentflow-metrics: SA ❌ per ticket from RESULT blocks, what fills each step's context, the SA code map's reach."""
+    """agentflow-metrics: SA assists and DEV reworks per ticket, what fills each step's context, the SA code map's reach."""
 
     def write(self, name, agent, lines):
         with open(os.path.join(self.folder, name + ".meta.json"), "w") as fh:
@@ -1763,23 +1915,21 @@ class MetricsQuality(MetricsCase):
         with open(os.path.join(self.folder, name + ".jsonl"), "w") as fh:
             fh.write("\n".join(json.dumps(l) for l in lines) + "\n")
 
-    def review(self, name, issue, minute, result, handback=True):
-        report = "Xong.\n\nRESULT: %s\nNOTE: x" % result
-        block = ({"type": "tool_use", "id": "h", "name": "SubagentHandback", "input": {"message": report}} if handback
-                 else {"type": "text", "text": report})
+    def step(self, name, agent, issue, mode):
         usage = {"input_tokens": 0, "cache_read_input_tokens": 100_000, "cache_creation_input_tokens": 0, "output_tokens": 0}
-        self.write(name, "agentflow:sa", [
-            {"type": "user", "timestamp": "2026-11-26T10:%02d:00Z" % minute, "message": {"content": "ISSUE: #%d\nMODE: review" % issue}},
-            {"type": "assistant", "timestamp": "2026-11-26T10:%02d:30Z" % minute, "message": {"id": name, "usage": usage, "content": [block]}}])
+        self.write(name, agent, [
+            {"type": "user", "timestamp": "2026-11-26T10:00:00Z", "message": {"content": "ISSUE: #%d\nMODE: %s" % (issue, mode)}},
+            {"type": "assistant", "timestamp": "2026-11-26T10:00:30Z", "message": {"id": name, "usage": usage, "content": []}}])
 
-    def test_rejects_and_first_pass_from_the_handed_back_result(self):
-        self.review("r1", 42, 1, "in_progress · ok")
-        self.review("r2", 42, 5, "in_review · verify", handback=False)
-        self.review("r3", 43, 2, "ready_to_merge · ok")
-        self.review("r4", 44, 3, "in_review · blocked")  # PR closed: not a verdict
+    def test_assists_reworks_and_first_pass_of_the_tickets_dev_worked_on(self):
+        self.step("d1", "agentflow:dev", 42, "new")
+        self.step("s1", "agentflow:sa", 42, "assist")
+        self.step("d2", "agentflow:dev", 42, "rework")
+        self.step("d3", "agentflow:dev", 43, "new")
+        self.step("s2", "agentflow:sa", 44, "design")  # not coded yet: not counted
         res = self.metrics()
-        self.assertEqual(res["quality"], {"tickets": 2, "reviews": 3, "rejects": 1, "first_pass": 1, "rejects_per_ticket": 0.5})
-        self.assertEqual({t["issue"]: t["rejects"] for t in res["top"]}[42], 1)
+        self.assertEqual(res["quality"], {"tickets": 2, "assists": 1, "reworks": 1, "first_pass": 1})
+        self.assertEqual({t["issue"]: (t["assists"], t["reworks"]) for t in res["top"]}[42], (1, 1))
 
     def test_context_rent_and_code_map(self):
         usage = lambda read: {"input_tokens": 0, "cache_read_input_tokens": read, "cache_creation_input_tokens": 0, "output_tokens": 0}
@@ -1950,13 +2100,12 @@ class ResultCheck(unittest.TestCase):
 
     def test_invalid_is_sent_back(self):
         for message in ("Tôi đã xong.", "", "RESULT: in_review", "RESULT: in_review · done", "RESULT: nowhere · ok", "result: ready · ok",
-                        "RESULT: in_progress · verify"):  # 3.26: the SA ✅ code of pre-3.24 tickets is gone
+                        "RESULT: in_progress · verify"):
             with self.subTest(message):
                 self.assertEqual(json.loads(self.check(message))["decision"], "block")
 
     def test_the_report_handed_back_counts(self):
         # Claude Code hands a subagent's report back with the SubagentHandback tool: the last message is then empty.
-        # 3.16 and before blocked 96 of 96 foxygym stops for a RESULT that was there, one more turn each.
         with tempfile.TemporaryDirectory() as tmp:
             folder = os.path.join(tmp, "s1", "subagents")
             os.makedirs(folder)

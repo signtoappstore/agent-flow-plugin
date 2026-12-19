@@ -40,14 +40,7 @@ Không muốn field nào → xoá key tương ứng trong `board.fields`.
 
 ## Platform
 
-Nền tảng là label `labels.platform` (một issue gắn nhiều được), không còn field. Board còn field Platform → sau khi tạo label:
-
-```bash
-agentflow-board platform-migrate <url> --repo <owner/repo> [--map "<option>=<label>"] --drop-field         # plan, không ghi
-agentflow-board platform-migrate <url> --repo <owner/repo> [--map "<option>=<label>"] --yes --drop-field   # người duyệt plan
-```
-
-Option khớp key `labels.platform` không phân biệt hoa thường; option khác cần `--map`. Board chung mà issue repo khác còn giá trị ⇒ giữ field. Xoá key `platform` khỏi `board.fields`.
+Nền tảng là label `labels.platform` (một issue gắn nhiều được), không phải field của board.
 
 ## Tạo board mới (preset)
 

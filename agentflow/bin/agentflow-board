@@ -14,8 +14,6 @@ Auth: the token `gh` uses ($GH_TOKEN, $GITHUB_TOKEN, else `gh auth token`). Neve
   status-apply <board-url> --want ... --yes apply (option ids preserved — cards keep values)
        [--allow-drop]                       needed to remove an option that still holds cards
   ensure-field <board-url> --name N --options a,b,..   create single-select field if missing
-  platform-migrate <board-url> --repo O/R [--field Platform] [--map Option=label ...] [--yes] [--drop-field]
-                                            board field Platform → labels.platform on each issue; plan without --yes
   create --owner O --owner-type org|user --title T --repo O/R --want A,B,..
        [--field Name=a,b,..]... [--sprint DAYS] [--description TXT] [--readme FILE]
   repo <owner/repo>                         canonical name, owner type, default branch
@@ -57,7 +55,7 @@ Auth: the token `gh` uses ($GH_TOKEN, $GITHUB_TOKEN, else `gh auth token`). Neve
                                             open "Chưa rõ", vague word, many behaviours on a line) and warnings (state not
                                             covered, message not quoted, no "Hành vi không đổi", not "Khi …, thì …", > 10 AC);
                                             one JSON line per ticket, exit 1 on an error
-  finalize <owner/repo> --issue N           close a ticket in code (3.24, no SA review): every flow run of this machine
+  finalize <owner/repo> --issue N           close a ticket in code (no code review): every flow run of this machine
                                             green on the PR head, the PR's "Đối chiếu hợp đồng" meets every check of the
                                             design, no screenshot left for DEV verify; else `needs` (exit 4). To In QC: the
                                             build of state `qc_release` goes out for QC + comment `[AF:SYS] qc-build`
@@ -122,8 +120,8 @@ STATUS_DESC = {
     "ready_to_merge": "Flow staging + QC đã pass, PR đã undraft. Người approve + merge. Muốn sửa: Request changes trên PR.",
     "done": "PR đã merge, issue đã đóng.",
 }
-# Token phải có mọi scope top-level của classic token (người dùng chọn 2026-11-12, DESIGN-NOTES.md), trừ delete_repo và
-# admin:enterprise (bỏ 2026-11-25: plugin không dùng, guard chặn xoá repo). X-OAuth-Scopes trả danh sách đã chuẩn hoá:
+# Token phải có mọi scope top-level của classic token, trừ delete_repo và admin:enterprise (plugin không dùng, guard chặn
+# xoá repo). X-OAuth-Scopes trả danh sách đã chuẩn hoá:
 # scope cha thay cho scope con, nên so từng tên top-level là đủ.
 FULL_SCOPES = ("repo", "workflow", "write:packages", "delete:packages", "admin:org", "admin:public_key", "admin:repo_hook",
                "admin:org_hook", "gist", "notifications", "user", "write:discussion",
@@ -409,54 +407,6 @@ def cmd_ensure_field(a):
     print("OK đã tạo field %s" % a.name)
 
 
-def _platform_plan(a, labels):
-    """(issue number → label, values without a label, values held by other repos' issues) for a board field."""
-    mapping = {k.lower(): v for k, v in labels.items()}
-    for spec in a.map or []:
-        option, _, label = spec.partition("=")
-        mapping[option.strip().lower()] = label.strip()
-    plan, unmapped, foreign = {}, set(), set()
-    for it in iter_items(a.url, [a.field]):
-        value = it["fields"].get(a.field)
-        if not value or not it["number"] or it["type"] != "ISSUE":
-            continue
-        if not it["repo"] or it["repo"].lower() != a.repo.lower():
-            foreign.add(value)
-        elif value.lower() in mapping:
-            plan[it["number"]] = (mapping[value.lower()], it["labels"])
-        else:
-            unmapped.add(value)
-    return plan, unmapped, foreign
-
-
-def cmd_platform_migrate(a):
-    root = afconfig.repo_root() or "."
-    labels = afconfig.platform_labels(afconfig.load_config(root) or {})
-    proj = get_project(a.url)
-    fld = field(proj, a.field)
-    if not fld:
-        print("OK board không có field %s — không có gì để chuyển" % a.field)
-        return
-    plan, unmapped, foreign = _platform_plan(a, labels)
-    for n, (label, have) in sorted(plan.items()):
-        print("#%d %s%s" % (n, label, " (đã có)" if label in have else ""))
-    if unmapped:
-        die("giá trị chưa có label: %s — thêm vào labels.platform hoặc --map \"<giá trị>=<label>\"" % ", ".join(sorted(unmapped)))
-    if not a.yes:
-        print("PLAN %d issue — chạy lại với --yes để gắn label%s" % (len(plan), ", --drop-field để xoá field" if a.drop_field else ""))
-        return
-    for n, (label, have) in sorted(plan.items()):
-        if label not in have:
-            http("POST", "/repos/%s/issues/%d/labels" % (a.repo, n), {"labels": [label]})
-    print("OK gắn label cho %d issue" % len(plan))
-    if not a.drop_field:
-        return
-    if foreign:
-        die("không xoá field %s: issue của repo khác trên board còn giá trị (%s)" % (a.field, ", ".join(sorted(foreign))))
-    gql("mutation($f:ID!){ deleteProjectV2Field(input:{fieldId:$f}){ clientMutationId } }", f=fld["id"])
-    print("OK đã xoá field %s" % a.field)
-
-
 def cmd_create(a):
     kind = "organization" if a.owner_type == "org" else "user"
     owner_id = gql("query($l:String!){ %s(login:$l){ id } }" % kind, l=a.owner)[kind]["id"]
@@ -591,7 +541,7 @@ def cmd_metrics(a):
             break
         after = page["pageInfo"]["endCursor"]
     now = dt.datetime.now(dt.timezone.utc)
-    cycle, first_pr, passed, fpy, rev_fail, qc_fail, esc, info = [], [], 0, 0, 0, 0, 0, 0
+    cycle, first_pr, passed, fpy, assists, qc_fail, esc, info = [], [], 0, 0, 0, 0, 0, 0
     for r in rows:
         ev = r["events"]
         start = next((t for t, h in ev if h.startswith("[AF:DEV] start")), None)
@@ -600,14 +550,14 @@ def cmd_metrics(a):
             first_pr.append((pr - start).total_seconds() / 3600)
         if start and r["closed"]:
             cycle.append((_iso(r["closed"]) - start).total_seconds() / 3600)
-        rf = sum(1 for _, h in ev if h.startswith(("[AF:SA] ❌", "[AF:REVIEW] ❌")))  # REVIEW: the SA before 3.0
-        qf = sum(1 for _, h in ev if h.startswith("[AF:QC] ❌") or h.startswith("[AF:SYS] qc-failed"))
-        rev_fail, qc_fail = rev_fail + rf, qc_fail + qf
+        sa = sum(1 for _, h in ev if h.startswith("[AF:SA] assist"))
+        qf = sum(1 for _, h in ev if h.startswith("[AF:SYS] qc-failed"))
+        assists, qc_fail = assists + sa, qc_fail + qf
         esc += any(h.startswith("[AF:SYS] escalated") for _, h in ev)
-        info += any(h.startswith(("[AF:SA] ?", "[AF:DEV] ?", "[AF:QC] ?")) for _, h in ev)
-        if any(h.startswith(("[AF:SA] ✅", "[AF:QC] ✅", "[AF:SYS] qc-manual-pass")) for _, h in ev):  # QC: the agent before 3.0
+        info += any(h.startswith(("[AF:SA] ?", "[AF:DEV] ?")) for _, h in ev)
+        if any(h.startswith(("[AF:SYS] finalized", "[AF:SYS] qc-manual-pass")) for _, h in ev):
             passed += 1
-            fpy += (rf + qf) == 0
+            fpy += (sa + qf) == 0
     done = sum(1 for r in rows if r["closed"])
     agent_rows = [r for r in rows if r["events"]]
     print("BOARD %s   window %dd   tickets có [AF:] %d" % (a.url, a.days, len(agent_rows)))
@@ -615,8 +565,8 @@ def cmd_metrics(a):
         done, _fmt_h(statistics.median(cycle)) if cycle else "-",
         _fmt_h(sorted(cycle)[int(0.9 * (len(cycle) - 1))]) if cycle else "-",
         _fmt_h(statistics.median(first_pr)) if first_pr else "-"))
-    print("QUALITY  first-pass yield %s (%d/%d) · review ❌ %d · QC ❌ %d · escalated %d · cần hỏi người %d" % (
-        "%d%%" % (100 * fpy // passed) if passed else "-", fpy, passed, rev_fail, qc_fail, esc, info))
+    print("QUALITY  first-pass yield %s (%d/%d) · SA gỡ %d · QC ❌ %d · escalated %d · cần hỏi người %d" % (
+        "%d%%" % (100 * fpy // passed) if passed else "-", fpy, passed, assists, qc_fail, esc, info))
     waiting = set(filter(None, [stages.get("ready_to_merge")]))
     parked = tuple(x for x in (a.parked or "blocked,needs-info,qc-manual").split(",") if x)
     print("AGING (chờ người > 3 ngày)")
@@ -695,15 +645,9 @@ def _qc_suites(slug, branch, sha):
         return set()
 
 
-def _config_skips(branch):
-    """staging.skip_checks of a config written before 3.11, still honoured on the staging branch."""
-    cfg = afconfig.load_config(afconfig.repo_root() or ".") or {}
-    return afconfig.as_list((cfg.get("staging") or {}).get("skip_checks")) if branch == afconfig.staging_branch(cfg) else []
-
-
 def cmd_checks(a):
     deadline = time.time() + a.wait * 60
-    skip = list(a.skip or ()) + _config_skips(a.branch)
+    skip = list(a.skip or ())
     while True:
         head = http("GET", "/repos/%s/commits/%s" % (a.slug, urllib.parse.quote(a.branch, safe="")))["sha"]
         sha, state, failed, registered = _head_checks(a.slug, a.branch, skip, _qc_suites(a.slug, a.branch, head))
@@ -1358,7 +1302,7 @@ def _outside_design(files, design):
     return [p for p in files if CODE_EXT.search(p) and not NOT_DESIGN.search(p) and not _named_in_design(p, design, folders)]
 
 
-# What no reviewer reads any more (3.24: no SA code review) and costs most when wrong: dependencies, migrations, CI and
+# What no reviewer reads (there is no code review) and costs most when wrong: dependencies, migrations, CI and
 # deploy config. DEV changes them only when the design names them; else it asks SA (dev-code.md §2) or drops the change.
 RISKY = re.compile(r"(^|/)(migrations?|migrate|alembic|liquibase|flyway)/|(^|/)(package\.json|pubspec\.yaml|"
                    r"build\.gradle(\.kts)?|settings\.gradle(\.kts)?|Podfile|Package\.swift|go\.mod|Cargo\.toml|pyproject\.toml|"
@@ -1696,7 +1640,7 @@ def cmd_group_sync(a):
 
 
 # ── finalize: close a ticket in code once its flows are green (dispatch.md §6) ─────────────────────────────────────
-# 3.24: no SA code review. DEV hands the SA's contract back answered (PR "Đối chiếu hợp đồng": every TC/L/I with its
+# There is no code review. DEV hands the SA's contract back answered (PR "Đối chiếu hợp đồng": every TC/L/I with its
 # evidence, checked by `precheck` before the handoff) and the flows run on staging. What is left to close is what a machine
 # checks: the runs of this machine are done and green on the PR head, every contract row is met and each TC flow it names
 # ran green, no person waits for an answer on the PR, the PR is still a draft without conflict. From `step: verify` (DEV
@@ -2162,9 +2106,9 @@ def cmd_sys(a):
 
 
 # ── next: the orchestrator's table (dispatch.md) in code ──────────────────────────────────────────────────────────────
-# 3.26: one table for the loop (agentflow-autorun's wake ranks the board with route()) and for the session of one ticket:
+# One table for the loop (agentflow-autorun's wake ranks the board with route()) and for the session of one ticket:
 # `next` reads the ticket, makes the writes no agent is needed for (SYS rows, finalize, unblock) and answers which agent to
-# spawn, with which prompt and effort. The prompt no longer carries the table, the board read or the effort rules.
+# spawn, with which prompt and effort. No prompt carries the table, the board read or the effort rules.
 CODE_RANK = -1  # a move done in code goes before any session
 RISK_WORDS = (  # sa-design.md's criteria for `risk: high`, read from what the PO wrote, before SA has designed anything
     ("auth/quyền", r"auth\w*|đăng (nhập|xuất|ký)|log ?(in|out)|sign ?(in|up|out)|otp|mật khẩu|password|phân quyền|quyền|permission\w*"),
@@ -2241,9 +2185,9 @@ def route(row, lab, me, flows_running=False, pr=None, ask=True):
             if flows_running:
                 return out("flows", "flow staging đang chạy")
             return out("work", "flow xong — chốt", "finalize", CODE_RANK, spawn=("dev", "verify"))
-        return out("work", "ticket thiết kế trước 3.24 (chờ SA review code)", "stuck", CODE_RANK,
-                   note="ticket thiết kế trước 3.24 chờ SA review code, bản này đã bỏ: đóng ticket, hoặc gỡ `%s` + `%s` rồi kéo về Ready "
-                        "để SA thiết kế lại" % (lab["agent"], lab["blocked"]))
+        return out("work", "In Review không ở bước verify/final", "stuck", CODE_RANK,
+                   note="In Review với step %r, không phải verify/final: đóng ticket, hoặc gỡ `%s` + `%s` rồi kéo về Ready "
+                        "để SA thiết kế lại" % (state.get("step"), lab["agent"], lab["blocked"]))
     if stage == "in_qc":
         if lab["qc_failed"] in have:
             return out("work", "QC người fail", rank=1, spawn=("dev", "rework"), sys_event="qc-failed")
@@ -2744,7 +2688,7 @@ EFFORT_ENV = "CLAUDE_CODE_EFFORT_LEVEL"
 
 
 def _effort_overrides(root):
-    """Where CLAUDE_CODE_EFFORT_LEVEL is set: it beats every agent's frontmatter and the effort `next` picks by risk (3.26)."""
+    """Where CLAUDE_CODE_EFFORT_LEVEL is set: it beats every agent's frontmatter and the effort `next` picks by risk."""
     found = ["$" + EFFORT_ENV] if os.environ.get(EFFORT_ENV) else []
     for path in (afconfig.user_settings_path(), os.path.join(root, ".claude", "settings.json"), afconfig.settings_path(root)):
         try:
@@ -2876,8 +2820,7 @@ def cmd_doctor(a):
     elif all(mapping.get(s) in names for s in afconfig.STAGES):
         ok("Status map đủ 7 stage")
     for key, fname in (board.get("fields") or {}).items():
-        if key != "platform":  # 3.7: a label now; validate_config says how to migrate
-            (ok if field(proj, fname) else fail)("field %s = %r" % (key, fname))
+        (ok if field(proj, fname) else fail)("field %s = %r" % (key, fname))
     try:
         wf = gql("query($i:ID!){ node(id:$i){ ... on ProjectV2{ workflows(first:20){ nodes{ name enabled } } } } }", i=proj["id"])
         flows = {w["name"]: w["enabled"] for w in wf["node"]["workflows"]["nodes"]}
@@ -2962,9 +2905,6 @@ def main():
         s.add_argument("--allow-drop", action="store_true"); s.add_argument("--yes", action="store_true")
         s.add_argument("--describe", action="store_true", help="ghi đè description bằng mô tả của plugin")
     s = sub.add_parser("ensure-field"); s.add_argument("url"); s.add_argument("--name", required=True); s.add_argument("--options", required=True)
-    s = sub.add_parser("platform-migrate"); s.add_argument("url"); s.add_argument("--repo", required=True)
-    s.add_argument("--field", default="Platform"); s.add_argument("--map", action="append", help="Option=label, lặp được")
-    s.add_argument("--yes", action="store_true"); s.add_argument("--drop-field", action="store_true")
     s = sub.add_parser("create")
     for flag in ("--owner", "--title", "--repo", "--want"):
         s.add_argument(flag, required=True)
@@ -2981,7 +2921,7 @@ def main():
     s.add_argument("--contains", help="deploy_sha phải nằm trong head; bỏ trống = chỉ đọc check của head (vd base đỏ sẵn chưa)")
     s.add_argument("--wait", type=float, default=0, help="số phút chờ thêm khi còn pending")
     s.add_argument("--since", help="deploy_at: check xanh trong 2 phút đầu vẫn tính là pending")
-    s.add_argument("--skip", action="append", help="glob tên check không chờ (staging.skip_checks, vd release mobile); lặp được")
+    s.add_argument("--skip", action="append", help="glob tên check không chờ (vd release mobile); lặp được")
     s = sub.add_parser("workflows"); s.add_argument("slug")
     s = sub.add_parser("dispatch"); s.add_argument("slug"); s.add_argument("--workflow", help="tên file trong staging.workflows (một file thì bỏ)")
     s.add_argument("--on", help="ô (input boolean) cần bật, vd backend,web — ô boolean còn lại gửi false")
@@ -3029,7 +2969,7 @@ def main():
         a.slug = _origin_slug(afconfig.repo_root() or ".")
     handler = {"whoami": cmd_whoami, "inspect": cmd_inspect, "items": cmd_items, "status-plan": cmd_status_plan,
                "status-apply": cmd_status_apply, "ensure-field": cmd_ensure_field, "create": cmd_create,
-               "platform-migrate": cmd_platform_migrate, "workflows": cmd_workflows, "dispatch": cmd_dispatch, "rerun": cmd_rerun, "cancel": cmd_cancel,
+               "workflows": cmd_workflows, "dispatch": cmd_dispatch, "rerun": cmd_rerun, "cancel": cmd_cancel,
                "labels": cmd_labels, "repo": cmd_repo, "milestones": cmd_milestones, "issue-types": cmd_issue_types, "metrics": cmd_metrics, "checks": cmd_checks,
                "feedback": cmd_feedback, "precheck": cmd_precheck, "ac-lint": cmd_ac_lint, "group": cmd_group, "group-sync": cmd_group_sync, "finalize": cmd_finalize, "context": cmd_context, "transition": cmd_transition, "sys": cmd_sys, "next": cmd_next, "unblock": cmd_unblock, "ops": cmd_ops,
                "doctor": cmd_doctor, "preflight": cmd_preflight}[a.cmd]

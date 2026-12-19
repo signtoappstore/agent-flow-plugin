@@ -7,13 +7,13 @@ Plugin Claude Code biến một repo GitHub thành **team agent có kỷ luật*
 | **PO** | `/agentflow:task`: cố vấn bạn viết ticket đủ để agent làm xong (vấn đề, người dùng, phạm vi, tiêu chí nghiệm thu kiểm được). Không code |
 | **SA** | Chặn ticket chưa đủ, chọn giải pháp hợp stack, bàn giao cho DEV một **hợp đồng kiểm được** (rủi ro, test case kèm điều phải assert, vòng đời, bất biến); không review code, chỉ vào gỡ khi DEV kẹt |
 | **DEV** | Code theo hợp đồng, viết flow automation (Maestro), tự đối chiếu từng mục của hợp đồng, deploy staging, chạy flow, tự sửa tới khi pass; kẹt thì nhờ SA, rồi mới báo lỗi block |
-| **Audit** | `/agentflow:audit-improve`: kiểm thử sản phẩm theo từng tính năng và role, hội đồng UX · Product · Engineering đề xuất việc có bằng chứng, xác minh lại khi sửa xong |
+| **Audit** | `/agentflow:audit-improve`: kiểm thử sản phẩm theo từng tính năng và role, hội đồng UX · Product · Engineering đề xuất việc có bằng chứng, biên tập gom thành ticket cha + sub, xác minh lại khi sửa xong |
 
 Bạn chỉ làm ba việc: **chốt việc** (đưa ticket Backlog → Ready), **QC tay** khi PR cần, và **merge**.
 
-**Ticket có màn**: PO, SA, DEV và Audit dùng chung bộ nguyên lý UX `U1`–`U9` ([`references/ux.md`](references/ux.md)), chắt từ các app top App Store (Apple HIG, App Store Awards, Duolingo, Gmail, Instagram, TikTok…; nguồn và số đo ở [`DESIGN-NOTES.md`](DESIGN-NOTES.md)). PO đề xuất AC cho luồng (bước tới giá trị đầu, hoàn tác, xác nhận, phí trước bước chốt…) để bạn chọn; SA ghi mục **UX** trong thiết kế; DEV dựng và tự soát theo mục đó; lăng kính ux của `/agentflow:audit-improve` chấm bằng cùng mã. Ý ngoài AC chỉ vào ticket khi bạn chọn.
+**Ticket có màn**: PO, SA, DEV và Audit dùng chung bộ nguyên lý UX `U1`–`U9` ([`references/ux.md`](references/ux.md)), chắt từ các app top App Store (Apple HIG, App Store Awards, Duolingo, Gmail, Instagram, TikTok…). PO đề xuất AC cho luồng (bước tới giá trị đầu, hoàn tác, xác nhận, phí trước bước chốt…) để bạn chọn; SA ghi mục **UX** trong thiết kế; DEV dựng và tự soát theo mục đó; lăng kính ux của `/agentflow:audit-improve` chấm bằng cùng mã. Ý ngoài AC chỉ vào ticket khi bạn chọn.
 
-> Tài liệu này nói **cách dùng**. Bên trong chạy thế nào (vòng đời ticket, git, staging, guard, thành phần): [`ARCHITECTURE.md`](ARCHITECTURE.md). Vì sao thiết kế như vậy: [`DESIGN-NOTES.md`](DESIGN-NOTES.md).
+> Tài liệu này nói **cách dùng**. Bên trong chạy thế nào (vòng đời ticket, git, staging, guard, thành phần): [`ARCHITECTURE.md`](ARCHITECTURE.md). Mục tiêu, bất biến và giới hạn: [`DESIGN-NOTES.md`](DESIGN-NOTES.md).
 
 ## Yêu cầu
 
@@ -40,6 +40,8 @@ claude plugin enable  agentflow@agent-flow-plugins --scope local
 
 `--scope local` để mỗi repo tự bật plugin và giữ token riêng. Plugin khai `defaultEnabled: false` — không tự chạy ở repo chưa đồng ý.
 
+**Nâng plugin**: `claude plugin marketplace update` + `claude plugin update agentflow@agent-flow-plugins` + restart, rồi `/agentflow:doctor` ở mỗi repo. Plugin chỉ chạy theo bản mới nhất, không đọc config hay ticket theo cách của bản trước — repo đổi theo plugin: `schema` lệch ⇒ chạy lại `/agentflow:init`; `key lạ` ⇒ xoá khỏi `agentflow.yaml`; ticket đang dở mà loop đánh `stuck` ⇒ đóng, hoặc gỡ `agentflow` + `blocked` rồi kéo về Ready.
+
 `/agentflow:init` là wizard: kiểm token + scope, link board có sẵn (map cột, thêm cột thiếu mà **không mất card**) hoặc tạo board theo preset, tạo label, issue type, issue form + PR template, đọc convention git + lệnh check từ repo, cấu hình Figma, Telegram, people, permission mode, rồi smoke test. Kết quả là `agentflow.yaml` ở root repo (commit được, không chứa secret).
 
 ## Bắt đầu nhanh
@@ -58,7 +60,7 @@ claude plugin enable  agentflow@agent-flow-plugins --scope local
 | `/agentflow:task <mô tả>` | **PO**: expert PO cố vấn tới khi ticket đủ — vấn đề → mục tiêu → người dùng → phạm vi → AC → luật nghiệp vụ, trường hợp biên → hành vi không đổi; nắm sản phẩm qua tài liệu thiết kế (`design.repo`, đọc đúng mục), Figma, ảnh, tìm issue trùng, **không đọc code**; mọi ý trong ticket do PO nói hoặc xác nhận, viết bằng ngôn ngữ sản phẩm, chỉ dẫn tài liệu khi cần; PO nói bằng giải pháp thì đổi thành nhu cầu. Chuẩn AC: một hành vi mỗi dòng `Khi …, thì …`, kết quả cụ thể (chữ hiển thị chính xác), phủ lỗi/rỗng/loading/nhập sai/quyền (hoặc `Không áp dụng — lý do`), không từ mơ hồ, Hành vi không đổi, ≤ 10 AC; `agentflow-board ac-lint` kiểm phần đếm được trên bản nháp, bảng chấm kiểm nghĩa, trước khi ghi vào **Backlog**. Đạt cổng Ready (lint không lỗi, AC kiểm được, Priority, Size, label nền tảng, assignee, milestone nếu repo có) thì hỏi PO chuyển **Ready**, rồi hỏi chạy `/agentflow:do`. Việc lớn hay nhiều việc: hỏi PO chọn 1 ticket, issue cha + sub-issue (tách theo lát giá trị) hay ticket độc lập (chế độ auto: tự chọn theo cùng dấu hiệu). Issue cha: PO chọn làm chung một PR (cha sang Ready khi mọi sub đạt cổng) hay giao từng sub (cha ở Backlog). `#n` = hoàn thiện issue ở Backlog, hoặc ở Ready khi DEV chưa nhận (kể cả needs-info) |
 | `/agentflow:do #n` | Xử lý **một** ticket qua SA design (hợp đồng bàn giao) → DEV (code + flow, tự đối chiếu, deploy staging, flow chạy nền) → chốt bằng code khi flow xanh trên head và đủ đối chiếu hợp đồng (có màn: DEV soát ảnh trước; fail: DEV tự sửa ≤ 3 vòng, kẹt ⇒ SA gỡ + một vòng), tới cổng của người. Nhận `#n` hoặc link issue; issue cha = mọi sub-issue chung một PR, một lượt test, review, QC (cha ở Backlog: đề xuất gộp, người chọn); sub của nhóm đang chạy thì chỉ sang cha. Ticket đã làm trước đó: in **Nhận lại #n** (dừng ở đâu, thiết kế/review/flow nào còn dùng được, base đi bao xa, bước sẽ chạy) rồi chỉ chạy phần còn thiếu; conflict với base được gỡ trước review (ở QC/Ready to Merge thì hỏi); ticket Done mở lại thành lượt mới (PR mới, SA thiết kế phần còn thiếu) |
 | `! agentflow-autorun schedule install` | **Loop** cho cả hàng đợi (lệnh shell, không phải slash command): lần lượt từng ticket, việc dở trước (góp ý PR → QC người fail → chốt / SA gỡ / verify → DEV làm tiếp) rồi Ready theo Priority; mỗi ticket một session `/agentflow:do #n --tick` mới. Xem [Loop](#loop-agentflow-autorun) |
-| `/agentflow:audit-improve [qa] [ux] [product] [arch]` | **Kiểm thử + cải tiến theo từng tính năng**: tester theo role trên staging rồi hội đồng chuyên gia, ra checklist có bằng chứng → ticket Backlog; nhiều ngày theo lịch, xác minh lại khi ticket đóng. `--feature`, `--focus`, `--max N`. Xem [Kiểm thử và cải tiến](#kiểm-thử-và-cải-tiến-agentflowaudit-improve) |
+| `/agentflow:audit-improve [--feature <tên>]` | **Kiểm thử + cải tiến theo từng tính năng**: tester theo role trên staging, hội đồng chuyên gia, biên tập gom phát hiện thành ticket cha + sub-issue có bằng chứng → Backlog; xác minh lại khi ticket đóng. Không tham số: mọi tính năng còn việc; `--feature`: trọn một tính năng. Xem [Kiểm thử và cải tiến](#kiểm-thử-và-cải-tiến-agentflowaudit-improve) |
 | `/agentflow:status` | Đếm theo stage, việc chờ người, bất thường. `--metrics`: cycle time, first-pass yield, số lần fail, aging, token + phút agent mỗi ticket/bước (`agentflow-metrics`) + thống kê journal |
 | `/agentflow:doctor` | Kiểm config, token/scope, board mapping, label, MCP, hook, Figma, Telegram, `CLAUDE.md` quá dài — chỉ cách sửa từng lỗi |
 | `/agentflow:learn [bài học]` | Gom journal + bài học → diff nhỏ vào source plugin → bạn duyệt → bump version → validate + unit test. Xem [Tự học](#tự-học) |
@@ -75,7 +77,7 @@ Agent dùng token của bạn, nên comment của agent mang tiền tố `[AF:RO
 | `[AF:SA] ?` + `needs-info`, ticket ở Ready | SA thấy ticket chưa đủ (DoR) | Sửa bằng `/agentflow:task #n` rồi bỏ label |
 | `[AF:SA] options` + `needs-info` | Chế độ ask, ticket chạy trong loop: SA cần bạn chọn phương án | Trả lời `1A 2B` (hoặc `OK` = theo mọi đề xuất; `AUTO` = như `OK` và agent tự quyết mọi điểm sau của ticket) rồi bỏ label; SA đăng thiết kế có mục **0. Sẽ thực hiện**, bạn bỏ label lần nữa để xác nhận. Với `/agentflow:do` thì SA hỏi ngay trong terminal |
 | `blocked` + `[AF:DEV] blocked` | Flow vẫn fail sau `run.max_test_rounds` vòng sửa và một vòng sau khi SA gỡ (`[AF:SA] assist`), hoặc lỗi hạ tầng / ticket khác | Đọc lỗi block từng TC (bước, kỳ vọng/thực tế, bằng chứng, nghi vấn `file:line`), xử lý, bỏ label |
-| `blocked` + `[AF:SYS] escalated` | QC người fail > 2 (ticket cũ: review ❌ liên tiếp > 3) | Góp ý hướng đi rồi bỏ `blocked` (round reset) |
+| `blocked` + `[AF:SYS] escalated` | QC người fail > 2 | Góp ý hướng đi rồi bỏ `blocked` (round reset) |
 | **In QC** + `qc-manual` | PR còn mục QC tay; có bản build cho QC thì `[AF:SYS] qc-build` mention `people.qc` | Test theo mục QC tay của PR. Pass: tick + kéo card (agent undraft → Ready to Merge). Fail: gắn `qc-failed` + comment → ticket về Ready, DEV tái hiện bằng flow, sửa trước việc mới |
 | **Ready to Merge** | PR đã undraft, flow xanh trên head, đủ đối chiếu hợp đồng (bảng trong PR) — chưa người nào review code: review của bạn lúc merge là lần soát code duy nhất | Merge → Done |
 | PR `fix/staging-…` (draft) + `[AF:DEV] staging-fix` | DEV sửa pipeline staging đỏ do code/config đã có trên base, đã merge lên staging để gỡ chặn | Review rồi merge vào base (agent không merge) |
@@ -93,7 +95,7 @@ Một plugin dùng cho nhiều repo: tên cột, label, nhánh, lệnh check c�
 ### Board và nền tảng
 
 - `board.status` map stage của plugin sang **tên cột thật** của board (khớp từng ký tự). Đổi tên cột trên GitHub thì sửa luôn ở đây — `doctor` báo khi lệch.
-- **Nền tảng** (mobile, web, backend) là label `labels.platform`, một ticket gắn được nhiều label: `/agentflow:task` gợi ý theo nơi người dùng dùng, PO chốt; SA thêm khi thiết kế chạm nền tảng khác (thường là backend). Board bản cũ có field Platform: `/agentflow:init` chuyển giá trị sang label (`agentflow-board platform-migrate`) rồi xoá field khi bạn duyệt.
+- **Nền tảng** (mobile, web, backend) là label `labels.platform`, một ticket gắn được nhiều label: `/agentflow:task` gợi ý theo nơi người dùng dùng, PO chốt; SA thêm khi thiết kế chạm nền tảng khác (thường là backend).
 
 ### Staging
 
@@ -170,67 +172,57 @@ e2e_map:
 | `run.max_qc_rounds` | 2 | Số lần QC người fail trước khi escalate (`blocked` + mention PO) |
 | `run.context_budget` | 180000 | Context một lượt DEV; vượt thì DEV checkpoint, lượt sau context mới (`0` tắt) |
 
-Model và effort của SA, DEV, Audit **không** khai trong `agentflow.yaml`: plugin quyết (frontmatter agent; effort theo rủi ro của ticket do code chọn mỗi lượt), nên nâng plugin là mọi repo đồng bộ. Session của loop dùng model + effort mặc định của Claude Code trên máy bạn. Config cũ còn `run.models`, `run.max_review_rounds` ⇒ `/agentflow:doctor` cảnh báo, xoá được. Đặt `CLAUDE_CODE_EFFORT_LEVEL` (env hay `settings.json`) là đè effort của mọi agent: doctor cảnh báo. Đổi model DEV cho một ticket: `/agentflow:do #<n> --model <model>`. Cách chọn: [`ARCHITECTURE.md` §2](ARCHITECTURE.md#2-vai).
+Model và effort của SA, DEV, Audit **không** khai trong `agentflow.yaml`: plugin quyết (frontmatter agent; effort theo rủi ro của ticket do code chọn mỗi lượt), nên nâng plugin là mọi repo đồng bộ. Session của loop dùng model + effort mặc định của Claude Code trên máy bạn. Đặt `CLAUDE_CODE_EFFORT_LEVEL` (env hay `settings.json`) là đè effort của mọi agent: doctor cảnh báo. Đổi model DEV cho một ticket: `/agentflow:do #<n> --model <model>`. Cách chọn: [`ARCHITECTURE.md` §2](ARCHITECTURE.md#2-vai).
 
 ## Kiểm thử và cải tiến: `/agentflow:audit-improve`
 
-Một lệnh, một nơi giữ trạng thái: **issue chiến dịch** trên GitHub. Lệnh đi qua **từng tính năng** của sản phẩm (gom màn + nhóm API theo route). Mỗi lượt **kiểm thử tính năng đó theo từng role** cùng một hội đồng chuyên gia, lên ticket cho lỗi có bằng chứng, rồi test lại tính năng khi ticket của nó đã đóng. Bạn gõ lệnh hay launchd chạy tick thì đều đọc và ghi cùng issue đó, nên không audit lại vùng vừa test, không tạo trùng ticket. Mỗi lượt làm một bước rồi dừng, nên chết giữa chừng hay chạy lại đều an toàn.
+Một lệnh, hai dạng, một nơi giữ trạng thái: **issue chiến dịch** trên GitHub. Lệnh đi qua **từng tính năng** của sản phẩm (gom màn + nhóm API theo route). Với mỗi tính năng, tester **kiểm thử theo từng role** trên staging, hội đồng chuyên gia hội chẩn trên cùng bộ bằng chứng, rồi một biên tập gom các phát hiện thành **ticket cha + sub-issue** có bối cảnh lấy từ bằng chứng. Mỗi tính năng xong là được ghi ngay vào issue chiến dịch, nên chạy lại không audit lại vùng vừa test, không tạo trùng ticket; lệnh chết giữa chừng thì gõ lại để làm tiếp.
 
 ```
-/agentflow:audit-improve                         # một lượt có bạn: tính năng kế tiếp của plan
-/agentflow:audit-improve qa ux --focus "thanh toán"  # chỉ các vùng khớp luồng/màn/thư mục, hai lăng kính
-/agentflow:audit-improve --feature payment       # audit trọn một tính năng
-/agentflow:audit-improve arch product --max 8    # chỉ soát tĩnh
-/agentflow:audit-improve status | stop | resume  # tiến độ / dừng / chạy lại chiến dịch
-! agentflow-improve schedule install --every 60  # bạn tự cài: launchd chạy `claude -p "/agentflow:audit-improve tick"` mỗi 60 phút
+/agentflow:audit-improve                    # mọi tính năng còn việc: xác minh → chưa audit → đổi code
+/agentflow:audit-improve --feature payment  # trọn một tính năng (tên ở bảng Tính năng của issue chiến dịch)
 ```
+
+Lệnh trống bỏ qua tính năng còn ticket mở (đang sửa) và tính năng đã đạt. `--feature` chạy cả khi tính năng còn ticket mở. Ở `clarify.task: ask`, lệnh trình danh sách tính năng sẽ chạy và hỏi bạn **một lần** lúc đầu; sau đó chạy tới hết, không dừng hỏi.
 
 | Lăng kính | Vai | Soát gì |
 |---|---|---|
 | `qa` | Tester automation | Lỗi chức năng, sai quyền, dữ liệu lộ chéo theo role; lỗi hiển thị thấy rõ; độ phủ + độ vững của flow (id chết, `optional`/`retry` che lỗi, chọn bằng chữ, chờ cứng…); flow thăm dò đã pass thì đề xuất giữ lại làm regression |
 | `ux` | Expert UI/UX designer | Thứ bậc thị giác, nhịp/lưới, nhất quán component và token, trạng thái (loading/rỗng/lỗi), form, điều hướng, tiếp cận (tương phản, vùng chạm, nhãn), dark mode, dấu tiếng Việt; **mức production**: dấu vết prototype, design system, icon, asset, minh hoạ, nhận diện app (icon, splash, favicon), chữ chưa dịch hay trộn ngôn ngữ, so với hệ thiết kế trong code, chuẩn nền tảng (HIG, Material, WCAG) và app cùng lĩnh vực (`audit.benchmarks`); **sáng kiến đẹp hơn** chỉ dùng token/component sẵn có |
 | `product` | Expert Product development | Ma sát của từng role trên lần đi thật (số bước, chờ, ngõ cụt), vòng giá trị, niềm tin, đo lường còn thiếu; ý tưởng ba tầm có JTBD, giả thuyết, RICE, Kano |
-| `arch` (`eng`) | Expert engineering | **Nguyên nhân gốc** (`path:line`) của lỗi qa thấy, quyền chỉ kiểm ở client/thiếu kiểm chủ sở hữu, hotspot, phụ thuộc vòng, nuốt lỗi, N+1, CI thiếu check |
+| `arch` | Expert engineering | **Nguyên nhân gốc** (`path:line`) của lỗi qa thấy, quyền chỉ kiểm ở client/thiếu kiểm chủ sở hữu, hotspot, phụ thuộc vòng, nuốt lỗi, N+1, CI thiếu check |
 
-`qa` test trên staging + thiết bị khi có (thiếu `staging.url`, `maestro` hay thiết bị thì phần đó chỉ soát tĩnh). `ux`, `product`, `arch` đọc bằng chứng qa để lại; không chọn `qa` thì chúng soát ngay. Tính năng không có màn chỉ chạy `qa` + `arch`; lượt xác minh sau khi ticket đóng chỉ chạy `qa`.
+`qa` test trên staging + thiết bị khi có (thiếu `staging.url`, `maestro` hay thiết bị thì phần đó chỉ soát tĩnh). `ux`, `product`, `arch` đọc bằng chứng qa để lại. Tính năng không có màn chỉ chạy `qa` + `arch`; lượt xác minh sau khi ticket đóng chỉ chạy `qa`.
 
-**Bạn nhận được**: danh sách phát hiện xếp theo mức độ, mỗi mục có bằng chứng (ảnh, log, `path:line`).
-- Bạn gõ lệnh, `clarify.task: ask` ⇒ bạn chọn mục rồi xác nhận.
-- `auto`, hoặc tick của launchd ⇒ tự lấy mục cao + vừa.
+**Bạn nhận được**: ticket ở **Backlog**, mỗi ticket có bằng chứng (ảnh + state, log, flow tái hiện, `path:line`).
+- **Gom theo mục tiêu người dùng**: các mục cùng hành trình, cùng màn hay cùng nguyên nhân gốc thành một **issue cha** (Vấn đề và mục tiêu, Bằng chứng, Ngoài phạm vi, danh sách việc con) với **2–5 sub-issue**. Mỗi sub 1–10 AC theo chuẩn `/agentflow:task`; cả nhóm vừa **một PR** (tổng effort ≤ 6 điểm, S=1 · M=2 · L=4). Mục lẻ thành ticket riêng.
+- Code kiểm format trước khi tạo (`agentflow-audit tickets`): `ac-lint`, số sub, cỡ nhóm, mỗi mục cao/vừa nằm đúng một ticket hoặc có lý do không lên (trùng issue mở…). Biên tập lỗi thì mỗi mục cao/vừa thành một ticket riêng.
+- Mục thấp không cùng nhóm với mục nào chỉ vào Sổ phát hiện.
+- Priority theo mức độ, Size theo effort (không bao giờ option cuối). Ticket cấp trên là sub-issue của issue chiến dịch. Kéo issue cha sang Ready là làm cả nhóm trong một PR, một lượt test, một QC; hoàn thiện ticket trước khi kéo: `/agentflow:task #n`.
 
-Ticket tạo ở **Backlog**, là sub-issue của issue chiến dịch. Body issue chiến dịch giữ:
+Body issue chiến dịch giữ:
 - **Tính năng**: trạng thái (`chờ` → `đang sửa` → `xác minh` → `đạt`, `đổi code` khi file của nó đổi), lần audit, mức **Prototype** · **Beta** · **Production**, ticket.
 - **Bản đồ phủ**: vùng × role. `✓` đạt · `✗ #n` lỗi (ticket) · `⛔` bị chặn đúng quyền · `·` chưa test · `—` không áp dụng. Cột Mức giữ tới lần vùng được test lại.
-- **Sổ phát hiện**: lượt sau đọc lại để không tạo trùng và báo tái phát.
-
-Lần đầu, lệnh nhập Sổ phát hiện và Bản đồ phủ của các issue `Checklist cải tiến` do `/agentflow:checklist` (3.14–3.21) tạo.
+- **Sổ phát hiện**: lần chạy sau đọc lại để không tạo trùng và báo tái phát.
 
 Cấu hình trong khối `improve` của `agentflow.yaml`:
 
-- `improve.wip` (mặc định 3): số ticket của chiến dịch chạy pipeline cùng lúc, cũng là số PR bạn phải QC/merge. Chiến dịch còn ≥ 2 × `wip` ticket mở thì không tự audit thêm; `--feature`/`--focus` vẫn chạy.
+- `improve.wip` (mặc định 3): số ticket cấp trên của chiến dịch chạy pipeline cùng lúc, cũng là số PR bạn phải QC/merge.
 - `improve.auto_ready`: **bạn bật** để ticket khớp luật tự sang Ready, agent nhận ngay (comment `[AF:SPEC] auto-ready`). Luật mặc định:
-  - Bug sev cao/vừa, effort S/M;
+  - Bug sev cao/vừa, effort S/M; issue cha đi khi mọi sub đều khớp;
   - không chạm auth, quyền, thanh toán, migration, xoá dữ liệu, admin;
   - AC qua `ac-lint`; có label nền tảng.
 
   Tắt (mặc định) thì mọi ticket chờ bạn kéo.
-- `improve.features` gom thêm đoạn route/nhóm API vào một tính năng. `improve.max_areas`, `improve.lenses`, `improve.max_findings` chỉnh phạm vi mỗi lượt.
+- `improve.features` gom thêm đoạn route/nhóm API vào một tính năng. `improve.max_areas`, `improve.lenses`, `improve.max_findings` chỉnh phạm vi mỗi tính năng.
 
-**SA/DEV**: lượt audit không chạy SA/DEV. Ticket nó đưa vào Ready do [loop](#loop-agentflow-autorun) nhận; loop chưa cài thì báo cáo của lượt nhắc lệnh cài.
-
-Mỗi ngày bạn nhận một comment tổng hợp `[AF:IMPROVE] <ngày>` (ticket mới, ticket tự Ready, ticket chờ bạn kéo, PR chờ QC/merge).
+**SA/DEV**: lệnh không chạy SA/DEV. Ticket nó đưa vào Ready do [loop](#loop-agentflow-autorun) nhận; loop chưa cài thì báo cáo cuối nhắc lệnh cài.
 
 **Chuẩn bị**: tài khoản test cho từng role trong `staging.notes` (key `E2E_<ROLE>_EMAIL`…; role thiếu tài khoản thì lệnh chỉ đúng key cần thêm), thiết bị/simulator nếu muốn test mobile. Audit chỉ đọc repo và GitHub, không thanh toán/gửi thật trên staging. Dữ liệu nó tự tạo có tiền tố `af-audit-` và được dọn. Nó phải chờ khi DEV đang giữ thiết bị.
 
-**Chi phí**: bốn agent Opus mỗi lượt, qa lâu nhất (build app, chạy ≤ 25 flow, ≤ 40 ảnh); ux đọc ≤ 40 ảnh.
+**Chi phí**: mỗi tính năng tối đa năm agent Opus (qa, ux, product, arch, biên tập); qa lâu nhất (build app, chạy ≤ 25 flow, ≤ 40 ảnh), ux đọc ≤ 40 ảnh. Lệnh trống chạy lần lượt mọi tính năng còn việc nên có thể kéo dài nhiều giờ: máy phải thức. Không có trần ngân sách; muốn dừng thì ngắt session, lần sau gõ lại lệnh là làm tiếp. Chạy song song với `agentflow-autorun` hay `/agentflow:do` được: mỗi ticket chỉ một session giữ (claim).
 
-**Lưu ý vận hành**:
-- Không giới hạn ngân sách: chiến dịch chạy tới khi bạn `stop` (lệnh này còn gỡ lịch launchd trên máy). Trần nằm ở `wip` và các cổng của bạn.
-- Chạy song song với `agentflow-autorun` hay `/agentflow:do` được: mỗi ticket chỉ một session giữ (claim).
-- Lịch chạy không người nên cần quyền chạy sẵn (`--permission-mode`, mặc định `auto`); hook của plugin vẫn chặn merge, force-push, secret.
-- Máy phải thức; launchd không chạy chồng tick.
-
-Một lượt làm gì: [`ARCHITECTURE.md` §9](ARCHITECTURE.md#9-agentflowaudit-improve-bên-trong).
+Lệnh làm gì bên trong: [`ARCHITECTURE.md` §9](ARCHITECTURE.md#9-agentflowaudit-improve-bên-trong).
 
 ## Token GitHub và secret
 
@@ -243,12 +235,11 @@ Secret còn lại của plugin (Telegram) nằm trong block `env` của **`.clau
 ```bash
 read -s T && printf '%s\n' "$T" | agentflow-settings set-secret TELEGRAM_BOT_TOKEN   # tương tự TELEGRAM_CHAT_ID
 agentflow-settings show                                                             # cây key, value bị che
-agentflow-settings unset GITHUB_TOKEN                                               # xoá token cũ từ bản < 2.2
 ```
 
 Giá trị vừa ghi có hiệu lực ngay, không cần restart Claude Code. Lệnh cần secret trong `env` chạy qua `agentflow-settings exec -- <lệnh>`: giá trị trong file đè lên env cũ của session và không hiện ra transcript. Bật Telegram thì init chỉ xong khi file có cặp `TELEGRAM_*`; `/agentflow:doctor` báo ✗ khi thiếu.
 
-`env.GITHUB_TOKEN` / `env.GH_TOKEN` trong file này không còn được plugin đọc, nhưng Claude Code vẫn đưa chúng vào env của session nên chúng thắng tài khoản `gh` — `/agentflow:doctor` báo ⚠ khi còn.
+Plugin không đọc `env.GITHUB_TOKEN` / `env.GH_TOKEN` trong file này, nhưng Claude Code đưa chúng vào env của session nên chúng thắng tài khoản `gh` — `/agentflow:doctor` báo ⚠ khi có (`agentflow-settings unset GITHUB_TOKEN` để xoá).
 
 App id và tài khoản test của staging **không** nằm trong `env`: chúng ở secret folder `staging.notes` (xem [Staging](#staging)).
 
@@ -276,7 +267,7 @@ Session không đổi gì trên ticket của nó ⇒ ticket đó chờ `--retry`
 
 Mỗi ticket chỉ một session Claude giữ một lúc (**claim**): bạn gõ `/agentflow:do #42` trong lúc lịch đang chạy thì nhịp nền bỏ qua #42, và ngược lại (guard chặn spawn và `transition` của session khác, báo `[AF:claim]`). Claim hết khi agent trả `RESULT`, khi session đó tắt, hoặc sau 6 giờ; `agentflow-autorun claims` liệt kê.
 
-Lịch chạy không người nên cần quyền chạy sẵn (`--permission-mode`, mặc định `auto`; allow rule ở mục dưới); hook của plugin vẫn chặn merge, force-push, secret. `--max-budget-usd` đặt trần mỗi session. Máy phải thức. Plugin cập nhật thì lịch tự dùng bản mới Claude Code cài cho repo (`--plugin-dir` để ghim một thư mục). Log: `~/.claude/agentflow/autorun-<repo>.log`. Config cũ còn `run.parallel`, `run.max_tasks` ⇒ `/agentflow:doctor` cảnh báo, xoá được.
+Lịch chạy không người nên cần quyền chạy sẵn (`--permission-mode`, mặc định `auto`; allow rule ở mục dưới); hook của plugin vẫn chặn merge, force-push, secret. `--max-budget-usd` đặt trần mỗi session. Máy phải thức. Plugin cập nhật thì lịch tự dùng bản mới Claude Code cài cho repo (`--plugin-dir` để ghim một thư mục). Log: `~/.claude/agentflow/autorun-<repo>.log`.
 
 ## Chạy không cần bạn
 
@@ -301,7 +292,6 @@ Agent tự ghi friction vào journal (`~/.claude/agentflow/journal.jsonl`) mỗi
 | Bất cứ lỗi cấu hình nào | `/agentflow:doctor` — chỉ cách sửa từng dòng ✗/⚠ |
 | Thiếu scope, sai tài khoản GitHub | `agentflow-board whoami`, rồi Reconnect MCP (xem [Token GitHub và secret](#token-github-và-secret)) |
 | Loop dừng hỏi quyền | Thêm allow rule (xem [Chạy không cần bạn](#chạy-không-cần-bạn)) |
-| Ticket thiết kế trước 3.24 đứng ở In Review (`blocked`, `[AF:SYS] stuck` nói "chờ SA review code") | Bản 3.26 bỏ SA review code: đóng ticket, hoặc gỡ `agentflow` + `blocked` rồi kéo về Ready để SA thiết kế lại |
 | Ticket đứng yên | Xem label: `blocked` / `needs-info` → trả lời rồi bỏ label (xem [Việc của bạn trên board](#việc-của-bạn-trên-board)) |
 | Staging lệch master nhiều (code chưa đạt của ticket khác) | Tự reset nhánh staging — agent chỉ merge dồn, không bao giờ reset |
 | `blocked` vì cần wipe staging mà ticket khác đang In QC | Chờ QC xong rồi bỏ label, hoặc tự dispatch có wipe |
@@ -310,6 +300,6 @@ Agent tự ghi friction vào journal (`~/.claude/agentflow/journal.jsonl`) mỗi
 ## Tài liệu khác
 
 - [`ARCHITECTURE.md`](ARCHITECTURE.md) — bên trong chạy thế nào: vai, vòng đời ticket, git, staging, test, guard, thành phần.
-- [`DESIGN-NOTES.md`](DESIGN-NOTES.md) — vì sao thiết kế như vậy, Non-goals, giới hạn đã biết.
+- [`DESIGN-NOTES.md`](DESIGN-NOTES.md) — mục tiêu, Non-goals, giới hạn đã biết.
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — phát triển plugin, test, quy ước.
 - [`PRIVACY.md`](PRIVACY.md) — dữ liệu đi đâu.

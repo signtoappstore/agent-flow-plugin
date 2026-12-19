@@ -1,5 +1,5 @@
 """The e2e harness (tests/e2e/run.py) answers agentflow-board's reads and writes from the state its fake MCP server uses:
-agents write through `transition` and the orchestrator through `sys` since 3.23, so an e2e that only faked MCP tested the
+agents write through `transition` and the orchestrator through `sys`, so an e2e that only faked MCP tested the
 fallback, not the path that runs. No token spent."""
 
 import json
@@ -71,7 +71,7 @@ class BoardWritesReachTheFake(unittest.TestCase):
         self.assertTrue(self.state()["issue"]["comments"][-1]["body"].startswith("[AF:SYS] abort"))
 
     def test_finalize_closes_the_ticket_in_the_fake(self):
-        """3.24: code closes a ticket whose flows are green on the PR head — the e2e must see the same writes."""
+        """Code closes a ticket whose flows are green on the PR head — the e2e must see the same writes."""
         st, sha = self.state(), run.git(self.bare, "rev-parse", "feat/42-chia")
         st["status"] = "In Review"
         st["issue"]["labels"] = ["Feature", "agentflow"]

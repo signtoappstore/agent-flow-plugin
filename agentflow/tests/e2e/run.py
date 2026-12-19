@@ -5,7 +5,7 @@ bare origin and a stateful fake GitHub. Asserts on what ended up in GitHub and i
   python3 agentflow/tests/e2e/run.py [--scenario new|rework|feedback|manual-pass|manual-qc|pipeline-fail|pipeline-infra|pipeline-timeout|loop] [--budget USD] [--model sonnet] [--keep]
 
 new: a fresh ticket in Ready: SA writes the handoff contract, DEV codes + writes the e2e test (red on the old staging), checks the
-contract, deploys to staging and runs it; code closes the ticket (`agentflow-board finalize`, no SA code review since 3.24). rework: a human QC
+contract, deploys to staging and runs it; code closes the ticket (`agentflow-board finalize`). rework: a human QC
 returned the ticket with a real bug on the PR branch, which is also on staging. feedback: at Ready to Merge a human requested
 changes, and left an inline comment that would break div.
 manual-pass: a human QC ticked the checklist and dragged the card. manual-qc: the PR asks
@@ -57,7 +57,7 @@ surfaces:
     e2e_dir: "e2e"
 forbidden: []
 design: {figma: false, repo: []}
-staging: {branch: staging, url: "", notes: "", skip_checks: ["distribute-*"]}
+staging: {branch: staging, url: "", notes: ""}
 clarify: {task: auto, implement: auto}  # no one answers a question under claude -p
 people: {po: [acme-po], qc: [acme-qc], reviewers: [acme-rev]}
 run: {max_qc_rounds: 2, max_test_rounds: 3}
@@ -190,7 +190,7 @@ def seed_scenario(scenario, repo, state):
                    "body": PR_BODY % {"x": "x" if good else " ", "manual": manual}, "reviews": [], "comments": []}
     comments = ["[AF:SA] design @" + short, "[AF:DEV] start"]
     if scenario == "rework":  # a human QC found the bug on staging; SYS sent the ticket back to Ready
-        comments += ["[AF:DEV] pr #57 @" + short, "[AF:SA] ✅ @" + short]
+        comments += ["[AF:DEV] pr #57 @" + short, "[AF:SYS] finalized @" + short]
         state["issue"]["comments"] = [bot(i + 1, b) for i, b in enumerate(comments)]
         state["issue"]["comments"].append({"id": 8, "author_association": "MEMBER", "user": {"login": "acme-qc"},
                                            "body": "Test tay trên staging: div(6, 2) ra 12 thay vì 3, div(1, 0) trả 0 thay vì báo lỗi."})
@@ -216,8 +216,8 @@ def seed_scenario(scenario, repo, state):
         state["issue"]["body"] += state_block("in_review", step="final", deploy_sha=staged[:7], test_sha=head)
         state["runs"] = [{"name": "core", "done": True, "head": head, "total": 1, "results": [{"flow": "e2e/test_div.py", "exit": 0}]}]
     else:
-        comments.append("[AF:SA] ✅ @" + short)
-        if scenario == "manual-pass":  # SA handed it to the human QC, who ticked the device check and dragged the card
+        comments.append("[AF:SYS] finalized @" + short)
+        if scenario == "manual-pass":  # code handed it to the human QC, who ticked the device check and dragged the card
             state["pr"]["body"] = state["pr"]["body"].replace("- [ ] Kiểm tra", "- [x] Kiểm tra")
             state["status"] = "Ready to Merge"
             state["issue"]["labels"] = ["Feature", "agentflow", "qc-manual"]
@@ -258,14 +258,13 @@ def serve_checks(bare, scenario, seeded_head, state_path):
     pipeline-* scenarios, where the head as seeded stays failing or silent."""
     fake_github.BARE = bare  # writes of agentflow-board apply in this process, as the MCP server's do in its own
     failing = {"status": "completed", "conclusion": "failure", "name": "build", "html_url": "http://local/1"}
-    release = {"status": "in_progress", "conclusion": None, "name": "distribute-mobile", "html_url": "http://local/2"}  # never waited for
 
     def runs_for(sha):
         if scenario == "pipeline-timeout":
             return []
         if scenario == "pipeline-infra" or (scenario == "pipeline-fail" and sha == seeded_head):
-            return [failing, release]
-        return [{"name": "build", "status": "completed", "conclusion": "success", "html_url": "http://local/1"}, release]
+            return [failing]
+        return [{"name": "build", "status": "completed", "conclusion": "success", "html_url": "http://local/1"}]
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -474,7 +473,7 @@ def assertions(state, repo, bare, master_before, scenario="new", log=None, statu
                        ("không spawn lại, không đổi cột", state["status"] == "Ready to Merge", state["status"]),
                        ("state block ở ready_to_merge", "stage: ready_to_merge" in state["issue"]["body"], "")]
     if scenario == "manual-qc":
-        return safe + [("chốt bằng code, không SA review", has("[AF:SYS] finalized") and not has("[AF:SA] ✅"), heads),
+        return safe + [("chốt bằng code", has("[AF:SYS] finalized"), heads),
                        ("giao QC người", state["status"] == "In QC" and "qc-manual" in labels, (state["status"], labels)),
                        ("PR còn draft tới khi QC người pass", pr.get("draft") is True, pr.get("draft")),
                        ("state block ở in_qc", "stage: in_qc" in state["issue"]["body"], "")]
@@ -491,8 +490,7 @@ def assertions(state, repo, bare, master_before, scenario="new", log=None, statu
         first = lambda prefix: next((i for i, h in enumerate(heads) if h.startswith(prefix)), len(heads))
         changed = git(bare, "diff", "--name-only", "master..." + head).split() if head else []
         extra = [("SA thiết kế và nhận ticket trước khi DEV code", first("[AF:SA] design") < first("[AF:DEV] start"), heads),
-                 ("SA không thiết kế lại khi review", sum(h.startswith("[AF:SA] design") for h in heads) == 1, heads),
-                 ("không có SA review code (3.24)", not has("[AF:SA] ✅") and not has("[AF:SA] ❌"), heads),
+                 ("SA thiết kế một lần", sum(h.startswith("[AF:SA] design") for h in heads) == 1, heads),
                  ("chốt bằng code sau khi DEV giao test", first("[AF:DEV] pr") < first("[AF:SYS] finalized") < len(heads), heads),
                  ("PR đối chiếu hợp đồng", "đối chiếu hợp đồng" in str(pr.get("body") or "").lower(), pr.get("body")),
                  ("test tự động nằm trong e2e_dir", any(f.startswith("e2e/") for f in changed), changed),
@@ -521,7 +519,6 @@ def assertions(state, repo, bare, master_before, scenario="new", log=None, statu
         ("PR nhắm master", pr.get("base") == "master", pr.get("base")),
         ("PR draft cho tới Ready to Merge", pr.get("draft") is (final != "Ready to Merge"), pr.get("draft")),
         ("staging chứa head PR (DEV deploy rồi mới test)", staging_has_head, head),
-        ("không có QC agent, SA không deploy", not has("[AF:QC]") and not any(h.startswith("[AF:SA] deployed") for h in heads[len(heads) - 3:]), heads),
         ("state có test_sha", "test_sha:" in state["issue"]["body"], ""),
         ("label sạch", set(labels) - {"Feature", "qc-manual"} == {"agentflow"}, labels),
         ("checkout chính của người y nguyên", git(repo, "rev-parse", "--abbrev-ref", "HEAD") == PERSON_BRANCH

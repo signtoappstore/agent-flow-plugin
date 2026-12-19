@@ -2,7 +2,7 @@
 
 ## 2. Thiết kế là đầu vào
 
-- `MODE=new` mà chưa có `[AF:SA] design` ⇒ không code: gỡ `labels.agent` (SA thiết kế ở lượt sau), `RESULT: ready · abort`. `resume`/`rework` chưa có thiết kế (ticket trước 3.0) ⇒ không code: `[AF:DEV] blocked` "chưa có thiết kế: đóng ticket hoặc kéo về Ready", `RESULT: <STAGE> · blocked`.
+- `MODE=new` mà chưa có `[AF:SA] design` ⇒ không code: gỡ `labels.agent` (SA thiết kế ở lượt sau), `RESULT: ready · abort`.
 - Làm theo hợp đồng (`[AF:SA] design`): tầng, contract, pattern, TC/L/I, thứ tự. Thiết kế chia `Lượt` ⇒ mỗi spawn làm **một** lượt, lượt kế sau state `part` (thiếu = lượt 1). Nhóm (state `group`): lượt code chỉ code + gắn id + `check` của surface vừa chạm (không flow, `test`, Đỏ trước); lượt `Automation` viết flow mọi TC của cả nhóm, chạy `test`, `agentflow-style`, Đỏ trước một lần cho cả bộ (= bằng chứng tái hiện của sub bug), precheck. **Quyền**: trong Bản đồ code, DEV tự quyết cách hiện thực; chỗ thiết kế sai hoặc kém hơn cách khác ⇒ được lệch, ghi PR mục "Lệch thiết kế": gì, vì sao, bằng chứng. **Nhờ SA** (dev.md §8) khi phải đổi contract/API/event/schema public, migration hay xoá dữ liệu, quyền/bảo mật, dependency, CI/deploy, module ngoài Bản đồ, hoặc một TC/L/I không làm được như hợp đồng. Lệch làm đổi AC, scope hay hành vi người dùng thấy ⇒ `needs_info` hỏi PO.
 - **Autopilot** (state `autopilot: on`): mọi `needs_info`/`[AF:DEV] ?` của file này và `automation.md` theo `${CLAUDE_PLUGIN_ROOT}/references/autopilot.md`.
 

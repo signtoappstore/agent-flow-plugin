@@ -25,10 +25,15 @@ rank and file as tickets. Which areas a run tests, and the coverage map across r
         emoji as icons), assets (heavy, raster icons, @2x/@3x and Android densities, unused, missing), app identity (app
         icon, splash, favicon, manifest, share image), brand fonts, copy (l10n, hardcoded text, Vietnamese mixed with
         English), screens without loading/empty/error states, tracking and crash reporting; --map adds the signals of each area
-  findings FILE ... [--body ID]
+  findings FILE ... [--body ID] [--out FILE]
         check + merge the auditors' findings files into one ranked index (one JSON line; exit 1 with errors to fix);
         a finding with `- extends: <lens>:F<k>` adds an expert's view to that finding (panel); --body ID prints that
-        finding's ticket body
+        finding's ticket body; --out FILE writes the index there and prints only its counts
+  tickets DIR [--body T<k>[.<j>]]
+        check the editor's DIR/tickets.md against the findings of DIR/findings/*.md: tickets grouped by user goal, a
+        parent with 2–5 sub-issues small enough for one PR, or a standalone ticket; every cao/vừa finding in exactly one
+        ticket or under `## Không lên ticket`; each body passes ac-lint (one JSON line; exit 1 with errors to fix);
+        --body prints a ticket's resolved body
 
 Run it inside the audit worktree (`agentflow-base audit`): git there sees origin/<base>, not the person's checkout.
 Numbers say where to look, not what is wrong: the auditor reads the code before it writes a finding.
@@ -2053,28 +2058,25 @@ def rank(item):
     return SEV[item["sev"]], regressed, -len(item.get("panel", [])), EFFORT[item["effort"]], -score_of(item), item["id"]
 
 
-def cmd_findings(a):
-    platforms = []
+def repo_cfg():
     root = afconfig.repo_root()
-    if root:
-        try:
-            platforms = list(afconfig.platform_labels(afconfig.load_config(root) or {}))
-        except ValueError:
-            platforms = []
+    try:
+        return (afconfig.load_config(root) or {}) if root else {}
+    except ValueError:
+        return {}
+
+
+def collect(files, platforms):
+    """The findings of the auditors' files, views joined and duplicates (same fp) merged: (ranked items, alias, grades,
+    errors). `alias` sends a view or a merged duplicate to the finding that carries it."""
     items, errors, grades = [], [], []
-    for path in a.files:
+    for path in files:
         found, bad, graded = parse_findings(path, platforms)
         items += found
         errors += bad
         grades += graded
     alias = {i["id"]: i["extends"] for i in items if "extends" in i}
     items = join_panel(items, errors)
-    if a.body:
-        hit = next((i for i in items if i["id"] == a.body), None)
-        if not hit:
-            emit({"error": "không có mục %s (đúng dạng: <lens>:F<k>)" % a.body}, 3)
-        print(hit["body"])
-        return
     merged = {}
     for item in sorted(items, key=lambda i: SEV[i["sev"]]):
         kept = merged.get(item["fp"])
@@ -2086,13 +2088,225 @@ def cmd_findings(a):
             continue
         merged[item["fp"]] = item
     ranked = sorted(merged.values(), key=rank)
-    ready = check_grades(grades, ranked, alias, errors)
+    return ranked, alias, check_grades(grades, ranked, alias, errors), errors
+
+
+def index_of(ranked, ready, errors):
     counts = collections.Counter(i["sev"] for i in ranked)
     roles = collections.Counter(r for i in ranked for r in i["roles"])
-    emit({"count": len(ranked), "by_sev": dict(counts), "by_lens": dict(collections.Counter(i["lens"] for i in ranked)),
-          "by_role": dict(roles), "panel": sum(1 for i in ranked if len(i.get("panel", [])) > 1),
-          "ready": ready, "by_level": dict(collections.Counter(g["level"] for g in ready)),
-          "findings": [{k: v for k, v in i.items() if k != "body"} for i in ranked], "errors": errors}, 1 if errors else 0)
+    return {"count": len(ranked), "by_sev": dict(counts), "by_lens": dict(collections.Counter(i["lens"] for i in ranked)),
+            "by_role": dict(roles), "panel": sum(1 for i in ranked if len(i.get("panel", [])) > 1),
+            "ready": ready, "by_level": dict(collections.Counter(g["level"] for g in ready)),
+            "findings": [{k: v for k, v in i.items() if k != "body"} for i in ranked], "errors": errors}
+
+
+def cmd_findings(a):
+    ranked, alias, ready, errors = collect(a.files, list(afconfig.platform_labels(repo_cfg())))
+    if a.body:
+        hit = next((i for i in ranked if i["id"] == resolve(a.body, alias)), None)
+        if not hit:
+            emit({"error": "không có mục %s (đúng dạng: <lens>:F<k>)" % a.body}, 3)
+        print(hit["body"])
+        return
+    index = index_of(ranked, ready, errors)
+    if a.out:
+        with open(a.out, "w", encoding="utf-8") as fh:
+            json.dump(index, fh, ensure_ascii=False)
+        index = {k: index[k] for k in ("count", "by_sev", "by_lens", "panel", "by_level")}
+        index["errors"] = [e.get("id", e.get("file")) for e in errors]
+    emit(index, 1 if errors else 0)
+
+
+# ── tickets: the editor's grouping of one feature's findings ────────────────
+
+TICKET_HEAD = re.compile(r"^## (T(\d+)(?:\.(\d+))?)\.\s+(.+?)\s*$", re.M)
+SKIP_HEAD = "Không lên ticket"
+SKIP_ROW = re.compile(r"^- ((?:qa|ux|arch|product):F\d+)\s*[—:-]+\s*(.+?)\s*$", re.M)
+DUPE = re.compile(r"đã có #(\d+)")
+GOAL = re.compile(r"^###\s+Vấn đề", re.M)
+AC_LINE = re.compile(r"^\s*[-*] \[[ xX]\]", re.M)
+SUBS = (2, 5)  # sub-issues of one parent: a parent is one PR, one test pass, one QC
+POINTS = {"S": 1, "M": 2, "L": 4}
+GROUP_POINTS = 6  # effort of a parent's subs together: more does not fit one PR
+
+
+def size_of(points):
+    return "S" if points <= 1 else "M" if points <= 3 else "L"
+
+
+def board_module():
+    """agentflow-board as a module, for its ac-lint: one implementation of the AC standard."""
+    import importlib.machinery
+    import importlib.util
+    path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "agentflow-board")
+    loader = importlib.machinery.SourceFileLoader("agentflow_board", path)
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(module)
+    return module
+
+
+def parse_tickets(text):
+    """`## T<k>. <title>` a ticket, `## T<k>.<j>. <title>` its sub-issue; `- findings:`, `- type:` lines, then the body.
+    `## Không lên ticket`: `- <id> — <why>`."""
+    heads = list(TICKET_HEAD.finditer(text))
+    rows = []
+    for i, m in enumerate(heads):
+        block = text[m.end():heads[i + 1].start() if i + 1 < len(heads) else len(text)]
+        block = re.split(r"^## (?!T\d)", block, flags=re.M)[0].strip("\n").split("\n")
+        meta, j = {}, 0
+        while j < len(block) and META.match(block[j]):
+            key, value = META.match(block[j]).groups()
+            meta[key] = value
+            j += 1
+        rows.append({"key": m.group(1), "top": int(m.group(2)), "sub": int(m.group(3)) if m.group(3) else None,
+                     "title": m.group(4), "ids": [x.strip() for x in meta.get("findings", "").split(",") if x.strip()],
+                     "type": meta.get("type", "").strip(), "body": "\n".join(block[j:]).strip()})
+    skipped = [{"id": fid, "why": why, "dupe": int(DUPE.search(why).group(1)) if DUPE.search(why) else None}
+               for fid, why in SKIP_ROW.findall(section(text, SKIP_HEAD))]
+    return rows, skipped
+
+
+def _resolve_ticket(row, by_id, alias, errors):
+    """A standalone ticket or a sub: its findings, the worst sev, effort points, platforms, roles, fps, body."""
+    items, where = [], {"id": row["key"]}
+    for fid in row["ids"]:
+        item = by_id.get(resolve(fid, alias))
+        if not item:
+            errors.append(dict(where, error="findings: không có mục %s" % fid))
+        elif item not in items:
+            items.append(item)
+    if not row["ids"]:
+        errors.append(dict(where, error="thiếu `- findings:` (ticket lẻ và sub mang mục của mình)"))
+    if not items:
+        return None
+    items.sort(key=rank)
+    body = row["body"]
+    if not body:
+        if len(items) > 1:
+            errors.append(dict(where, error="gộp %d mục ⇒ viết body chung (một bộ AC)" % len(items)))
+        body = items[0]["body"]
+    kind = row["type"] or items[0]["type"]
+    if kind not in TYPES:
+        errors.append(dict(where, error="type phải là %s" % " | ".join(TYPES)))
+    points = sum(POINTS[i["effort"]] for i in items)
+    return {"key": row["key"], "title": row["title"], "type": kind, "sev": items[0]["sev"],
+            "effort": size_of(points) if len(items) > 1 else items[0]["effort"],
+            "platform": sorted({p for i in items for p in i["platform"]}), "roles": sorted({r for i in items for r in i["roles"]}),
+            "fp": items[0]["fp"], "ids": [i["id"] for i in items], "body": body}
+
+
+def plan_tickets(directory, cfg=None, lint=True):
+    """The editor's tickets of one feature, resolved and checked: {tickets, skipped, noted, errors, warnings}."""
+    cfg = repo_cfg() if cfg is None else cfg
+    files = sorted(os.path.join(directory, "findings", f) for f in os.listdir(os.path.join(directory, "findings"))
+                   if f.endswith(".md")) if os.path.isdir(os.path.join(directory, "findings")) else []
+    ranked, alias, ready, ferrors = collect(files, list(afconfig.platform_labels(cfg)))
+    by_id = {i["id"]: i for i in ranked}
+    errors, warnings = [], []
+    try:
+        with open(os.path.join(directory, "tickets.md"), encoding="utf-8") as fh:
+            text = fh.read()
+    except OSError as err:
+        return {"tickets": [], "skipped": [], "noted": [], "errors": [{"error": "không đọc được tickets.md: %s" % err}],
+                "warnings": [], "findings": ranked, "ready": ready, "finding_errors": ferrors}
+    rows, skipped = parse_tickets(text)
+    if not rows:
+        errors.append({"error": "không có ticket `## T<k>. <tiêu đề>` nào"})
+    tops = collections.OrderedDict((r["top"], r) for r in rows if r["sub"] is None)
+    subs = collections.defaultdict(list)
+    for r in rows:
+        if r["sub"] is not None:
+            if r["top"] not in tops:
+                errors.append({"id": r["key"], "error": "sub của T%d nhưng không có `## T%d.`" % (r["top"], r["top"])})
+            else:
+                subs[r["top"]].append(r)
+    bd = board_module() if lint else None
+    lang = str(cfg.get("lang") or "vi")
+
+    def check(t, kind_rows):
+        if len(t["title"]) > 90:
+            errors.append({"id": t["key"], "error": "tiêu đề > 90 ký tự"})
+        if len(t["body"]) > BODY_MAX:
+            errors.append({"id": t["key"], "error": "body %d ký tự > %d" % (len(t["body"]), BODY_MAX)})
+        if "agentflow:state" in t["body"]:
+            errors.append({"id": t["key"], "error": "body không được chứa state block"})
+        if bd and kind_rows:
+            res = bd.ac_lint(t["body"], t["type"].lower(), lang)
+            t["ac"] = res["ac"]
+            errors.extend({"id": t["key"], "error": "ac-lint: %s" % e} for e in res["errors"])
+            warnings.extend({"id": t["key"], "warning": w} for w in res["warnings"])
+
+    tickets = []
+    for top, row in tops.items():
+        children = subs.get(top) or []
+        if not children:
+            t = _resolve_ticket(row, by_id, alias, errors)
+            if t:
+                check(t, True)
+                tickets.append(dict(t, subs=[]))
+            continue
+        where = {"id": row["key"]}
+        if row["ids"]:
+            errors.append(dict(where, error="cha không mang `- findings:` — mục nằm ở sub"))
+        if not (SUBS[0] <= len(children) <= SUBS[1]):
+            errors.append(dict(where, error="%d sub — một cha %d–%d sub (1 sub ⇒ viết thành ticket lẻ; nhiều hơn ⇒ tách cha "
+                                            "theo mục tiêu)" % (len(children), SUBS[0], SUBS[1])))
+        if not GOAL.search(row["body"]):
+            errors.append(dict(where, error="body cha thiếu `### Vấn đề và mục tiêu`"))
+        if AC_LINE.search(row["body"]):
+            errors.append(dict(where, error="cha không có AC `- [ ]` — AC nằm ở từng sub"))
+        kids = [k for k in (_resolve_ticket(c, by_id, alias, errors) for c in children) if k]
+        for k in kids:
+            check(k, True)
+        points = sum(POINTS[k["effort"]] for k in kids)
+        if points > GROUP_POINTS:
+            errors.append(dict(where, error="nhóm %d điểm effort (S=1, M=2, L=4) > %d — quá một PR: tách cha hoặc để mục L "
+                                            "thành ticket lẻ" % (points, GROUP_POINTS)))
+        kinds = {k["type"] for k in kids}
+        parent = {"key": row["key"], "title": row["title"], "body": row["body"],
+                  "type": row["type"] or (kinds.pop() if len(kinds) == 1 else "Improvement"),
+                  "sev": min((k["sev"] for k in kids), key=SEV.get, default="thấp"), "effort": size_of(points),
+                  "platform": sorted({p for k in kids for p in k["platform"]}), "roles": sorted({r for k in kids for r in k["roles"]}),
+                  "fp": "nhóm", "ids": [], "subs": kids}
+        check(parent, False)
+        tickets.append(parent)
+    placed = collections.Counter(fid for t in tickets for x in [t] + t["subs"] for fid in x["ids"])
+    for fid, n in placed.items():
+        if n > 1:
+            errors.append({"id": fid, "error": "mục nằm ở %d ticket — mỗi mục đúng một chỗ" % n})
+    skip_ids = set()
+    for s in skipped:
+        target = resolve(s["id"], alias)
+        if target not in by_id:
+            errors.append({"id": s["id"], "error": "Không lên ticket: không có mục đó"})
+        elif target in placed:
+            errors.append({"id": s["id"], "error": "vừa ở ticket vừa ở Không lên ticket"})
+        s["id"] = target
+        skip_ids.add(target)
+    for item in ranked:
+        if SEV[item["sev"]] <= 1 and item["id"] not in placed and item["id"] not in skip_ids:
+            errors.append({"id": item["id"], "error": "mục %s chưa có chỗ: đưa vào một ticket, hoặc `## %s` kèm lý do"
+                                                      % (item["sev"], SKIP_HEAD)})
+    noted = [i["id"] for i in ranked if i["id"] not in placed and i["id"] not in skip_ids]
+    return {"tickets": tickets, "skipped": skipped, "noted": noted, "errors": errors, "warnings": warnings,
+            "findings": ranked, "ready": ready, "finding_errors": ferrors}
+
+
+def cmd_tickets(a):
+    plan = plan_tickets(a.dir)
+    if a.body:
+        hit = next((x for t in plan["tickets"] for x in [t] + t["subs"] if x["key"] == a.body), None)
+        if not hit:
+            emit({"error": "không có ticket %s" % a.body}, 3)
+        print(hit["body"])
+        return
+    out = {"tickets": [{"key": t["key"], "title": t["title"], "type": t["type"], "sev": t["sev"], "effort": t["effort"],
+                        "ids": t["ids"], "ac": t.get("ac"),
+                        "subs": [{k: s.get(k) for k in ("key", "title", "type", "sev", "effort", "ids", "ac")} for s in t["subs"]]}
+                       for t in plan["tickets"]],
+           "skipped": plan["skipped"], "noted": plan["noted"], "errors": plan["errors"], "warnings": plan["warnings"],
+           "finding_errors": plan["finding_errors"]}
+    emit(out, 1 if plan["errors"] else 0)
 
 
 def main(argv=None):
@@ -2115,8 +2329,13 @@ def main(argv=None):
     s = sub.add_parser("findings", help="kiểm + gộp file phát hiện của auditor")
     s.add_argument("files", nargs="+")
     s.add_argument("--body", help="in body ticket của một mục, vd qa:F2")
+    s.add_argument("--out", help="ghi index vào file, chỉ in số đếm")
+    s = sub.add_parser("tickets", help="kiểm bản ticket của biên tập (DIR/tickets.md) với phát hiện của DIR/findings/")
+    s.add_argument("dir")
+    s.add_argument("--body", help="in body đã ghép của một ticket, vd T1.2")
     a = p.parse_args(argv)
-    {"scan": cmd_scan, "flows": cmd_flows, "map": cmd_map, "ready": cmd_ready, "findings": cmd_findings}[a.cmd](a)
+    {"scan": cmd_scan, "flows": cmd_flows, "map": cmd_map, "ready": cmd_ready, "findings": cmd_findings,
+     "tickets": cmd_tickets}[a.cmd](a)
 
 
 if __name__ == "__main__":

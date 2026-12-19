@@ -67,9 +67,9 @@ class Classify(unittest.TestCase):
         self.assertEqual((self.bucket(row("in_progress", ["agentflow"])), self.rank(row("in_progress", ["agentflow"]))), ("work", 3))
         self.assertEqual(self.bucket(row("in_progress")), "skip")  # a person works it
         self.assertEqual(self.rank(row("in_progress", ["agentflow"], state={"assist": "asked"})), 2)  # SA assist
-        # designed before 3.24 (step: code, waiting on an SA code review that no longer exists): blocked in code, no session
+        # In Review off the verify/final step: blocked in code, no session
         self.assertEqual((self.bucket(row("in_review", ["agentflow"])), self.move(row("in_review", ["agentflow"]))), ("work", "stuck"))
-        self.assertIn("3.24", au.classify(row("in_review", ["agentflow"], state={"step": "code"}), LAB, "me")[4])
+        self.assertIn("'code'", au.classify(row("in_review", ["agentflow"], state={"step": "code"}), LAB, "me")[4])
         for step in ("verify", "final"):
             r = row("in_review", ["agentflow"], state={"step": step})
             self.assertEqual(self.bucket(r, flows_running=True), "flows")  # waited for in code, not by a session
@@ -307,7 +307,7 @@ class Tick(unittest.TestCase):
 
     def args(self, **kw):
         return SimpleNamespace(**dict(dict(max_sessions=10, wait_flows=120, retry=60, session_timeout=360, permission_mode="auto",
-                                           max_budget_usd=None, plugin_dir=None, run_args="", dry_run=False), **kw))
+                                           max_budget_usd=None, plugin_dir=None, dry_run=False), **kw))
 
     def tick(self, **kw):
         return au.tick(self.args(**kw), {}, os.path.join(self.home, "repo"))
@@ -436,14 +436,6 @@ class Tick(unittest.TestCase):
             self.tick()
         self.assertEqual(self.cleans, [([3], False)])
 
-    def test_the_memo_of_the_whole_board_park_is_dropped(self):
-        f = au.files(os.path.join(self.home, "repo"))
-        au.memo(f, {"stuck_fp": "x", "retry_after": time.time() + 999})  # written by 3.20–3.24
-        self.boards = [self.board(42, t42="a"), self.board(t42="b")]
-        self.tick()
-        self.assertEqual(self.sessions, [42])
-        self.assertNotIn("stuck_fp", au.memo(f))
-
     def test_clean_keeps_unpushed_work_and_says_so_once(self):
         f = au.files(os.path.join(self.home, "repo"))
         mem = {}
@@ -504,12 +496,6 @@ class Session(unittest.TestCase):
                     self.assertEqual(au.run_session(a, tmp, f, 42), 124)
                     self.assertLess(time.time() - started, 25)
 
-    def test_an_old_schedule_still_starts(self):
-        """A launchd job installed by 3.20–3.24 passes --run-args: the tick still parses, the value is not used."""
-        with mock.patch.object(au, "cmd_tick") as tick:
-            au.main(["tick", "--run-args", "--max 3", "--max-sessions", "4"])
-        self.assertEqual(tick.call_args[0][0].max_sessions, 4)
-
 
 class Runner(unittest.TestCase):
     def test_a_live_runner_of_the_ticket_counts(self):
@@ -536,7 +522,7 @@ class Runner(unittest.TestCase):
 class Schedule(unittest.TestCase):
     def args(self, **kw):
         return SimpleNamespace(**dict(dict(every=15, max_sessions=10, wait_flows=120, retry=60, session_timeout=360,
-                                           permission_mode="auto", max_budget_usd=None, plugin_dir=None, run_args=""), **kw))
+                                           permission_mode="auto", max_budget_usd=None, plugin_dir=None), **kw))
 
     def test_plist_runs_the_shim_every_interval_never_claude_directly(self):
         f = au.files("/w/foxygym")

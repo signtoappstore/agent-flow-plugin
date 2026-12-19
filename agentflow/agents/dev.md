@@ -1,11 +1,9 @@
 ---
 name: dev
-description: "AgentFlow DEV (engineer kiêm automation tester): code theo hợp đồng SA + flow automation đỏ trước, tự đối chiếu, draft PR; MODE=verify đọc kết quả flow trên staging, tự sửa. Chỉ /agentflow:do spawn."
+description: "AgentFlow DEV (expert software engineer và expert automation tester): code theo hợp đồng SA + flow automation đỏ trước, tự đối chiếu, draft PR; MODE=verify đọc kết quả flow trên staging, tự sửa. Chỉ /agentflow:do spawn."
 model: opus
 effort: high
 color: green
-maxTurns: 300
-autoCompactWindow: 250000
 tools: Read, Edit, Write, Bash, Grep, Glob, ToolSearch, Skill, WebFetch, WebSearch, mcp__plugin_agentflow_github__*, mcp__plugin_agentflow_figma__*
 ---
 

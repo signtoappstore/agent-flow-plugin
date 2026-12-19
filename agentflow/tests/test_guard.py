@@ -210,13 +210,11 @@ ROLES = [  # role, want, tool, input
     (None, "ALLOW", "Bash", {"command": "agentflow-board sys o/r --issue 42 qc-manual-pass"}),
     ("sa", "BLOCK", "Bash", {"command": "agentflow-board finalize o/r --issue 42"}),
     (None, "ALLOW", "Bash", {"command": "agentflow-board finalize o/r --issue 42"}),
-    # 3.26: the orchestrator asks `next` for the step; an agent ends with RESULT instead of moving the ticket on itself
+    # The orchestrator asks `next` for the step; an agent ends with RESULT instead of moving the ticket on itself
     ("dev", "BLOCK", "Bash", {"command": "agentflow-board next . --issue 42"}), ("sa", "BLOCK", "Bash", {"command": "agentflow-board next o/r --issue 42 --prev k"}),
     (None, "ALLOW", "Bash", {"command": "agentflow-board next . --issue 42 --tick"}),
-    (None, "ALLOW", "Bash", {"command": "agentflow-improve plan o/r --map /tmp/af-improve/map.json"}),
-    (None, "ALLOW", "Bash", {"command": "agentflow-improve record o/r --feature auth --kind audit --sha abc"}),
-    (None, "ALLOW", "Bash", {"command": "agentflow-improve schedule uninstall"}),
-    (None, "BLOCK", "Bash", {"command": "agentflow-improve schedule install --every 60"}),
+    (None, "ALLOW", "Bash", {"command": "agentflow-improve next o/r --map /tmp/af-audit-r/map.json --out /tmp/af-audit-r --sha abc"}),
+    (None, "ALLOW", "Bash", {"command": "agentflow-improve file o/r --dir /tmp/af-audit-r/auth"}),
     (None, "ALLOW", "Bash", {"command": "agentflow-autorun wake"}),
     (None, "ALLOW", "Bash", {"command": "agentflow-autorun schedule status"}),
     (None, "ALLOW", "Bash", {"command": "agentflow-autorun schedule uninstall"}),
@@ -227,17 +225,17 @@ ROLES = [  # role, want, tool, input
     (None, "BLOCK", "Bash", {"command": "agentflow-autorun claims --clear 42"}),
     ("dev", "BLOCK", "Bash", {"command": "agentflow-autorun wake"}),
     ("audit", "ALLOW", "Bash", {"command": "agentflow-improve features --map /tmp/af-improve/map.json"}),
-    ("audit", "BLOCK", "Bash", {"command": "agentflow-improve record o/r --feature auth --kind audit --sha abc"}),
-    ("dev", "BLOCK", "Bash", {"command": "agentflow-improve pause o/r"}),
+    ("audit", "BLOCK", "Bash", {"command": "agentflow-improve file o/r --dir /tmp/af-audit-r/auth"}),
+    ("audit", "BLOCK", "Bash", {"command": "agentflow-improve next o/r --map /tmp/af-audit-r/map.json --out /tmp/af-audit-r --sha abc"}),
+    ("dev", "BLOCK", "Bash", {"command": "agentflow-improve file o/r --dir /tmp/af-audit-r/auth"}),
     ("dev", "BLOCK", "Bash", {"command": "agentflow-board transition o/r --issue 42 --expect in_review --draft false --status ready_to_merge"}),
     ("dev", "ALLOW", "Bash", {"command": "agentflow-board transition o/r --issue 42 --expect in_progress --set stage=in_review --comment-file - --status in_review <<'EOF'\n[AF:DEV] pr #57 @abc\nEOF"}),
-    ("sa", "BLOCK", "Bash", {"command": "agentflow-board transition o/r --issue 42 --expect in_review --draft false --status ready_to_merge"}),  # 3.26: finalize undrafts
+    ("sa", "BLOCK", "Bash", {"command": "agentflow-board transition o/r --issue 42 --expect in_review --draft false --status ready_to_merge"}),  # finalize undrafts
     ("dev", "ALLOW", "Bash", {"command": "agentflow-board context o/r --issue 42"}),
     ("audit", "BLOCK", "Bash", {"command": "agentflow-board transition o/r --issue 42 --status done"}),
     ("dev", "BLOCK", "Bash", {"command": "agentflow-e2e stop --issue 43"}),
     ("dev", "ALLOW", "Bash", {"command": "agentflow-e2e run --issue 42 --dir /x --reset --after-deploy abc .maestro/a.yaml"}),
     (None, "ALLOW", "Bash", {"command": "agentflow-e2e stop --issue 42"}),
-    ("dev", "BLOCK", "Bash", {"command": "agentflow-board platform-migrate https://github.com/orgs/o/projects/1 --repo o/r --yes"}),
     ("dev", "ALLOW", "Bash", {"command": "cd .claude/worktrees/af-7 && mv a.ts b.ts"}),
     ("sa", "BLOCK", "Bash", {"command": "git push origin feat/1"}),
     ("sa", "BLOCK", "Bash", {"command": "git merge origin/feat/1"}),
@@ -306,7 +304,7 @@ ROLES = [  # role, want, tool, input
     ("dev", "BLOCK", "Write", {"file_path": ".claude/worktrees/af-7/a.py", "content": "T = '%s'" % FAKE_PAT}),
     (None, "ALLOW", "Edit", {"file_path": ".claude/settings.json", "new_string": '"model": "opus"'}),
     (None, "BLOCK", "Edit", {"file_path": ".claude/settings.json", "new_string": '"disableAllHooks": true'}),
-    # SA reads and designs: no file, no push, no merge, no undraft (3.26: the code close undrafts, `agentflow-board finalize`)
+    # SA reads and designs: no file, no push, no merge, no undraft (the code close undrafts, `agentflow-board finalize`)
     ("sa", "BLOCK", "Bash", {"command": "git -C %s push origin HEAD:staging" % STAGING_WT}), ("sa", "BLOCK", "Bash", {"command": "git -C %s merge --no-ff --no-edit origin/feat/1" % STAGING_WT}),
     ("sa", "BLOCK", "Bash", {"command": "git worktree add -q --detach %s origin/staging" % STAGING_WT}), ("sa", "BLOCK", "Edit", {"file_path": STAGING_WT + "/src/a.ts"}),
     ("sa", "BLOCK", "Bash", {"command": "sed -i s/a/b/ %s/README.md" % STAGING_WT}), ("sa", "ALLOW", "Write", {"file_path": "/tmp/af-7-review.md"}),
@@ -319,7 +317,7 @@ ROLES = [  # role, want, tool, input
     ("dev", "BLOCK", "Bash", {"command": "git worktree add -q --detach .claude/worktrees/af-9 origin/staging"}), ("dev", "ALLOW", "Bash", {"command": "git worktree remove --force %s" % STAGING_WT}),
     ("dev", "ALLOW", "Bash", {"command": "git -C %s merge --no-ff --no-edit origin/feat/7-x" % STAGING_WT}), ("dev", "ALLOW", "Bash", {"command": "git -C %s commit --no-edit" % STAGING_WT}),
     ("dev", "ALLOW", "Bash", {"command": 'git -C %s merge --no-ff --no-edit -m "af: deploy feat/7-x [skip ci]" origin/feat/7-x' % STAGING_WT}),
-    # 3.18: staging catches up with the base first; a staging fix rides a PR of its own from af-<n>-fix
+    # Staging catches up with the base first; a staging fix rides a PR of its own from af-<n>-fix
     ("dev", "ALLOW", "Bash", {"command": 'git -C %s merge --no-edit -m "af: sync master [skip ci]" origin/master' % STAGING_WT}),
     ("dev", "ALLOW", "Bash", {"command": "git -C %s merge --no-edit origin/fix/staging-ci" % STAGING_WT}),
     ("dev", "ALLOW", "Bash", {"command": 'git -C %s commit -qam "af: staging-fix kiểu TrainPick [skip ci]"' % STAGING_WT}),
@@ -333,7 +331,7 @@ ROLES = [  # role, want, tool, input
     ("dev", "ALLOW", "Bash", {"command": "WT=%s; git -C \"$WT\" push origin HEAD:staging" % STAGING_WT}), ("dev", "ALLOW", "Edit", {"file_path": STAGING_WT + "/src/a.ts"}),
     ("dev", "BLOCK", "Bash", {"command": "git -C %s push origin HEAD:feat/7-x" % STAGING_WT}), ("dev", "BLOCK", "Bash", {"command": "git -C .claude/worktrees/af-7 push origin HEAD:staging"}),
     ("dev", "BLOCK", "Bash", {"command": "git -C .claude/worktrees/af-7 merge origin/staging"}), ("dev", "BLOCK", "Edit", {"file_path": ".claude/worktrees/af-7-qc/src/a.ts"}),
-    # holes an independent review found in the 3.0 deploy rules
+    # holes an independent review found in the deploy rules
     ("dev", "BLOCK", "Bash", {"command": "git -C .claude/worktrees/af-7 push origin origin/staging:feat/7-x"}), ("dev", "BLOCK", "Bash", {"command": "git -C .claude/worktrees/af-7 push origin refs/remotes/origin/staging:refs/heads/feat/7-x"}),
     ("dev", "BLOCK", "Bash", {"command": "git -C .claude/worktrees/af-7 reset --hard origin/staging"}), ("dev", "BLOCK", "Bash", {"command": "git -C .claude/worktrees/af-7 restore --source=origin/staging -- ."}),
     ("dev", "BLOCK", "Bash", {"command": "git -C %s update-ref refs/heads/feat/7-x HEAD" % STAGING_WT}), ("dev", "BLOCK", "Bash", {"command": "git -C .claude/worktrees/af-7 read-tree -um HEAD origin/staging"}),
@@ -341,7 +339,7 @@ ROLES = [  # role, want, tool, input
     ("dev", "ALLOW", "Bash", {"command": "git branch --show-current"}), ("dev", "ALLOW", "Bash", {"command": "git branch -a --list 'feat/*'"}),
     ("dev", "BLOCK", "Bash", {"command": "git pull origin master"}), ("dev", "ALLOW", "Bash", {"command": "git -C .claude/worktrees/af-7 pull -q --rebase origin feat/7-x"}),
     ("dev", "BLOCK", "Bash", {"command": "git worktree remove --force .claude/worktrees/af-8"}), ("dev", "ALLOW", "Bash", {"command": "git worktree remove --force .claude/worktrees/af-8-staging"}),
-    # 3.8: a ticket's work starts from origin/<base> — detached ticket worktree, push HEAD:refs/heads/<branch>
+    # A ticket's work starts from origin/<base> — detached ticket worktree, push HEAD:refs/heads/<branch>
     ("dev", "ALLOW", "Bash", {"command": "agentflow-base worktree 7 --branch feat/7-x"}),
     ("dev", "ALLOW", "Bash", {"command": "agentflow-base worktree 7 --branch feat/7-x --sync-base"}),
     ("sa", "ALLOW", "Bash", {"command": "agentflow-base drift --since 4be0a17"}),  # read-only: origin refs, no worktree
@@ -377,6 +375,8 @@ ROLES = [  # role, want, tool, input
     ("audit", "ALLOW", "Bash", {"command": "cp /tmp/af-0-e2e/web/out/audit-cart-admin-empty.png /tmp/af-audit-r-202611271200/evidence/"}),
     ("audit", "BLOCK", "Bash", {"command": "cp /tmp/af-0-e2e/web/out/a.png web/src/assets/"}),
     ("audit", "ALLOW", "Bash", {"command": "cd .claude/worktrees/af-audit && agentflow-audit findings /tmp/af-audit-r/qa.md /tmp/af-audit-r/ux.md"}),
+    ("audit", "ALLOW", "Bash", {"command": "cd .claude/worktrees/af-audit && agentflow-audit tickets /tmp/af-audit-r-202612191100/auth"}),
+    ("audit", "ALLOW", "Write", {"file_path": "/tmp/af-audit-r-202612191100/auth/tickets.md"}),
     ("audit", "BLOCK", "Bash", {"command": "git commit -m x"}),
     ("audit", "BLOCK", "Bash", {"command": "git push origin feat/1"}),
     ("audit", "BLOCK", "Bash", {"command": "git -C .claude/worktrees/af-audit checkout -f HEAD"}),
@@ -666,7 +666,7 @@ class GuardCase(unittest.TestCase):
         self.assertEqual(self.spawn([plain, typed, skill_body]), 0)
         self.assertEqual(self.spawn([typed, skill_body, notified, summary, notified_old, queued, echoed]), 0)  # the run goes on
         self.assertEqual(self.spawn([headless]), 0)
-        self.assertEqual(self.spawn([looped]), 2)  # 3.25: agentflow-autorun is the loop, /loop would keep every round in one session
+        self.assertEqual(self.spawn([looped]), 2)  # agentflow-autorun is the loop, /loop would keep every round in one session
         self.assertEqual(self.spawn([looped, fired]), 2)
         self.assertEqual(self.spawn([typed, looped, fired]), 2)
         self.assertEqual(self.spawn([looped, fired, typed]), 0)  # the person typed the command itself

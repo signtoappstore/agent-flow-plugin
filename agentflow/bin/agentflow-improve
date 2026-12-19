@@ -1,30 +1,26 @@
 #!/usr/bin/env python3
-"""AgentFlow audit-improve campaign (stdlib only): the state /agentflow:audit-improve keeps across days, one run at a time.
+"""AgentFlow audit-improve campaign (stdlib only): the state /agentflow:audit-improve keeps across runs.
 
 The campaign lives in one GitHub issue (label `audit-improve`): a table of features, the coverage map (area × role), the
-findings ledger and a hidden JSON block. It is the only state of the audit: a run typed by a person and a launchd tick read
-and write the same issue, so nothing is audited twice or filed twice. Every run reads it here, does one step and writes it
-back, so a run can run again or be killed at any point. No database outside GitHub (DESIGN-NOTES §Non-goals).
+findings ledger and a hidden JSON block. It is the only state of the audit: a run reads it here and writes each feature
+back as soon as that feature is done, so nothing is audited twice or filed twice, and a run killed at any point goes on
+from there the next time the person types the command. No database outside GitHub (DESIGN-NOTES §Non-goals).
 
   features --map FILE                       group the areas of `agentflow-audit map` into features (route segment, API group,
                                             `improve.features` aliases)
-  init <owner/repo> [--map FILE]            the campaign issue: find it, or create it (importing the ledger and coverage map
-                                            of the last `Checklist cải tiến` issues of 3.14–3.21); one JSON line
-  plan <owner/repo> --map FILE [--base REF] [--feature F | --focus TEXT] [--lenses L,L] [--out DIR]
-                                            the run's work, one JSON line: paused, campaign tickets by stage, `promote` (Backlog
-                                            tickets `improve.auto_ready` lets go to Ready, within `improve.wip`), `action`
-                                            (verify · audit · reaudit · focus · idle: feature, lenses, why), `autorun` (the
-                                            agentflow-autorun launchd job drives the board), `digest_due`; --out
-                                            writes DIR/plan.json (areas to test, why, last cells per role) and DIR/known.md
-                                            (fingerprints already filed or noted) for the auditors
-  record <owner/repo> --feature F[,F] --kind audit|verify|focus --sha SHA [--ready LEVEL] [--index FILE] [--run FILE]
-                                            [--tickets ID=#N,...] [--dupes ID=#N,...] [--map FILE]
-                                            store a finished run (qa's coverage table, findings, tickets) and re-render the issue
-  digest <owner/repo>                       mark today's digest as posted
-  pause|resume <owner/repo>                 stop or restart the campaign (ticks exit at once while paused)
-  schedule install|uninstall|status [--every MIN] [--permission-mode MODE] [--max-budget-usd N] [--plugin-dir DIR] [--print]
-                                            launchd job running `claude -p "/agentflow:audit-improve tick"` in this repo, one
-                                            fresh session a tick; launchd never starts a tick while the last one still runs
+  next <owner/repo> --map FILE --out DIR --sha SHA [--feature F] [--base REF]
+                                            the run's next feature, one JSON line: the campaign issue (created when missing),
+                                            `promote` (Backlog tickets `improve.auto_ready` lets go to Ready, within
+                                            `improve.wip`), `action` (verify · audit · reaudit · done · error: feature, lenses,
+                                            why, dir), `queue` (this and the features after it, in order), `autorun`. Writes
+                                            DIR/<feature>/plan.json (areas to test, why, last cells per role), known.md
+                                            (fingerprints already filed or noted) and action.json; a feature DIR handed out
+                                            once is not handed out again
+  file <owner/repo> --dir DIR/<feature>     the feature's tickets: the editor's tickets.md (`agentflow-audit tickets`: parents
+                                            with sub-issues, standalone tickets), or each cao/vừa finding on its own when
+                                            tickets.md is missing or wrong; each issue under its parent (top level: the
+                                            campaign issue), on the board at Backlog with Priority and Size. Then the feature's
+                                            coverage, findings and tickets go into the campaign issue; one JSON line
 """
 
 import argparse
@@ -34,12 +30,9 @@ import importlib.machinery
 import importlib.util
 import json
 import os
-import plistlib
 import re
-import shlex
 import subprocess
 import sys
-import urllib.parse
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "scripts"))
@@ -61,8 +54,8 @@ RISKY = r"auth|login|register|password|oauth|token|session|permission|role|admin
         r"migration|delete|deletion|wipe|gdpr|secret"  # improve.auto_ready.exclude replaces it
 STAGES_ACTIVE = ("ready", "in_progress", "in_review", "in_qc", "ready_to_merge")
 SEV_ORDER = {"cao": 0, "vừa": 1, "thấp": 2}
-LEGACY = "Checklist cải tiến"  # the parent issue each /agentflow:checklist run opened (3.14–3.21), imported once by init
 BODY_LIMIT = 60000  # GitHub caps an issue body at 65 536 characters
+STORED = ("created", "features", "ledger")  # the hidden JSON block
 
 
 def emit(obj, code=0):
@@ -70,13 +63,22 @@ def emit(obj, code=0):
     sys.exit(code)
 
 
-def board():
-    """agentflow-board as a module: its GitHub client, AC lint and board helpers, one implementation."""
-    loader = importlib.machinery.SourceFileLoader("agentflow_board", os.path.join(HERE, "agentflow-board"))
+def _module(name, file):
+    loader = importlib.machinery.SourceFileLoader(name, os.path.join(HERE, file))
     spec = importlib.util.spec_from_loader(loader.name, loader)
     module = importlib.util.module_from_spec(spec)
     loader.exec_module(module)
     return module
+
+
+def board():
+    """agentflow-board as a module: its GitHub client, AC lint and board helpers, one implementation."""
+    return _module("agentflow_board", "agentflow-board")
+
+
+def audit():
+    """agentflow-audit as a module: the findings and the editor's tickets, read and checked as the auditors check them."""
+    return _module("agentflow_audit", "agentflow-audit")
 
 
 def config():
@@ -197,7 +199,6 @@ def cmd_features(a):
 
 # ── coverage map: area × role, kept as the issue's `## Bản đồ phủ` table ─────────
 COVER_HEAD = "Bản đồ phủ"
-LEDGER_HEAD = "Sổ phát hiện"
 VERIFY_HEAD = "Xác minh sửa"
 LAST = "Lần cuối"
 LEVEL_HEAD = "Mức"  # readiness ux graded the last time the area was tested
@@ -235,7 +236,7 @@ def parse_table(block):
 
 def coverage_of(text):
     """{area: {"cells": {role: cell}, "sha": .., "date": .., "level": ..}}, roles in table order: the campaign issue's map,
-    qa's COVER file of a run, or a 3.14–3.21 checklist issue."""
+    or qa's COVER file of a run."""
     header, rows = parse_table(section(text, COVER_HEAD))
     if not header:
         return {}, []
@@ -306,10 +307,8 @@ def parse_state(body):
         state = json.loads(match.group(1)) if match else {}
     except ValueError:
         state = {}
-    state.setdefault("paused", False)
     state.setdefault("features", {})
     state.setdefault("ledger", {})
-    state.setdefault("digest", "")
     state["coverage"], state["roles"] = coverage_of(body or "")
     return state
 
@@ -335,10 +334,9 @@ def render(slug, state, features, statuses, tickets, total=None):
 
     audited = [f for f in features if (state["features"].get(f["feature"]) or {}).get("sha")]
     done = sum(1 for f in features if statuses.get(f["feature"]) == "đạt")
-    lines = ["Chiến dịch audit-improve của `%s`: đi qua từng tính năng, audit (qa test theo role trên staging · ux · product · "
-             "arch), lên ticket, SA/DEV làm, xác minh lại. Lệnh: `/agentflow:audit-improve` (`--feature` · `--focus` · status · "
-             "stop · resume)." % slug, "",
-             "Trạng thái: **%s** · agentflow-improve" % ("dừng" if state["paused"] else "chạy"), "",
+    lines = ["Chiến dịch audit-improve của `%s`: đi qua từng tính năng — qa test theo role trên staging, ux · product · arch "
+             "hội chẩn, biên tập thành ticket (cha + sub-issue), SA/DEV làm, xác minh lại. Lệnh: `/agentflow:audit-improve` "
+             "(mọi tính năng còn việc) · `--feature <tên>`. Agentflow-improve ghi issue này." % slug, "",
              "## Tính năng (%d/%d đã audit · %d đạt)" % (len(audited), len(features), done), "",
              "| Tính năng | Vùng | Trạng thái | Audit | Mức | Ticket |", "|---|---|---|---|---|---|"]
     for f in features:
@@ -350,7 +348,7 @@ def render(slug, state, features, statuses, tickets, total=None):
     lines += ["", "## Sổ phát hiện", "", "| fp | sev | ticket |", "|---|---|---|"]
     lines += ["| `%s` | %s | %s |" % (fp, v.get("sev", ""), ("#%d" % v["ticket"]) if v.get("ticket") else v.get("state", "ghi nhận"))
               for fp, v in ledger]
-    stored = {k: v for k, v in state.items() if k not in ("coverage", "roles")}  # the map is its own table, read back by parse_state
+    stored = {k: state[k] for k in STORED if k in state}  # the map is its own table, read back by parse_state
     data = "\n\n<!-- agentflow:improve\n%s\n-->\n" % json.dumps(stored, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     cover = render_coverage(state.get("coverage") or {}, state.get("roles") or [], total)
     head = "\n".join(lines)
@@ -376,51 +374,14 @@ def ensure_campaign(bd, slug, features=()):
         pass  # already there
     state = parse_state("")
     state["created"] = dt.date.today().isoformat()
-    import_legacy(bd, slug, state)
     body = render(slug, state, list(features), {}, {})
     issue = bd.http("POST", "/repos/%s/issues" % slug, {"title": "Audit-improve: %s" % slug.split("/", 1)[1], "body": body,
                                                         "labels": [LABEL]})
     return issue, True
 
 
-def import_legacy(bd, slug, state):
-    """The last ≤ 3 `Checklist cải tiến` issues (one per /agentflow:checklist run, 3.14–3.21): their ledger and coverage map
-    become the campaign's, so what they filed or noted is known and the areas they tested are not `new`."""
-    query = urllib.parse.quote('repo:%s is:issue "%s" in:title' % (slug, LEGACY))
-    try:
-        found = (bd.http("GET", "/search/issues?q=%s&sort=created&order=desc&per_page=10" % query) or {}).get("items") or []
-    except RuntimeError:
-        return []
-    issues = [i for i in found if "agentflow-checklist" in (i.get("body") or "") and "pull_request" not in i][:3]
-    for issue in reversed(issues):  # the newest last: its cells and ledger rows win
-        apply_legacy(state, issue.get("body") or "")
-    state["imported"] = sorted(i["number"] for i in issues)
-    return state["imported"]
-
-
-def apply_legacy(state, body):
-    header, rows = parse_table(section(body, LEDGER_HEAD))
-    col = {h.strip().lower(): k for k, h in enumerate(header)}
-    for row in rows:
-        row = row + [""] * (len(header) - len(row))
-        fp = row[col["fp"]].strip("` ") if "fp" in col else ""
-        if not fp:
-            continue
-        cell = row[col["ticket"]] if "ticket" in col else ""
-        number = TICKET.search(cell)
-        old = state["ledger"].get(fp) or {}
-        state["ledger"][fp] = {"sev": (row[col["sev"]] if "sev" in col else "") or old.get("sev"), "feature": old.get("feature", ""),
-                               "ticket": int(number.group(1)) if number else old.get("ticket"),
-                               "state": "ticket" if number or old.get("ticket") else "ghi nhận"}
-    cover, roles = coverage_of(body)
-    known = list(state.get("roles") or [])
-    state["roles"] = known + [r for r in roles if r not in known]
-    for area, row in cover.items():
-        if tested(row):
-            state["coverage"][area] = row
-
-
 TICKET_F = ("fragment T on Issue{ number state closedAt title body labels(first:30){ nodes{ name } } issueType{ name }"
+            " parent{ number } subIssues(first:20){ nodes{ number state } }"
             " projectItems(first:20){ nodes{ id project{ number owner{ ... on Organization{ login } ... on User{ login } } }"
             " status: fieldValueByName(name:\"Status\"){ ... on ProjectV2ItemFieldSingleSelectValue{ name } } } } }")
 
@@ -438,9 +399,11 @@ def ticket_nodes(bd, slug, numbers):
         for n in chunk:
             node = repo.get("i%d" % n)
             if node:
-                out[n] = {"state": node["state"], "closed_at": node.get("closedAt"), "title": node["title"], "body": node["body"],
-                          "labels": [x["name"] for x in node["labels"]["nodes"]], "type": (node.get("issueType") or {}).get("name"),
-                          "projectItems": node["projectItems"]}
+                out[n] = {"number": n, "state": node["state"], "closed_at": node.get("closedAt"), "title": node["title"],
+                          "body": node["body"], "labels": [x["name"] for x in node["labels"]["nodes"]],
+                          "type": (node.get("issueType") or {}).get("name"), "projectItems": node["projectItems"],
+                          "parent": (node.get("parent") or {}).get("number"),
+                          "subs": [x["number"] for x in (node.get("subIssues") or {}).get("nodes") or [] if x["state"] == "OPEN"]}
     return out
 
 
@@ -469,14 +432,27 @@ def _sev(node):
     return source.group("sev") if source else ""
 
 
-def auto_ready_why(bd, cfg, rule, node):
-    """None when the person's rule (improve.auto_ready) lets this Backlog ticket go to Ready, else why not."""
+def auto_ready_why(bd, cfg, rule, node, subs=None):
+    """None when the person's rule (improve.auto_ready) lets this Backlog ticket go to Ready, else why not. A parent goes
+    with its open sub-issues, as one PR: each sub must pass the rule."""
     labels = cfg.get("labels") or {}
     if any(labels.get(k) in node["labels"] for k in ("blocked", "needs_info")):
         return "đang blocked/needs-info"
     source = SOURCE.search(node["body"] or "")
     if not source:
         return "không phải ticket của audit-improve"
+    hit = re.search(rule["exclude"], "%s %s" % (source.group("fp"), node["title"]), re.I)
+    if hit:
+        return "chạm vùng rủi ro (%s) — người quyết" % hit.group(0)
+    platforms = list(afconfig.platform_labels(cfg).values()) if (labels.get("platform")) else []
+    if platforms and not set(platforms) & set(node["labels"]):
+        return "thiếu label nền tảng"
+    if subs is not None:
+        for sub in subs:
+            why = auto_ready_why(bd, cfg, rule, sub)
+            if why:
+                return "sub #%s: %s" % (sub.get("number", "?"), why)
+        return None
     kind = bd._issue_kind({"type": {"name": node.get("type")}, "labels": [{"name": n} for n in node["labels"]]}, cfg)
     if kind not in rule["types"]:
         return "type %s ngoài luật (%s)" % (kind or "?", ", ".join(rule["types"]))
@@ -484,32 +460,25 @@ def auto_ready_why(bd, cfg, rule, node):
         return "sev %s ngoài luật" % source.group("sev")
     if source.group("effort") not in rule["effort"]:
         return "effort %s ngoài luật" % source.group("effort")
-    hit = re.search(rule["exclude"], "%s %s" % (source.group("fp"), node["title"]), re.I)
-    if hit:
-        return "chạm vùng rủi ro (%s) — người quyết" % hit.group(0)
-    platforms = list(afconfig.platform_labels(cfg).values()) if (labels.get("platform")) else []
-    if platforms and not set(platforms) & set(node["labels"]):
-        return "thiếu label nền tảng"
     lint = bd.ac_lint(node["body"], kind, str(cfg.get("lang") or "vi"))
     if lint["errors"]:
         return "ac-lint: %s" % "; ".join(lint["errors"])
     return None
 
 
-# ── plan ──────────────────────────────────────────────────────────────────────
-def plan(bd, cfg, root, slug, areas, base_ref, today=None, feature=None, focus=None, lenses=None):
+# ── next ──────────────────────────────────────────────────────────────────────
+def plan(bd, cfg, root, slug, issue, features, base_ref, feature=None, skip=()):
+    """The campaign's tickets by stage, what auto-ready moves, each feature's status and the run's queue: a feature the
+    person names, else verify (its tickets all closed) → audit (never audited, most churn first) → reaudit (code changed
+    since). A feature with open tickets waits for them; a feature handed out in this run (`skip`) is not handed out again."""
     imp = improve_cfg(cfg)
-    issue = find_campaign(bd, slug)
-    features = group_features(areas, imp["features"], imp["max_areas"])
-    if not issue:
-        return {"campaign": None, "features": len(features), "action": {"kind": "init"}}
     state = parse_state(issue.get("body"))
-    res = {"campaign": issue["number"], "paused": state["paused"], "features": len(features)}
-    if state["paused"]:
-        res["action"] = {"kind": "paused"}
-        return res
+    res = {"campaign": issue["number"], "features": len(features)}
     numbers = sorted({n for e in state["features"].values() for n in e.get("tickets") or []})
     nodes = ticket_nodes(bd, slug, numbers) if numbers else {}
+    missing = sorted({s for x in nodes.values() if x["state"] == "OPEN" for s in x["subs"]} - set(nodes))
+    if missing:
+        nodes.update(ticket_nodes(bd, slug, missing))
     ref = bd.board_ref(cfg["board"]["url"]) if (cfg.get("board") or {}).get("url") else None
     pipeline, backlog = [], []
     for n, node in sorted(nodes.items()):
@@ -517,6 +486,8 @@ def plan(bd, cfg, root, slug, areas, base_ref, today=None, feature=None, focus=N
             continue
         item, stage = _stage_of(cfg, ref, bd, node) if ref else (None, None)
         node["item"], node["stage"] = item, stage
+        if node.get("parent") in nodes:
+            continue  # a sub-issue goes with its parent: one PR, one card that counts
         (pipeline if stage in STAGES_ACTIVE else backlog).append(n)
     res["tickets"] = {"pipeline": pipeline, "backlog": backlog, "closed": [n for n, x in nodes.items() if x["state"] != "OPEN"]}
     rule = imp["auto_ready"]
@@ -525,7 +496,8 @@ def plan(bd, cfg, root, slug, areas, base_ref, today=None, feature=None, focus=N
         room = max(0, imp["wip"] - len(pipeline))
         ranked = sorted(backlog, key=lambda n: (SEV_ORDER.get(_sev(nodes[n]), 9), n))
         for n in ranked:
-            why = auto_ready_why(bd, cfg, rule, nodes[n])
+            subs = [nodes[x] for x in nodes[n]["subs"] if x in nodes] if nodes[n]["subs"] else None
+            why = auto_ready_why(bd, cfg, rule, nodes[n], subs)
             if why:
                 held.append({"issue": n, "why": why})
             elif len(promote) < room:
@@ -540,17 +512,24 @@ def plan(bd, cfg, root, slug, areas, base_ref, today=None, feature=None, focus=N
         changes[f["feature"]] = [p for p in changed_files(root, since, base_ref) if touches(f["tokens"], p)] if since else []
         statuses[f["feature"]] = feature_status(e, nodes, changes[f["feature"]])
     res["statuses"] = dict(collections.Counter(statuses.values()))
-    open_campaign = len(pipeline) + len(backlog)
-    if feature or focus:
-        res["action"] = chosen_action(features, areas, state, imp, feature, focus)
+    by_name = {f["feature"]: f for f in features}
+    if feature:
+        if feature not in by_name:
+            res["action"] = {"kind": "error", "why": "không có tính năng `%s` — có: %s" % (feature, ", ".join(sorted(by_name)))}
+            return res
+        order = [make_action("audit", [by_name[feature]], "người chọn tính năng", lenses_for([by_name[feature]], imp), state)]
     else:
-        res["action"] = pick_action(features, statuses, changes, state, imp, open_campaign, churn(root, base_ref))
-    wanted = [{"eng": "arch"}.get(x, x) for x in lenses or []]
-    wanted = [x for x in wanted if x in ("qa", "ux", "product", "arch")]
-    if wanted and res["action"]["kind"] in ("audit", "reaudit", "focus"):
-        res["action"]["lenses"] = wanted  # the person's lenses; a verify stays qa
-    res["autorun"] = autorun_installed(root)  # the run never moves tickets itself: only the loop does (3.25)
-    res["digest_due"] = state.get("digest") != (today or dt.date.today().isoformat())
+        order = queue(features, statuses, changes, state, imp, lambda: churn(root, base_ref))
+    left = [x for x in order if x["feature"] not in skip]
+    if left:
+        res["action"] = left[0]
+    elif feature:
+        res["action"] = {"kind": "done", "why": "xong `%s`" % feature}
+    else:
+        res["action"] = {"kind": "done", "why": "không còn tính năng cần làm: %s" % " · ".join(
+            "%d %s" % (k, name) for name, k in sorted(collections.Counter(statuses.values()).items()))}
+    res["queue"] = ["%s %s" % (x["kind"], x["feature"]) for x in left]
+    res["autorun"] = autorun_installed(root)  # the run never moves tickets itself: only the loop does
     res["_ctx"] = {"state": state, "nodes": nodes, "features": features}
     return res
 
@@ -578,86 +557,83 @@ def make_action(kind, feats, why, lenses, state, areas=None):
             "since": (entries[0].get("verified_sha") or entries[0].get("sha")) if len(entries) == 1 else None}
 
 
-def chosen_action(features, areas, state, imp, feature=None, focus=None):
-    """The person names the scope: `--feature` audits that feature whole; `--focus` the areas whose name or files hold the
-    text (a flow, a screen, a folder), a whole feature when they are exactly one."""
-    by_name = {f["feature"]: f for f in features}
-    if feature:
-        if feature not in by_name:
-            return {"kind": "error", "why": "không có tính năng `%s` — có: %s" % (feature, ", ".join(sorted(by_name)))}
-        f = by_name[feature]
-        return make_action("audit", [f], "người chọn tính năng", lenses_for([f], imp), state)
-    text = focus.strip().lower()
-    owner = {a: f["feature"] for f in features for a in f["areas"]}
-    hits = [a["area"] for a in areas if text in a["area"].lower() or text == owner.get(a["area"])
-            or any(text.strip("/") in p.lower() for p in a.get("files") or [])]
-    if not hits:
-        return {"kind": "error", "why": "FOCUS `%s` không khớp vùng nào" % focus}
-    feats = [by_name[n] for n in sorted({owner[a] for a in hits if a in owner})]
-    if len(feats) == 1 and set(hits) == set(feats[0]["areas"]):
-        return make_action("audit", feats, "người chọn: %s" % focus, lenses_for(feats, imp), state)
-    return make_action("focus", feats, "người chọn: %s (%d vùng)" % (focus, len(hits)), lenses_for(feats, imp), state, hits)
-
-
-def pick_action(features, statuses, changes, state, imp, open_campaign, churned):
-    """verify (its tickets all closed) → audit (never audited, most churn first) → reaudit (code changed since) → idle.
-    Audit and reaudit wait while the campaign holds 2 × wip open tickets: finish before start, and do not audit code
-    about to change."""
+def queue(features, statuses, changes, state, imp, churned):
+    """Every feature with work, in the order the run takes them: verify, then never audited (most churn in 90 days first),
+    then code changed since its audit (most files first). `đang sửa` and `đạt` have none. `churned` is called once, when
+    a feature waits for its first audit."""
     by_name = {f["feature"]: f for f in features}
 
     def action(kind, name, why, lenses):
         return make_action(kind, [by_name[name]], why, lenses, state)
 
-    def lenses(name):
-        return lenses_for([by_name[name]], imp)
-
-    verify = [n for n, s in statuses.items() if s == "xác minh"]
-    if verify:
-        return action("verify", sorted(verify)[0], "mọi ticket đã đóng — test lại vùng đã sửa", ["qa"])
-    if open_campaign >= 2 * imp["wip"]:
-        return {"kind": "idle", "why": "chiến dịch còn %d ticket mở (≥ 2 × wip %d): làm xong trước khi audit thêm"
-                % (open_campaign, imp["wip"])}
+    out = [action("verify", n, "mọi ticket đã đóng — test lại vùng đã sửa", ["qa"])
+           for n in sorted(n for n, s in statuses.items() if s == "xác minh")]
     fresh = [n for n, s in statuses.items() if s == "chờ"]
     if fresh:
-        score = {n: (sum(1 for p in churned if touches(by_name[n]["tokens"], p)), len(by_name[n]["areas"])) for n in fresh}
-        name = max(fresh, key=lambda n: (score[n], n == "home", n))
-        return action("audit", name, "chưa audit · %d lần sửa file trong 90 ngày · %d vùng" % score[name], lenses(name))
-    changed = [n for n, s in statuses.items() if s == "đổi code"]
-    if changed:
-        name = max(changed, key=lambda n: (len(changes[n]), n))
-        return action("reaudit", name, "%d file đổi từ lần audit trước" % len(changes[name]), lenses(name))
-    return {"kind": "idle", "why": "mọi tính năng đã audit, chưa có gì đổi"}
+        paths = churned()
+        score = {n: (sum(1 for p in paths if touches(by_name[n]["tokens"], p)), len(by_name[n]["areas"])) for n in fresh}
+        for n in sorted(fresh, key=lambda n: (score[n], n == "home", n), reverse=True):
+            out.append(action("audit", n, "chưa audit · %d lần sửa file trong 90 ngày · %d vùng" % score[n],
+                              lenses_for([by_name[n]], imp)))
+    for n in sorted((n for n, s in statuses.items() if s == "đổi code"), key=lambda n: (len(changes[n]), n), reverse=True):
+        out.append(action("reaudit", n, "%d file đổi từ lần audit trước" % len(changes[n]), lenses_for([by_name[n]], imp)))
+    return out
 
 
-def cmd_init(a):
-    bd = board()
-    cfg, _ = config()
-    feats = group_features(load_map(a.map).get("areas") or [], improve_cfg(cfg)["features"], improve_cfg(cfg)["max_areas"]) if a.map else []
-    issue, created = ensure_campaign(bd, a.slug, feats)
-    emit({"campaign": issue["number"], "url": issue.get("html_url"), "created": created})
+def feature_dir(out, name):
+    return os.path.join(out, re.sub(r"[^A-Za-z0-9._-]+", "-", name).strip("-") or "feature")
 
 
-def cmd_plan(a):
+def read_json(path):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return {}
+
+
+def write_json(path, data):
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, ensure_ascii=False, indent=1)
+
+
+def cmd_next(a):
     bd = board()
     cfg, root = config()
     base = a.base or "origin/%s" % afconfig.base_branch(cfg)
     amap = load_map(a.map)
-    lenses = [x.strip() for x in (a.lenses or "").split(",") if x.strip()]
-    res = plan(bd, cfg, root, a.slug, amap.get("areas") or [], base, feature=a.feature, focus=a.focus, lenses=lenses)
+    imp = improve_cfg(cfg)
+    features = group_features(amap.get("areas") or [], imp["features"], imp["max_areas"])
+    url = (cfg.get("board") or {}).get("url")
+    try:
+        if url:
+            bd.get_project(url)  # the tickets of this run land on it: find out now, not after an hour of audit
+    except SystemExit:
+        emit({"action": {"kind": "error", "why": "không đọc được board %s — /agentflow:doctor" % url}}, 3)
+    issue, created = ensure_campaign(bd, a.slug, features)
+    os.makedirs(a.out, exist_ok=True)
+    run = read_json(os.path.join(a.out, "run.json"))
+    handed = run.get("handed") or []
+    res = plan(bd, cfg, root, a.slug, issue, features, base, feature=a.feature, skip=handed)
     ctx = res.pop("_ctx", None)
-    action = res.get("action") or {}
-    if a.out and ctx and action.get("areas"):
+    res["created"] = created
+    action = res["action"]
+    if action["kind"] in ("verify", "audit", "reaudit"):
+        d = feature_dir(a.out, action["feature"])
+        for sub in ("findings", "evidence"):
+            os.makedirs(os.path.join(d, sub), exist_ok=True)
         work = work_files(bd, a.slug, root, base, action, ctx, amap)
-        os.makedirs(a.out, exist_ok=True)
-        with open(os.path.join(a.out, "plan.json"), "w", encoding="utf-8") as fh:
-            json.dump(work["plan"], fh, ensure_ascii=False, indent=1)
-        with open(os.path.join(a.out, "known.md"), "w", encoding="utf-8") as fh:
+        write_json(os.path.join(d, "plan.json"), work["plan"])
+        with open(os.path.join(d, "known.md"), "w", encoding="utf-8") as fh:
             fh.write("\n".join(work["known"]) + "\n" if work["known"] else "—\n")
+        write_json(os.path.join(d, "action.json"), {"kind": action["kind"], "feature": action["feature"], "sha": a.sha,
+                                                    "lenses": action["lenses"], "map": os.path.abspath(a.map), "base": base})
+        write_json(os.path.join(a.out, "run.json"), {"handed": handed + [action["feature"]]})
         action["area_count"] = len(action.pop("areas"))  # the auditors read them in plan.json
-        res.update(plan_file=os.path.join(a.out, "plan.json"), known_file=os.path.join(a.out, "known.md"),
-                   known_count=len(work["known"]), roles=work["plan"]["roles"], covered=work["plan"]["covered_before"],
+        action.update(dir=d, max=imp["max_findings"])
+        res.update(known_count=len(work["known"]), roles=work["plan"]["roles"], covered=work["plan"]["covered_before"],
                    total=work["plan"]["total"], missing_accounts=work["plan"]["missing_accounts"])
-    emit(res, 3 if action.get("kind") == "error" else 0)
+    emit(res, 3 if action["kind"] == "error" else 0)
 
 
 def work_files(bd, slug, root, base_ref, action, ctx, amap):
@@ -715,16 +691,7 @@ def work_files(bd, slug, root, base_ref, action, ctx, amap):
     return {"plan": plan_json, "known": lines}
 
 
-# ── writes ────────────────────────────────────────────────────────────────────
-def _pairs(text):
-    out = {}
-    for part in (text or "").split(","):
-        key, sep, value = part.strip().partition("=")
-        if sep and re.match(r"#?\d+$", value.strip()):
-            out[key.strip()] = int(value.strip().lstrip("#"))
-    return out
-
-
+# ── file: the feature's tickets, then its record in the campaign issue ─────────
 LEVELS = ("prototype", "beta", "production")
 
 
@@ -735,42 +702,137 @@ def worst_level(grades):
     return min(levels, key=LEVELS.index) if levels else None
 
 
-def apply_record(state, feature, kind, sha, today, ready=None, findings=(), tickets=None, dupes=None, owners=None):
-    """audit: the feature's audit is now; verify: its fixes were re-tested now; focus: some areas of one or more features
-    were tested, which leaves their audit as it was. A new ticket joins the feature of its finding; a duplicate of an open
-    issue (`dupes`) only goes into the ledger."""
-    names = [n for n in str(feature).split(",") if n]
-    tickets, dupes, owners = tickets or {}, dupes or {}, owners or {}
-    for name in names:
-        e = state["features"].setdefault(name, {})
-        if kind == "audit":
-            e["sha"], e["date"] = sha, today
-            e.pop("verified_sha", None)
-            e.pop("verified", None)
-        if kind in ("audit", "verify"):
-            e["verified_sha"] = sha
-            e["verified"] = dt.datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ")
-        if kind == "verify":
-            e.setdefault("date", today)
-        if ready and kind != "focus":
-            e["ready"] = ready
+POINTS = {"S": 1, "M": 2, "L": 4}
+
+
+def standalone(findings):
+    """Each cao/vừa finding its own ticket, its body as the auditor wrote it: the editor did not run, or its tickets.md
+    did not pass `agentflow-audit tickets`."""
+    return [{"key": f["id"], "title": f["title"], "type": f["type"], "sev": f["sev"], "effort": f["effort"],
+             "platform": f["platform"], "roles": f["roles"], "fp": f["fp"], "ids": [f["id"]], "body": f["body"], "subs": []}
+            for f in findings if SEV_ORDER.get(f["sev"], 9) <= 1]
+
+
+def option_index(options, name, order):
+    """The board option for a sev (`order` 0 = most urgent) or an effort (its name, else its rank): never past the
+    last option, and for Size never the last one, which means split before work."""
+    names = [o["name"] for o in options]
+    idx = next((i for i, n in enumerate(names) if name and n.strip().upper() == name), order)
+    return max(0, min(idx, len(names) - 1))
+
+
+class Filer:
+    """GitHub writes of one feature's tickets: the issue (type, platform labels), sub-issue of its parent, board item at
+    Backlog with Priority and Size. Every write that fails raises; what was created stays in `created`."""
+
+    def __init__(self, bd, cfg, slug):
+        self.bd, self.cfg, self.slug = bd, cfg, slug
+        self.created = []
+        b = cfg.get("board") or {}
+        self.proj = bd.get_project(b["url"]) if b.get("url") else None
+        self.fields = b.get("fields") or {}
+        self.backlog = (b.get("status") or {}).get("backlog")
+        self.platforms = afconfig.platform_labels(cfg)
+        self.types = list((cfg.get("types") or {}).keys())
+
+    def type_name(self, kind):
+        return next((t for t in self.types if self.bd._kind(t, self.cfg) == kind.lower()), kind)
+
+    def issue(self, ticket, body, parent):
+        labels = [self.platforms[p] for p in ticket["platform"] if p in self.platforms]
+        payload = {"title": ticket["title"], "body": body, "labels": labels}
+        name = self.type_name(ticket["type"])
+        if self.cfg.get("classify") == "issue-type":
+            payload["type"] = name
+        else:
+            labels.append(name)
+        issue = self.bd.http("POST", "/repos/%s/issues" % self.slug, payload)
+        self.created.append(issue["number"])
+        self.bd.http("POST", "/repos/%s/issues/%d/sub_issues" % (self.slug, parent), {"sub_issue_id": issue["id"]})
+        if self.proj:
+            self.card(issue, ticket)
+        return issue
+
+    def card(self, issue, ticket):
+        item = self.bd.gql("mutation($p:ID!,$c:ID!){ addProjectV2ItemById(input:{projectId:$p, contentId:$c}){ item{ id } } }",
+                           p=self.proj["id"], c=issue["node_id"])["addProjectV2ItemById"]["item"]["id"]
+        for field_name, pick in (("Status", lambda opts: next((i for i, o in enumerate(opts) if o["name"] == self.backlog), None)),
+                                 (self.fields.get("priority"), lambda opts: option_index(opts, None, SEV_ORDER.get(ticket["sev"], 2))),
+                                 (self.fields.get("size"), lambda opts: min(option_index(opts, ticket["effort"],
+                                                                                         "SML".index(ticket["effort"])),
+                                                                            max(0, len(opts) - 2)))):
+            fld = self.bd.field(self.proj, field_name) if field_name else None
+            if not fld or not fld.get("options"):
+                continue
+            idx = pick(fld["options"])
+            if idx is None:
+                continue
+            self.bd.gql("mutation($p:ID!,$i:ID!,$f:ID!,$o:String!){ updateProjectV2ItemFieldValue(input:{projectId:$p, itemId:$i,"
+                        " fieldId:$f, value:{singleSelectOptionId:$o}}){ projectV2Item{ id } } }",
+                        p=self.proj["id"], i=item, f=fld["id"], o=fld["options"][idx]["id"])
+
+
+def footer(fp, sev, effort, sha):
+    return "Nguồn: agentflow-improve · %s · %s · %s · @%s" % (fp, sev, effort, (sha or "")[:7])
+
+
+def file_tickets(filer, campaign, tickets, sha):
+    """Create the tickets in order (a parent, then its subs, then the parent's list of subs). Returns ({finding id: issue
+    number}, [parent numbers], [{"issue", "subs"}], error or None)."""
+    by_finding, parents, out = {}, [], []
+    try:
+        for t in tickets:
+            if not t["subs"]:
+                issue = filer.issue(t, "%s\n\n%s" % (t["body"], footer(t["fp"], t["sev"], t["effort"], sha)), campaign)
+                by_finding.update({fid: issue["number"] for fid in t["ids"]})
+                out.append({"issue": issue["number"], "subs": []})
+                continue
+            tail = footer("nhóm", t["sev"], t["effort"], sha)
+            parent = filer.issue(t, "%s\n\n%s" % (t["body"], tail), campaign)
+            parents.append(parent["number"])
+            row = {"issue": parent["number"], "subs": []}
+            out.append(row)
+            lines = []
+            for sub in t["subs"]:
+                issue = filer.issue(sub, "%s\n\n%s" % (sub["body"], footer(sub["fp"], sub["sev"], sub["effort"], sha)),
+                                    parent["number"])
+                by_finding.update({fid: issue["number"] for fid in sub["ids"]})
+                row["subs"].append(issue["number"])
+                lines.append("- #%d %s" % (issue["number"], sub["title"]))
+            body = "%s\n\n### Việc con (một PR)\n%s\n\n%s" % (t["body"], "\n".join(lines), tail)
+            filer.bd.http("PATCH", "/repos/%s/issues/%d" % (filer.slug, parent["number"]), {"body": body})
+    except RuntimeError as err:
+        return by_finding, parents, out, str(err)[:300]
+    return by_finding, parents, out, None
+
+
+def apply_record(state, feature, kind, sha, today, ready=None, findings=(), tickets=None, dupes=None, parents=()):
+    """audit: the feature's audit is now; verify: its fixes were re-tested now. A finding's ticket (a sub-issue or a
+    standalone ticket) and each parent join the feature; a duplicate of an open issue (`dupes`) only goes into the ledger."""
+    tickets, dupes = tickets or {}, dupes or {}
+    e = state["features"].setdefault(feature, {})
+    if kind == "audit":
+        e["sha"], e["date"] = sha, today
+        e.pop("verified_sha", None)
+        e.pop("verified", None)
+    e["verified_sha"] = sha
+    e["verified"] = dt.datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ")
+    if kind == "verify":
+        e.setdefault("date", today)
+    if ready:
+        e["ready"] = ready
+    for number in parents:
+        if number not in (e.get("tickets") or []):
+            e.setdefault("tickets", []).append(number)
     for f in findings:
-        owner = owners.get(f["id"]) or names[0]
         number = tickets.get(f["id"])
         old = state["ledger"].get(f["fp"]) or {}
         ticket = number or dupes.get(f["id"]) or old.get("ticket")
-        state["ledger"][f["fp"]] = {"sev": f.get("sev"), "feature": owner, "ticket": ticket,
+        state["ledger"][f["fp"]] = {"sev": f.get("sev"), "feature": feature, "ticket": ticket,
                                     "state": "ticket" if ticket else "ghi nhận"}
-        e = state["features"].setdefault(owner, {})
         if number and number not in (e.get("tickets") or []):
             e.setdefault("tickets", []).append(number)
     return state
-
-
-def owner_of(fp, feats):
-    """The feature a finding of a focus run belongs to: the one whose route words its fingerprint names, else the first."""
-    rest = fp.split("/", 1)[-1]
-    return next((f["feature"] for f in feats if touches(f.get("tokens") or [], rest)), feats[0]["feature"] if feats else "")
 
 
 def write(bd, cfg, root, slug, issue, state, areas, base_ref):
@@ -790,48 +852,6 @@ def write(bd, cfg, root, slug, issue, state, areas, base_ref):
     return statuses
 
 
-def _campaign_or_die(bd, slug):
-    issue = find_campaign(bd, slug)
-    if not issue:
-        emit({"error": "chưa có issue chiến dịch — agentflow-improve init %s" % slug}, 3)
-    return issue
-
-
-def cmd_record(a):
-    bd = board()
-    cfg, root = config()
-    issue = _campaign_or_die(bd, a.slug)
-    state = parse_state(issue["body"])
-    index = {}
-    if a.index:
-        with open(a.index, encoding="utf-8") as fh:
-            index = json.load(fh)
-    today = dt.date.today().isoformat()
-    areas = load_map(a.map).get("areas") if a.map else []
-    findings, tickets, dupes = index.get("findings") or [], _pairs(a.tickets), _pairs(a.dupes)
-    names = [n for n in a.feature.split(",") if n]
-    owners = {}
-    if a.kind == "focus" and areas:
-        imp = improve_cfg(cfg)
-        feats = [f for f in group_features(areas, imp["features"], imp["max_areas"]) if f["feature"] in names]
-        owners = {f["id"]: owner_of(f["fp"], feats) for f in findings}
-    cells = {}  # every id a ticket answers for, merged duplicates (`also`) included: `✗ qa:F2` in qa's table → `✗ #45`
-    for f in findings:
-        number = tickets.get(f["id"]) or dupes.get(f["id"])
-        for fid in [f["id"]] + list(f.get("also") or []):
-            if number:
-                cells[fid] = "#%d" % number
-    before = sum(1 for r in state["coverage"].values() if tested(r))
-    run_areas, ok, bad = merge_coverage(state, read_text(a.run), a.sha, today, cells,
-                                        {g["area"]: g["level"] for g in index.get("ready") or []}) if a.run else ([], 0, 0)
-    apply_record(state, a.feature, a.kind, a.sha, today, a.ready or worst_level(index.get("ready")), findings, tickets, dupes, owners)
-    statuses = write(bd, cfg, root, a.slug, issue, state, areas, a.base or "origin/%s" % afconfig.base_branch(cfg))
-    after = sum(1 for r in state["coverage"].values() if tested(r))
-    emit({"campaign": issue["number"], "feature": a.feature, "status": {n: statuses.get(n) for n in names},
-          "tickets": sorted({n for x in names for n in state["features"].get(x, {}).get("tickets") or []}),
-          "tested": len(run_areas), "covered": [before, after, len(areas) if areas else None], "verified": [ok, bad]})
-
-
 def read_text(path):
     if not path:
         return ""
@@ -842,81 +862,55 @@ def read_text(path):
         return ""  # qa failed or ran static only: no coverage table this run
 
 
-def _flag(a, **changes):
+def cmd_file(a):
     bd = board()
     cfg, root = config()
-    issue = _campaign_or_die(bd, a.slug)
+    act = read_json(os.path.join(a.dir, "action.json"))
+    if not act.get("feature"):
+        emit({"error": "%s thiếu action.json — thư mục do `agentflow-improve next` tạo" % a.dir}, 3)
+    issue = find_campaign(bd, a.slug)
+    if not issue:
+        emit({"error": "chưa có issue chiến dịch — chạy lại `agentflow-improve next`"}, 3)
+    cover = read_text(os.path.join(a.dir, "coverage.md"))
+    lens_files = [f for f in os.listdir(os.path.join(a.dir, "findings")) if f.endswith(".md")] \
+        if os.path.isdir(os.path.join(a.dir, "findings")) else []
+    kind = "verify" if act["kind"] == "verify" else "audit"
+    if not cover and (kind == "verify" or not lens_files):
+        emit({"campaign": issue["number"], "feature": act["feature"], "recorded": False,
+              "why": "qa không xong — lần chạy sau xác minh lại" if kind == "verify" else "không lăng kính nào xong"})
+    plan = audit().plan_tickets(a.dir, cfg)
+    findings, tickets, skipped, fallback = plan["findings"], plan["tickets"], plan["skipped"], None
+    if plan["errors"] or not tickets:
+        tickets, skipped = standalone(findings), []
+        if tickets:
+            fallback = "; ".join("%s: %s" % (e.get("id", "—"), e["error"]) for e in plan["errors"][:3]) or "không có tickets.md"
+    filer = Filer(bd, cfg, a.slug)
+    by_finding, parents, made, error = file_tickets(filer, issue["number"], tickets, act["sha"]) if tickets else ({}, [], [], None)
+    dupes = {s["id"]: s["dupe"] for s in skipped if s.get("dupe")}
+    cells = {}  # every id a ticket answers for, merged duplicates (`also`) included: `✗ qa:F2` in qa's table → `✗ #45`
+    for f in findings:
+        number = by_finding.get(f["id"]) or dupes.get(f["id"])
+        for fid in [f["id"]] + list(f.get("also") or []):
+            if number:
+                cells[fid] = "#%d" % number
     state = parse_state(issue["body"])
-    state.update(changes)
-    write(bd, cfg, root, a.slug, issue, state, [], "origin/%s" % afconfig.base_branch(cfg))
-    emit(dict({"campaign": issue["number"]}, **changes))
-
-
-def cmd_pause(a):
-    _flag(a, paused=True)
-
-
-def cmd_resume(a):
-    _flag(a, paused=False)
-
-
-def cmd_digest(a):
-    _flag(a, digest=dt.date.today().isoformat())
-
-
-# ── schedule ──────────────────────────────────────────────────────────────────
-def job_label(slug):
-    return "com.agentflow.improve." + re.sub(r"[^A-Za-z0-9]+", "-", slug).strip("-").lower()
-
-
-def tick_command(root, a):
-    cmd = ["claude", "-p", "/agentflow:audit-improve tick", "--permission-mode", a.permission_mode]
-    if a.max_budget_usd:
-        cmd += ["--max-budget-usd", str(a.max_budget_usd)]
-    if a.plugin_dir:
-        cmd += ["--plugin-dir", os.path.realpath(a.plugin_dir)]
-    return "cd %s && exec %s" % (shlex.quote(root), " ".join(shlex.quote(c) for c in cmd))
-
-
-def plist_for(slug, root, a, log):
-    return {"Label": job_label(slug), "ProgramArguments": ["/bin/zsh", "-lc", tick_command(root, a)],
-            "StartInterval": int(a.every) * 60, "RunAtLoad": False, "ProcessType": "Background",
-            "StandardOutPath": log, "StandardErrorPath": log, "WorkingDirectory": root}
-
-
-def cmd_schedule(a):
-    _, root = config()
-    root = afconfig.main_root(root) or root
-    slug = a.slug or board()._origin_slug(root) or os.path.basename(root)
-    label = job_label(slug)
-    agents = os.path.expanduser("~/Library/LaunchAgents")
-    path = os.path.join(agents, label + ".plist")
-    log = os.path.expanduser("~/.claude/agentflow/improve-%s.log" % label.rsplit(".", 1)[1])
-    domain = "gui/%d" % os.getuid()
-    if a.action == "status":
-        out = subprocess.run(["launchctl", "print", "%s/%s" % (domain, label)], capture_output=True, text=True)
-        tail = []
-        if os.path.exists(log):
-            with open(log, encoding="utf-8", errors="replace") as fh:
-                tail = fh.read().splitlines()[-5:]
-        emit({"label": label, "plist": path if os.path.exists(path) else None, "loaded": out.returncode == 0, "log": log, "tail": tail})
-    if a.action == "uninstall":
-        subprocess.run(["launchctl", "bootout", "%s/%s" % (domain, label)], capture_output=True)
-        if os.path.exists(path):
-            os.remove(path)
-        emit({"label": label, "removed": True})
-    data = plistlib.dumps(plist_for(slug, root, a, log)).decode()
-    if a.print:
-        print(data)
-        return
-    os.makedirs(agents, exist_ok=True)
-    os.makedirs(os.path.dirname(log), exist_ok=True)
-    subprocess.run(["launchctl", "bootout", "%s/%s" % (domain, label)], capture_output=True)
-    with open(path, "w", encoding="utf-8") as fh:
-        fh.write(data)
-    out = subprocess.run(["launchctl", "bootstrap", domain, path], capture_output=True, text=True)
-    emit({"label": label, "plist": path, "loaded": out.returncode == 0, "every_min": int(a.every), "log": log,
-          "run_now": "launchctl kickstart %s/%s" % (domain, label), "error": out.stderr.strip() or None}, 0 if out.returncode == 0 else 1)
+    today = dt.date.today().isoformat()
+    amap = load_map(act["map"]) if act.get("map") and os.path.exists(act["map"]) else {}
+    areas = amap.get("areas") or []
+    before = sum(1 for r in state["coverage"].values() if tested(r))
+    run_areas, ok, bad = merge_coverage(state, cover, act["sha"], today, cells,
+                                        {g["area"]: g["level"] for g in plan.get("ready") or []}) if cover else ([], 0, 0)
+    apply_record(state, act["feature"], kind, act["sha"], today, worst_level(plan.get("ready")), findings, by_finding, dupes,
+                 parents)
+    statuses = write(bd, cfg, root, a.slug, issue, state, areas, act.get("base") or "origin/%s" % afconfig.base_branch(cfg))
+    after = sum(1 for r in state["coverage"].values() if tested(r))
+    emit({"campaign": issue["number"], "feature": act["feature"], "recorded": True, "status": statuses.get(act["feature"]),
+          "tickets": ["#%d%s" % (m["issue"], " (%s)" % " ".join("#%d" % n for n in m["subs"]) if m["subs"] else "") for m in made],
+          "high": sum(1 for f in findings if f["sev"] == "cao" and f["id"] in by_finding), "fallback": fallback,
+          "dupes": ["#%d" % n for n in sorted(set(dupes.values()))],
+          "noted": sum(1 for f in findings if f["id"] not in by_finding and f["id"] not in dupes), "tested": len(run_areas),
+          "covered": [before, after, len(areas) or None], "verified": [ok, bad], "error": error,
+          "created": ["#%d" % n for n in filer.created] if error else None}, 1 if error else 0)
 
 
 def main(argv=None):
@@ -925,46 +919,18 @@ def main(argv=None):
     s = sub.add_parser("features", help="gom vùng của agentflow-audit map thành tính năng")
     s.add_argument("--map", required=True)
     s.set_defaults(fn=cmd_features)
-    s = sub.add_parser("init", help="issue chiến dịch: tìm hoặc tạo (nhập Sổ + Bản đồ phủ của issue checklist cũ)")
-    s.add_argument("slug")
-    s.add_argument("--map")
-    s.set_defaults(fn=cmd_init)
-    s = sub.add_parser("plan", help="việc của lượt này")
+    s = sub.add_parser("next", help="tính năng kế của lượt này (tạo issue chiến dịch khi chưa có)")
     s.add_argument("slug")
     s.add_argument("--map", required=True)
+    s.add_argument("--out", required=True, help="thư mục của lượt: mỗi tính năng một thư mục con")
+    s.add_argument("--sha", required=True, help="HEAD của worktree audit")
+    s.add_argument("--feature", help="trọn một tính năng (tên ở bảng Tính năng)")
     s.add_argument("--base")
-    scope = s.add_mutually_exclusive_group()
-    scope.add_argument("--feature", help="audit đúng tính năng này (tên ở bảng Tính năng)")
-    scope.add_argument("--focus", help="chỉ vùng có tên hoặc file chứa chuỗi này (luồng, màn, thư mục)")
-    s.add_argument("--lenses", help="lăng kính người chọn, phẩy: qa,ux,product,arch (eng = arch)")
-    s.add_argument("--out", help="thư mục ghi plan.json + known.md cho các auditor")
-    s.set_defaults(fn=cmd_plan)
-    s = sub.add_parser("record", help="ghi kết quả audit/verify/focus của lượt này")
+    s.set_defaults(fn=cmd_next)
+    s = sub.add_parser("file", help="tạo ticket của một tính năng rồi ghi vào issue chiến dịch")
     s.add_argument("slug")
-    s.add_argument("--feature", required=True, help="tên tính năng; focus: các tên, phẩy")
-    s.add_argument("--kind", choices=("audit", "verify", "focus"), required=True)
-    s.add_argument("--sha", required=True)
-    s.add_argument("--ready", choices=("prototype", "beta", "production"))
-    s.add_argument("--index")
-    s.add_argument("--tickets", help="id phát hiện → ticket vừa tạo, vd qa:F1=#45,ux:F2=#46")
-    s.add_argument("--dupes", help="id phát hiện → issue mở đã có (chỉ vào Sổ)")
-    s.add_argument("--run", help="bảng phủ qa viết lượt này (COVER)")
-    s.add_argument("--map")
-    s.add_argument("--base")
-    s.set_defaults(fn=cmd_record)
-    for name, fn in (("pause", cmd_pause), ("resume", cmd_resume), ("digest", cmd_digest)):
-        s = sub.add_parser(name)
-        s.add_argument("slug")
-        s.set_defaults(fn=fn)
-    s = sub.add_parser("schedule", help="lịch launchd: mỗi nhịp một session claude -p mới")
-    s.add_argument("action", choices=("install", "uninstall", "status"))
-    s.add_argument("--slug")
-    s.add_argument("--every", type=int, default=60)
-    s.add_argument("--permission-mode", default="auto")
-    s.add_argument("--max-budget-usd", type=float)
-    s.add_argument("--plugin-dir")
-    s.add_argument("--print", action="store_true")
-    s.set_defaults(fn=cmd_schedule)
+    s.add_argument("--dir", required=True, help="thư mục tính năng do `next` tạo")
+    s.set_defaults(fn=cmd_file)
     a = p.parse_args(argv)
     try:
         a.fn(a)

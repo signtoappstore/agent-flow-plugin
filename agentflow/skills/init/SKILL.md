@@ -38,7 +38,6 @@ Chưa `ignored` + `untracked` → **dừng**.
 Bắt buộc **full scope** (mọi scope classic token trừ `delete_repo`, `admin:enterprise`): `whoami` exit 1 ⇒ **dừng** tới khi đủ.
 - Người tự chạy `! <lệnh gh auth>` lỗi in ra, rồi chạy lại `whoami`. Không đọc/in/ghi token hộ — guard chặn `gh auth token`.
 - Refresh vẫn thiếu, hoặc token fine-grained → người tạo classic token theo link FAIL (ô tick sẵn), nạp ở terminal riêng: `gh auth login -h github.com --with-token`.
-- `agentflow-settings has GITHUB_TOKEN` exit 0 (token cũ từ bản < 2.2) → đề nghị `agentflow-settings unset GITHUB_TOKEN` (tương tự `GH_TOKEN`): biến trong `env` được Claude Code đưa vào session và thắng tài khoản `gh`. Người muốn giữ thì để, doctor chỉ báo ⚠.
 - Probe MCP `get_me` (tool deferred — nạp bằng ToolSearch trước). Fail mà script chạy được → `/mcp` → `plugin:agentflow:github` → Reconnect (helper đọc lại token mỗi lần connect, không cần restart).
 
 ## 4. Repo + convention (đọc từ repo, đề xuất, người chốt)
@@ -64,7 +63,7 @@ Scan marker (`package.json`, `pubspec.yaml`, `go.mod`, `pyproject.toml`, `Cargo.
 ## 6. Board
 
 Chi tiết + lệnh: `${CLAUDE_PLUGIN_ROOT}/skills/init/references/board-setup.md`. Tóm tắt:
-- **Link board có sẵn** (người dán URL) → `agentflow-board inspect <url>` → map 7 stage vào option Status theo tên gần nhất, trình bảng cho người chốt. Thiếu stage → `status-plan` (rename / thêm, giữ id option ⇒ card không mất Status) → người duyệt → `status-apply --yes`. Field Priority/Size thiếu → `ensure-field`. Còn field Platform (bản < 3.7) → `platform-migrate` (reference §Platform).
+- **Link board có sẵn** (người dán URL) → `agentflow-board inspect <url>` → map 7 stage vào option Status theo tên gần nhất, trình bảng cho người chốt. Thiếu stage → `status-plan` (rename / thêm, giữ id option ⇒ card không mất Status) → người duyệt → `status-apply --yes`. Field Priority/Size thiếu → `ensure-field`.
 - **Tạo board mới** → `agentflow-board create` với preset 7 cột + Priority/Size(+Sprint).
 - Kiểm workflow *Item closed → Done* (doctor báo) — chỉ bật được bằng UI: hướng dẫn một dòng.
 - Đề nghị cập nhật README của board theo luồng mới (template trong reference).
