@@ -23,7 +23,7 @@ SRC="$ROOT/${SUB#./}"; test -f "$SRC/.claude-plugin/plugin.json" && echo "SRC=$S
 
 - `agentflow-journal list` (entry `new`) + `$ARGUMENTS`.
 - Trống cả hai → mine session hiện tại: người phải sửa lại agent, call phải thử ≥ 2 lần, lệnh check sai, convention bị chỉnh. Vẫn không có gì → hỏi: "Bài học lần này là gì?"
-- Cần bằng chứng thêm → đọc **đúng** verdict `[AF:SA] ❌` / `[AF:DEV] blocked` / comment người mà entry trỏ tới (repo + issue), không đọc lan.
+- Cần bằng chứng thêm → đọc **đúng** comment `[AF:SA] assist` / `[AF:DEV] blocked` / của người mà entry trỏ tới (repo + issue), không đọc lan.
 
 ## 2. Chưng cất
 
@@ -43,11 +43,11 @@ Gộp entry cùng gốc thành **≤ 5 bài học**, mỗi bài một dòng: `ag
 | Bài học về… | File |
 |---|---|
 | Code, PR, rework · đọc flow staging | `references/dev-code.md` · `dev-verify.md` (`agents/dev.md`: worktree, deploy, handoff) |
-| DoR, thiết kế · review | `references/sa-design.md` · `sa-review.md` (`agents/sa.md`: chung) |
+| DoR, thiết kế · gỡ kẹt | `references/sa-design.md` · `sa-assist.md` (`agents/sa.md`: chung) |
 | Chuẩn kỹ thuật chung SA + DEV | `references/engineering.md` |
 | Rủi ro, test case, flow, element id, chạy trên staging, test tay | `references/automation.md` |
 | Stage, label, board call, state block, comment, thứ tự ghi, escalation, git, token hygiene, journal | `references/protocol.md` |
-| Hàng đợi, thứ tự, model, song song, guard, SYS transition | `references/dispatch.md` |
+| Bảng hành động, effort, SYS, thứ tự ticket | code `agentflow-board next`, `agentflow-autorun` · `dispatch.md` |
 | Figma | `references/design.md` |
 | Hành vi một lệnh | `skills/<lệnh>/SKILL.md` |
 | Soát của `/audit-improve` | `agents/audit.md`, `references/audit-*.md` |

@@ -9,4 +9,4 @@ REPO: acme/app
 ISSUE: #42
 ITEM_ID: PVTI_42
 STAGE: in_review
-MODE: review
+MODE: assist

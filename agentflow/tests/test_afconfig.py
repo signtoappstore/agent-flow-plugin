@@ -96,8 +96,7 @@ class Validate(unittest.TestCase):
             (lambda c: c["git"].update(branch="{type}/x"), "git.branch"),
             (lambda c: c["staging"].update(branch=""), "staging.branch"),
             (lambda c: c["git"].update(base="staging"), "trùng git.base"),
-            (lambda c: c["run"].update(parallel=0), "run.parallel"),
-            (lambda c: c["run"].update(max_tasks="5"), "run.max_tasks"),
+            (lambda c: c["run"].update(max_qc_rounds="2"), "run.max_qc_rounds"),
             (lambda c: c["notify"].update(events=["x"]), "notify.events"),
             (lambda c: c.update(surfaces={"web": {}}), "surfaces.web"),
             (lambda c: c.update(surfaces={"web": {"path": "web/", "e2e_dir": "."}}), "surfaces.web.e2e_dir"),
@@ -142,6 +141,15 @@ class Validate(unittest.TestCase):
         self.assertEqual(self.problems(cfg), [])
         warns = [m for level, m in afconfig.validate_config(cfg) if level == "warn"]
         self.assertTrue(any("run.models" in m and "xoá được" in m for m in warns), warns)
+
+    def test_the_loop_is_sequential_whatever_an_old_config_says(self):
+        cfg = filled_config()
+        self.assertFalse({"parallel", "max_tasks"} & set(cfg["run"]))
+        cfg["run"].update(parallel=2, max_tasks=0)  # 3.24 and before; a bad value no longer matters
+        self.assertEqual(self.problems(cfg), [])
+        warns = [m for level, m in afconfig.validate_config(cfg) if level == "warn"]
+        for key in ("run.parallel", "run.max_tasks"):
+            self.assertTrue(any(key in m and "xoá được" in m for m in warns), warns)
 
     def test_agent_reads_the_inputs_of_the_workflow_itself(self):
         text = """name: staging

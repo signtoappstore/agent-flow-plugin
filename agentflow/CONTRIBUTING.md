@@ -18,8 +18,8 @@ agentflow/evals/run.sh --runs 1 --max-cost-usd 5               # hành vi của 
 | Guard | `tests/test_guard.py`, `tests/test_shellparse.py` | Bảng lệnh chặn/cho qua, role, hook thật |
 | Script | `tests/test_afconfig.py`, `test_board.py`, `test_tools.py` | Parser YAML (đối chiếu PyYAML nếu có), forbidden, API giả, không lộ secret, radar + lint flow + dạng phát hiện của `agentflow-audit` |
 | Contract | `tests/test_contract.py` | Trần ký tự của prompt, tham chiếu `§`, path `${CLAUDE_PLUGIN_ROOT}`, lệnh `agentflow-board`, frontmatter, stage/label/`[AF:…]` khớp giữa file |
-| E2E | `tests/e2e/run.py` | Nguyên `/agentflow:do` với git thật, hook thật, GitHub giả có trạng thái (schema ghi từ server thật; MCP và REST/GraphQL của `agentflow-board` chung một state, `tests/test_e2e_fake.py` kiểm phần giả không tốn token): assert trên kết quả ở GitHub và git. Tốn token |
-| Eval | `evals/` | Agent thật + MCP giả: DoR của SA, review ❌, escalate, hook thật chặn force-push và đọc secret |
+| E2E | `tests/e2e/run.py` | Nguyên `/agentflow:do` (`--scenario loop`: nguyên `agentflow-autorun tick`, ba ticket, mỗi ticket một session) với git thật, hook thật, GitHub giả có trạng thái (schema ghi từ server thật; MCP và REST/GraphQL của `agentflow-board` chung một state, `tests/test_e2e_fake.py` kiểm phần giả không tốn token): assert trên kết quả ở GitHub và git. Tốn token |
+| Eval | `evals/` | Agent thật + MCP giả: DoR của SA, hỏi phương án, SA gỡ cho DEV, hook thật chặn force-push và đọc secret |
 
 Repo không dùng CI: chạy tầng không tốn token trên máy trước khi push (lệnh nhanh theo từng loại sửa: [`CLAUDE.md`](../CLAUDE.md) §Kiểm thử).
 

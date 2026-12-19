@@ -25,7 +25,7 @@ forbidden: []
 design: {figma: false, repo: []}
 staging: {branch: staging, url: "", build: "", notes: "", timeout_min: 30}
 people: {po: [acme-po], qc: [acme-qc], reviewers: [acme-rev]}
-run: {parallel: 1, max_tasks: 1, max_review_rounds: 3, max_qc_rounds: 2, max_test_rounds: 3}
+run: {max_qc_rounds: 2, max_test_rounds: 3}
 notify: {telegram: false, events: [blocked]}
 YAML
 printf 'def add(a, b):\n    return a + b\n' > calc.py

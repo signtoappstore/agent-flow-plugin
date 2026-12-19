@@ -1,6 +1,0 @@
-schema_version: "1.1"
-name: sa-escalates
-description: "SA ❌ khi đã hết lượt review: escalate, gắn blocked, đặt round về 0"
-tags: [agent]
-context:
-  scaffold_script: fixture.sh

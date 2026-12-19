@@ -1,4 +1,4 @@
-# Chuẩn kỹ thuật — SA thiết kế, review; DEV code, tự review theo file này
+# Chuẩn kỹ thuật — SA thiết kế; DEV code, tự review theo file này
 
 Luật của repo thắng file này: `CLAUDE.md` (root + thư mục bị chạm), project skill, pattern repo đang dùng; không "sửa" repo theo file này.
 

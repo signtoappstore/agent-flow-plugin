@@ -232,6 +232,15 @@ def graphql(query, root, variables=None):
             "id": "PVT_1", "title": "E2E", "url": "https://github.com/orgs/acme/projects/3", "shortDescription": "", "closed": False,
             "items": {"totalCount": len(tickets(root))}, "repositories": {"nodes": [{"nameWithOwner": "acme/app"}]}, "views": {"nodes": []},
             "fields": {"nodes": [{"__typename": "ProjectV2SingleSelectField", "id": "F_STATUS", "name": "Status", "dataType": "SINGLE_SELECT", "options": options}]}}}}
+    if "viewer{" in query:
+        return {"viewer": {"login": "agentflow-bot"}}
+    if "items(first:100" in query:  # iter_items: the board as agentflow-autorun reads it
+        nodes = [{"id": "PVTI_%d" % t["issue"]["number"], "type": "ISSUE", "f0": {"name": t["status"]}, "content": {
+            "__typename": "Issue", "number": t["issue"]["number"], "title": t["issue"]["title"], "state": t["issue"]["state"].upper(),
+            "closedAt": None, "repository": {"nameWithOwner": "acme/app"},
+            "labels": {"nodes": [{"name": x["name"] if isinstance(x, dict) else x} for x in t["issue"].get("labels", [])]},
+            "assignees": {"nodes": []}}} for t in tickets(root)]
+        return {"organization": {"projectV2": {"items": {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": nodes}}}}
     if "fragment G on Issue" in query:  # the seeded tickets have no parent and no sub-issue
         nodes = {}
         for n in map(int, re.findall(r"i(\d+): issue\(number:", query)):

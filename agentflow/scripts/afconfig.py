@@ -581,7 +581,7 @@ def validate_config(cfg):
             isinstance(glob, str) and glob and as_list(tags) and all(isinstance(t, str) and t for t in as_list(tags))
             for glob, tags in e2e_map.items())):
         fail("e2e_map phải là map glob path → danh sách tag của flow, vd \"backend/services/inbox/**\": [inbox]")
-    for key in ("parallel", "max_tasks", "max_review_rounds", "max_qc_rounds", "max_test_rounds", "max_regression"):
+    for key in ("max_qc_rounds", "max_test_rounds", "max_regression"):
         positive_int("run", key)
     budget = (cfg.get("run") or {}).get("context_budget")
     if budget is not None and (isinstance(budget, bool) or not isinstance(budget, int) or (budget and budget < 50000)):
@@ -599,6 +599,11 @@ def validate_config(cfg):
     _check_improve(cfg.get("improve"), fail, warn)
     if "models" in (cfg.get("run") or {}):
         warn("run.models không còn đọc (3.21: model + effort theo plugin, nâng plugin là đồng bộ) — xoá được")
+    if "max_review_rounds" in (cfg.get("run") or {}):
+        warn("run.max_review_rounds không còn đọc (3.26: bỏ hẳn SA review code của ticket trước 3.24) — xoá được")
+    for key in ("parallel", "max_tasks"):
+        if key in (cfg.get("run") or {}):
+            warn("run.%s không còn đọc (3.25: loop agentflow-autorun làm tuần tự, mỗi ticket một session) — xoá được" % key)
     for event in as_list((cfg.get("notify") or {}).get("events")):
         if event not in NOTIFY_EVENTS:
             fail("notify.events có %r — chỉ nhận: %s" % (event, ", ".join(sorted(NOTIFY_EVENTS))))

@@ -1,6 +1,0 @@
-schema_version: "1.1"
-name: sa-rejects
-description: SA ❌ PR có bug và thiếu test, verdict dạng COMMENT, không lên staging
-tags: [agent]
-context:
-  scaffold_script: fixture.sh

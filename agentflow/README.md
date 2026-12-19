@@ -5,8 +5,8 @@ Plugin Claude Code biến một repo GitHub thành **team agent có kỷ luật*
 | Vai | Làm gì cho bạn |
 |---|---|
 | **PO** | `/agentflow:task`: cố vấn bạn viết ticket đủ để agent làm xong (vấn đề, người dùng, phạm vi, tiêu chí nghiệm thu kiểm được). Không code |
-| **SA** | Chặn ticket chưa đủ, chọn giải pháp hợp stack, lập rủi ro + test case, rồi review code trước khi lên staging |
-| **DEV** | Code theo thiết kế, viết flow automation (Maestro), deploy staging, chạy flow, tự sửa tới khi pass hoặc báo lỗi block |
+| **SA** | Chặn ticket chưa đủ, chọn giải pháp hợp stack, bàn giao cho DEV một **hợp đồng kiểm được** (rủi ro, test case kèm điều phải assert, vòng đời, bất biến); không review code, chỉ vào gỡ khi DEV kẹt |
+| **DEV** | Code theo hợp đồng, viết flow automation (Maestro), tự đối chiếu từng mục của hợp đồng, deploy staging, chạy flow, tự sửa tới khi pass; kẹt thì nhờ SA, rồi mới báo lỗi block |
 | **Audit** | `/agentflow:audit-improve`: kiểm thử sản phẩm theo từng tính năng và role, hội đồng UX · Product · Engineering đề xuất việc có bằng chứng, xác minh lại khi sửa xong |
 
 Bạn chỉ làm ba việc: **chốt việc** (đưa ticket Backlog → Ready), **QC tay** khi PR cần, và **merge**.
@@ -46,7 +46,7 @@ claude plugin enable  agentflow@agent-flow-plugins --scope local
 
 1. `/agentflow:init` rồi `/agentflow:doctor` — mọi dòng ✓.
 2. `/agentflow:task <mô tả>` — PO hỏi tới khi ticket đủ, ghi vào **Backlog**, đạt cổng Ready thì hỏi bạn chuyển **Ready**.
-3. `/agentflow:do #n` — chạy một ticket: SA thiết kế → DEV code + flow → staging → SA review → chốt, dừng ở cổng của bạn. Hoặc `/agentflow:run` cho cả hàng đợi; chạy liên tục không cần `/loop`: [Chạy nền](#chạy-nền-không-cần-loop).
+3. `/agentflow:do #n` — chạy một ticket: SA hợp đồng bàn giao → DEV code + flow + tự đối chiếu → staging → chốt bằng code, dừng ở cổng của bạn. Cả hàng đợi: [loop `agentflow-autorun`](#loop-agentflow-autorun), mỗi ticket một session mới.
 4. PR có mục **QC tay** → ticket ở **In QC**: bạn test, tick, kéo card. Không có → thẳng **Ready to Merge**.
 5. Bạn merge.
 
@@ -56,14 +56,14 @@ claude plugin enable  agentflow@agent-flow-plugins --scope local
 |---|---|
 | `/agentflow:init` | Wizard cài đặt cho repo (xem [Cài đặt](#cài-đặt)) |
 | `/agentflow:task <mô tả>` | **PO**: expert PO cố vấn tới khi ticket đủ — vấn đề → mục tiêu → người dùng → phạm vi → AC → luật nghiệp vụ, trường hợp biên → hành vi không đổi; nắm sản phẩm qua tài liệu thiết kế (`design.repo`, đọc đúng mục), Figma, ảnh, tìm issue trùng, **không đọc code**; mọi ý trong ticket do PO nói hoặc xác nhận, viết bằng ngôn ngữ sản phẩm, chỉ dẫn tài liệu khi cần; PO nói bằng giải pháp thì đổi thành nhu cầu. Chuẩn AC: một hành vi mỗi dòng `Khi …, thì …`, kết quả cụ thể (chữ hiển thị chính xác), phủ lỗi/rỗng/loading/nhập sai/quyền (hoặc `Không áp dụng — lý do`), không từ mơ hồ, Hành vi không đổi, ≤ 10 AC; `agentflow-board ac-lint` kiểm phần đếm được trên bản nháp, bảng chấm kiểm nghĩa, trước khi ghi vào **Backlog**. Đạt cổng Ready (lint không lỗi, AC kiểm được, Priority, Size, label nền tảng, assignee, milestone nếu repo có) thì hỏi PO chuyển **Ready**, rồi hỏi chạy `/agentflow:do`. Việc lớn hay nhiều việc: hỏi PO chọn 1 ticket, issue cha + sub-issue (tách theo lát giá trị) hay ticket độc lập (chế độ auto: tự chọn theo cùng dấu hiệu). Issue cha: PO chọn làm chung một PR (cha sang Ready khi mọi sub đạt cổng) hay giao từng sub (cha ở Backlog). `#n` = hoàn thiện issue ở Backlog, hoặc ở Ready khi DEV chưa nhận (kể cả needs-info) |
-| `/agentflow:do #n` | Xử lý **một** ticket qua SA design → DEV (code + flow, deploy staging, flow chạy nền) → SA review code → DEV (đọc kết quả flow, tự sửa) → chốt (tự động khi head không đổi từ ✅ code, không thì SA), tới cổng của người. Nhận `#n` hoặc link issue; issue cha = mọi sub-issue chung một PR, một lượt test, review, QC (cha ở Backlog: đề xuất gộp, người chọn); sub của nhóm đang chạy thì chỉ sang cha. Ticket đã làm trước đó: in **Nhận lại #n** (dừng ở đâu, thiết kế/review/flow nào còn dùng được, base đi bao xa, bước sẽ chạy) rồi chỉ chạy phần còn thiếu; conflict với base được gỡ trước review (ở QC/Ready to Merge thì hỏi); ticket Done mở lại thành lượt mới (PR mới, SA thiết kế phần còn thiếu) |
-| `/agentflow:run` | Chạy **cả hàng đợi**: việc dở trước (feedback → QC người fail → review → rework), rồi Ready theo Priority (DEV nhận việc đã thiết kế trước khi SA thiết kế việc mới); `--only sa` để SA thiết kế trước cả hàng Ready; song song `run.parallel` ticket; dừng khi hết việc hoặc đủ `run.max_tasks`. Chạy định kỳ: `/loop 30m /agentflow:run` |
+| `/agentflow:do #n` | Xử lý **một** ticket qua SA design (hợp đồng bàn giao) → DEV (code + flow, tự đối chiếu, deploy staging, flow chạy nền) → chốt bằng code khi flow xanh trên head và đủ đối chiếu hợp đồng (có màn: DEV soát ảnh trước; fail: DEV tự sửa ≤ 3 vòng, kẹt ⇒ SA gỡ + một vòng), tới cổng của người. Nhận `#n` hoặc link issue; issue cha = mọi sub-issue chung một PR, một lượt test, review, QC (cha ở Backlog: đề xuất gộp, người chọn); sub của nhóm đang chạy thì chỉ sang cha. Ticket đã làm trước đó: in **Nhận lại #n** (dừng ở đâu, thiết kế/review/flow nào còn dùng được, base đi bao xa, bước sẽ chạy) rồi chỉ chạy phần còn thiếu; conflict với base được gỡ trước review (ở QC/Ready to Merge thì hỏi); ticket Done mở lại thành lượt mới (PR mới, SA thiết kế phần còn thiếu) |
+| `! agentflow-autorun schedule install` | **Loop** cho cả hàng đợi (lệnh shell, không phải slash command): lần lượt từng ticket, việc dở trước (góp ý PR → QC người fail → chốt / SA gỡ / verify → DEV làm tiếp) rồi Ready theo Priority; mỗi ticket một session `/agentflow:do #n --tick` mới. Xem [Loop](#loop-agentflow-autorun) |
 | `/agentflow:audit-improve [qa] [ux] [product] [arch]` | **Kiểm thử + cải tiến theo từng tính năng**: tester theo role trên staging rồi hội đồng chuyên gia, ra checklist có bằng chứng → ticket Backlog; nhiều ngày theo lịch, xác minh lại khi ticket đóng. `--feature`, `--focus`, `--max N`. Xem [Kiểm thử và cải tiến](#kiểm-thử-và-cải-tiến-agentflowaudit-improve) |
 | `/agentflow:status` | Đếm theo stage, việc chờ người, bất thường. `--metrics`: cycle time, first-pass yield, số lần fail, aging, token + phút agent mỗi ticket/bước (`agentflow-metrics`) + thống kê journal |
 | `/agentflow:doctor` | Kiểm config, token/scope, board mapping, label, MCP, hook, Figma, Telegram, `CLAUDE.md` quá dài — chỉ cách sửa từng lỗi |
 | `/agentflow:learn [bài học]` | Gom journal + bài học → diff nhỏ vào source plugin → bạn duyệt → bump version → validate + unit test. Xem [Tự học](#tự-học) |
 
-Lệnh chỉ chạy khi bạn gõ (không tự kích hoạt bằng ngôn ngữ tự nhiên). Agent và script của plugin cũng chỉ chạy trong một lệnh `/agentflow:*`: sau `/goal`, lệnh khác hay `/clear` thì flow đóng.
+Lệnh chỉ chạy khi bạn gõ (không tự kích hoạt bằng ngôn ngữ tự nhiên). Agent và script của plugin cũng chỉ chạy trong một lệnh `/agentflow:*`: sau `/goal`, `/loop`, lệnh khác hay `/clear` thì flow đóng.
 
 ## Việc của bạn trên board
 
@@ -73,18 +73,18 @@ Agent dùng token của bạn, nên comment của agent mang tiền tố `[AF:RO
 |---|---|---|
 | `/agentflow:task` hỏi chuyển Ready | Ticket đạt cổng Ready | Xác nhận, hoặc tự kéo card Backlog → Ready |
 | `[AF:SA] ?` + `needs-info`, ticket ở Ready | SA thấy ticket chưa đủ (DoR) | Sửa bằng `/agentflow:task #n` rồi bỏ label |
-| `[AF:SA] options` + `needs-info` | Chế độ ask, `/agentflow:run`: SA cần bạn chọn phương án | Trả lời `1A 2B` (hoặc `OK` = theo mọi đề xuất; `AUTO` = như `OK` và agent tự quyết mọi điểm sau của ticket) rồi bỏ label; SA đăng thiết kế có mục **0. Sẽ thực hiện**, bạn bỏ label lần nữa để xác nhận. Với `/agentflow:do` thì SA hỏi ngay trong terminal |
-| `blocked` + `[AF:DEV] blocked` | Flow vẫn fail sau `run.max_test_rounds` vòng sửa, hoặc lỗi hạ tầng / ticket khác | Đọc lỗi block từng TC (bước, kỳ vọng/thực tế, bằng chứng, nghi vấn `file:line`), xử lý, bỏ label |
-| `blocked` + `[AF:SYS] escalated` | Review ❌ liên tiếp > 3 hoặc QC người fail > 2 | Góp ý hướng đi rồi bỏ `blocked` (round reset) |
+| `[AF:SA] options` + `needs-info` | Chế độ ask, ticket chạy trong loop: SA cần bạn chọn phương án | Trả lời `1A 2B` (hoặc `OK` = theo mọi đề xuất; `AUTO` = như `OK` và agent tự quyết mọi điểm sau của ticket) rồi bỏ label; SA đăng thiết kế có mục **0. Sẽ thực hiện**, bạn bỏ label lần nữa để xác nhận. Với `/agentflow:do` thì SA hỏi ngay trong terminal |
+| `blocked` + `[AF:DEV] blocked` | Flow vẫn fail sau `run.max_test_rounds` vòng sửa và một vòng sau khi SA gỡ (`[AF:SA] assist`), hoặc lỗi hạ tầng / ticket khác | Đọc lỗi block từng TC (bước, kỳ vọng/thực tế, bằng chứng, nghi vấn `file:line`), xử lý, bỏ label |
+| `blocked` + `[AF:SYS] escalated` | QC người fail > 2 (ticket cũ: review ❌ liên tiếp > 3) | Góp ý hướng đi rồi bỏ `blocked` (round reset) |
 | **In QC** + `qc-manual` | PR còn mục QC tay; có bản build cho QC thì `[AF:SYS] qc-build` mention `people.qc` | Test theo mục QC tay của PR. Pass: tick + kéo card (agent undraft → Ready to Merge). Fail: gắn `qc-failed` + comment → ticket về Ready, DEV tái hiện bằng flow, sửa trước việc mới |
-| **Ready to Merge** | PR đã undraft, đã qua flow + review | Merge → Done |
+| **Ready to Merge** | PR đã undraft, flow xanh trên head, đủ đối chiếu hợp đồng (bảng trong PR) — chưa người nào review code: review của bạn lúc merge là lần soát code duy nhất | Merge → Done |
 | PR `fix/staging-…` (draft) + `[AF:DEV] staging-fix` | DEV sửa pipeline staging đỏ do code/config đã có trên base, đã merge lên staging để gỡ chặn | Review rồi merge vào base (agent không merge) |
 
 **Góp ý trên PR** đưa ticket về In Progress (PR về draft): comment trên dòng code chưa được trả lời hoặc Request changes (ở In Review, In QC, Ready to Merge), gắn `changes-requested` (ở Ready to Merge). DEV xét từng góp ý: hợp lý thì sửa, không thì trả lời lý do trong thread; bạn vẫn giữ ý thì DEV làm theo. Comment thường chỉ được đọc kèm, không kéo ticket về. Agent không resolve thread: bạn tự resolve.
 
 **PR có mục Kiểm chứng lại**: *QC tay* (chặn merge — case không tự động được) và *Đề xuất kiểm chứng thêm* (regression ở vùng rủi ro SA nêu và phần diff chạm mà flow không phủ — không chặn).
 
-Kéo card qua SA ❌ (override) thì gỡ luôn `changes-requested`, không thì mỗi lượt loop đưa ticket về DEV. Nhánh staging chỉ merge dồn, không bao giờ reset; mỗi lần deploy DEV merge `git.base` vào trước, lệch quá nhiều thì bạn tự reset.
+Kéo card qua `changes-requested` (override) thì gỡ luôn label đó, không thì mỗi lượt loop đưa ticket về DEV. Nhánh staging chỉ merge dồn, không bao giờ reset; mỗi lần deploy DEV merge `git.base` vào trước, lệch quá nhiều thì bạn tự reset.
 
 ## Cấu hình `agentflow.yaml`
 
@@ -140,7 +140,7 @@ Hai cổng trước khi làm: **tạo task** (`/agentflow:task`) và **implement
 | | auto | ask |
 |---|---|---|
 | `/agentflow:task` | Không hỏi theo từng mục: agent tự chọn phương án hợp tài liệu sản phẩm và hành vi đang chạy nhất, ghi mỗi quyết định kèm căn cứ vào section **Giả định (agent tự chọn)** của ticket. Vẫn hỏi bạn trước khi chuyển Ready | Hỏi bạn từng điểm mở, đưa các hướng sản phẩm kèm được/mất để bạn chọn, rồi in **Sẽ thực hiện** (issue nào tạo/sửa, type, số AC, field, cha/sub, liên kết) để bạn xác nhận trước khi ghi lên GitHub |
-| Implement | SA tự chọn giải pháp tốt nhất và hợp stack nhất, quyết luôn điểm mơ hồ, ghi `mơ hồ → đã chọn → căn cứ` trong `[AF:SA] design` | SA đăng `[AF:SA] options` (≤ 4 điểm cần chọn, phương án đề xuất đứng đầu) → bạn chọn → SA viết thiết kế có mục **0. Sẽ thực hiện** → bạn xác nhận → DEV mới bắt đầu. `/agentflow:do` hỏi ngay trong terminal; `/agentflow:run` hỏi qua GitHub (xem [Việc của bạn trên board](#việc-của-bạn-trên-board)) |
+| Implement | SA tự chọn giải pháp tốt nhất và hợp stack nhất, quyết luôn điểm mơ hồ, ghi `mơ hồ → đã chọn → căn cứ` trong `[AF:SA] design` | SA đăng `[AF:SA] options` (≤ 4 điểm cần chọn, phương án đề xuất đứng đầu) → bạn chọn → SA viết thiết kế có mục **0. Sẽ thực hiện** → bạn xác nhận → DEV mới bắt đầu. `/agentflow:do` hỏi ngay trong terminal; loop hỏi qua GitHub (xem [Việc của bạn trên board](#việc-của-bạn-trên-board)) |
 
 DoR vẫn chặn ở cả hai chế độ; chỉ cảnh báo (thiếu trạng thái, chữ hiển thị chưa chính xác…) đi theo chế độ.
 
@@ -166,13 +166,11 @@ e2e_map:
 
 | Key | Mặc định | Ý nghĩa |
 |---|---|---|
-| `run.parallel` | 2 | Số ticket chạy song song (mỗi ticket một git worktree) |
-| `run.max_tasks` | 5 | Số ticket đưa tới cổng người mỗi lượt `/agentflow:run` |
-| `run.max_test_rounds` | 3 | Vòng DEV tự sửa khi flow fail trong một lượt; hết vòng → lỗi block lên issue |
-| `run.max_review_rounds` · `run.max_qc_rounds` | 3 · 2 | Số ❌ review liên tiếp · QC người fail trước khi escalate |
+| `run.max_test_rounds` | 3 | Vòng DEV tự sửa khi flow fail; hết vòng → SA gỡ, DEV thêm một vòng, vẫn fail → lỗi block lên issue |
+| `run.max_qc_rounds` | 2 | Số lần QC người fail trước khi escalate (`blocked` + mention PO) |
 | `run.context_budget` | 180000 | Context một lượt DEV; vượt thì DEV checkpoint, lượt sau context mới (`0` tắt) |
 
-Model và effort của SA, DEV, Audit **không** khai trong `agentflow.yaml`: plugin quyết (frontmatter agent + luật effort theo rủi ro), nên nâng plugin là mọi repo đồng bộ. Config cũ còn `run.models` ⇒ `/agentflow:doctor` cảnh báo, xoá được. Đổi model DEV cho một ticket: `/agentflow:do #<n> --model <model>`.
+Model và effort của SA, DEV, Audit **không** khai trong `agentflow.yaml`: plugin quyết (frontmatter agent; effort theo rủi ro của ticket do code chọn mỗi lượt), nên nâng plugin là mọi repo đồng bộ. Session của loop dùng model + effort mặc định của Claude Code trên máy bạn. Config cũ còn `run.models`, `run.max_review_rounds` ⇒ `/agentflow:doctor` cảnh báo, xoá được. Đặt `CLAUDE_CODE_EFFORT_LEVEL` (env hay `settings.json`) là đè effort của mọi agent: doctor cảnh báo. Đổi model DEV cho một ticket: `/agentflow:do #<n> --model <model>`. Cách chọn: [`ARCHITECTURE.md` §2](ARCHITECTURE.md#2-vai).
 
 ## Kiểm thử và cải tiến: `/agentflow:audit-improve`
 
@@ -218,9 +216,7 @@ Cấu hình trong khối `improve` của `agentflow.yaml`:
   Tắt (mặc định) thì mọi ticket chờ bạn kéo.
 - `improve.features` gom thêm đoạn route/nhóm API vào một tính năng. `improve.max_areas`, `improve.lenses`, `improve.max_findings` chỉnh phạm vi mỗi lượt.
 
-**SA/DEV**:
-- Đã cài lịch `agentflow-autorun` ⇒ autorun chạy SA/DEV ở session riêng, lượt audit không mang context của pipeline.
-- Chưa cài ⇒ mỗi lượt tự chạy một lượt `/agentflow:run` trước khi audit.
+**SA/DEV**: lượt audit không chạy SA/DEV. Ticket nó đưa vào Ready do [loop](#loop-agentflow-autorun) nhận; loop chưa cài thì báo cáo của lượt nhắc lệnh cài.
 
 Mỗi ngày bạn nhận một comment tổng hợp `[AF:IMPROVE] <ngày>` (ticket mới, ticket tự Ready, ticket chờ bạn kéo, PR chờ QC/merge).
 
@@ -256,28 +252,31 @@ Giá trị vừa ghi có hiệu lực ngay, không cần restart Claude Code. L�
 
 App id và tài khoản test của staging **không** nằm trong `env`: chúng ở secret folder `staging.notes` (xem [Staging](#staging)).
 
-## Chạy nền: không cần `/loop`
+## Loop: `agentflow-autorun`
 
-`/loop /agentflow:run` chạy mọi lượt trong **một** session: context phình dần, auto-compact, và mỗi nhịp tốn token kể cả khi board không có việc. Thay bằng lịch của máy, mỗi nhịp là code đọc board, và chỉ khi có việc mới mở một session `claude -p` **mới**:
+AgentFlow có **một** cơ chế chạy hàng đợi: code đọc board, nhận **lần lượt từng ticket**, và mỗi ticket chạy trong **một session `claude -p` mới**. Không session nào ôm nhiều ticket, nên context không phình từ ticket này sang ticket khác; board không có việc thì không tốn token. `/loop` không chạy AgentFlow (guard chặn): một session ôm mọi nhịp sẽ phình dần.
 
 ```bash
 ! agentflow-autorun schedule install --every 15     # bạn tự cài: launchd, mỗi 15 phút và khi đăng nhập
-! agentflow-autorun schedule status                 # đã cài chưa, 12 dòng log cuối, lúc thử lại
+! agentflow-autorun schedule status                 # đã cài chưa, ticket chờ thử lại, 12 dòng log cuối
 ! agentflow-autorun schedule uninstall
-agentflow-autorun wake                              # xem thử: việc agent làm được lúc này (không tốn token)
+agentflow-autorun wake                              # xem thử: việc loop sẽ làm, theo thứ tự (không tốn token)
 agentflow-autorun watch --every 15                  # Linux / không launchd: chạy tiền cảnh (tmux)
 ```
 
 Một nhịp:
 
-1. **Cổng bằng code** (`wake`, vài giây, 0 token): đọc board như bảng hành động của dispatch — Ready, việc dở, SA review, QC người fail, góp ý mới trên PR, PR đã merge, ticket chờ issue đã đóng. Không có việc ⇒ dừng, không mở Claude. Ticket chỉ chờ bạn (QC tay, merge, `needs-info`) không đánh thức nhịp.
-2. **Preflight** (push được không) bằng code; hỏng ⇒ không mở session, ping Telegram một lần.
-3. **Một session mới** `/agentflow:run --tick` (context trống). Xong, đọc lại board: còn việc và board đã đổi ⇒ thêm một session mới ngay, tối đa `--max-sessions` (4) mỗi nhịp. Session không đổi gì trên board ⇒ dừng, thử lại sau `--retry` phút (60) hoặc khi board đổi.
-4. **Chờ flow staging bằng code**: ticket SA đã ✅ code chờ runner chạy flow ⇒ session dừng thay vì ngồi poll; nhịp chờ runner xong (đọc file của runner, tối đa `--wait-flows` phút) rồi mở session mới cho DEV đọc kết quả.
+1. **Đọc board bằng code** (`wake`, vài giây, 0 token): việc dở trước (góp ý trên PR → QC người fail → chốt / SA gỡ / verify → DEV làm tiếp), rồi Ready theo Priority (DEV nhận việc đã thiết kế trước khi SA thiết kế việc mới), rồi số issue. Ticket chỉ chờ bạn (QC tay, merge, `needs-info`) không đánh thức nhịp.
+2. **Việc chỉ cần ghi, làm bằng code** (không mở session): PR đã merge → Done; PR đóng mà chưa merge → `blocked`; QC tay pass → Ready to Merge; issue đang chờ đã đóng → gỡ `needs-info`; flow staging xanh trên head, không có màn → chốt (`agentflow-board finalize`, sang In QC thì phát bản cho QC).
+3. **Preflight** (push được không) bằng code; hỏng ⇒ không mở session, ping Telegram một lần.
+4. **Một session mới cho ticket đầu hàng**: `/agentflow:do #n --tick`, đi chain của ticket đó tới cổng của bạn, hoặc tới khi DEV giao flow cho staging. Xong, đọc lại board rồi ticket kế, tối đa `--max-sessions` (10) mỗi nhịp; chỉ một session chạy một lúc.
+5. **Chờ flow staging bằng code**: trong lúc flow của ticket A chạy, loop làm ticket kế; flow xong thì A được chốt bằng code, hoặc có session DEV verify riêng trước mọi ticket mới.
+
+Session không đổi gì trên ticket của nó ⇒ ticket đó chờ `--retry` phút (60) hoặc tới khi nó đổi (bạn trả lời, PR có góp ý); loop làm tiếp ticket khác.
 
 Mỗi ticket chỉ một session Claude giữ một lúc (**claim**): bạn gõ `/agentflow:do #42` trong lúc lịch đang chạy thì nhịp nền bỏ qua #42, và ngược lại (guard chặn spawn và `transition` của session khác, báo `[AF:claim]`). Claim hết khi agent trả `RESULT`, khi session đó tắt, hoặc sau 6 giờ; `agentflow-autorun claims` liệt kê.
 
-Lịch chạy không người nên cần quyền chạy sẵn (`--permission-mode`, mặc định `auto`; allow rule ở mục dưới); hook của plugin vẫn chặn merge, force-push, secret. `--max-budget-usd` đặt trần mỗi session, `--run-args "--max 3"` truyền cho `/agentflow:run`. Máy phải thức. Plugin cập nhật thì lịch tự dùng bản mới Claude Code cài cho repo (`--plugin-dir` để ghim một thư mục). Log: `~/.claude/agentflow/autorun-<repo>.log`.
+Lịch chạy không người nên cần quyền chạy sẵn (`--permission-mode`, mặc định `auto`; allow rule ở mục dưới); hook của plugin vẫn chặn merge, force-push, secret. `--max-budget-usd` đặt trần mỗi session. Máy phải thức. Plugin cập nhật thì lịch tự dùng bản mới Claude Code cài cho repo (`--plugin-dir` để ghim một thư mục). Log: `~/.claude/agentflow/autorun-<repo>.log`. Config cũ còn `run.parallel`, `run.max_tasks` ⇒ `/agentflow:doctor` cảnh báo, xoá được.
 
 ## Chạy không cần bạn
 
@@ -302,6 +301,7 @@ Agent tự ghi friction vào journal (`~/.claude/agentflow/journal.jsonl`) mỗi
 | Bất cứ lỗi cấu hình nào | `/agentflow:doctor` — chỉ cách sửa từng dòng ✗/⚠ |
 | Thiếu scope, sai tài khoản GitHub | `agentflow-board whoami`, rồi Reconnect MCP (xem [Token GitHub và secret](#token-github-và-secret)) |
 | Loop dừng hỏi quyền | Thêm allow rule (xem [Chạy không cần bạn](#chạy-không-cần-bạn)) |
+| Ticket thiết kế trước 3.24 đứng ở In Review (`blocked`, `[AF:SYS] stuck` nói "chờ SA review code") | Bản 3.26 bỏ SA review code: đóng ticket, hoặc gỡ `agentflow` + `blocked` rồi kéo về Ready để SA thiết kế lại |
 | Ticket đứng yên | Xem label: `blocked` / `needs-info` → trả lời rồi bỏ label (xem [Việc của bạn trên board](#việc-của-bạn-trên-board)) |
 | Staging lệch master nhiều (code chưa đạt của ticket khác) | Tự reset nhánh staging — agent chỉ merge dồn, không bao giờ reset |
 | `blocked` vì cần wipe staging mà ticket khác đang In QC | Chờ QC xong rồi bỏ label, hoặc tự dispatch có wipe |

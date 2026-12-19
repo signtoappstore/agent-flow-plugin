@@ -27,4 +27,4 @@ Chỉ đọc. Chạy lần lượt, gom kết quả thành **một** bảng ✓ 
 6. **Worktree**: `git check-ignore -q .claude/worktrees/` — chưa ignore → ✗ (worktree của agent sẽ lọt vào `git status`).
 7. **Journal**: `agentflow-journal stats` — ≥ 5 entry mới → ⚠ gợi `/agentflow:learn`.
 
-Kết thúc một dòng: `OK — sẵn sàng /agentflow:run` hoặc `<k> lỗi — sửa theo bảng rồi chạy lại /agentflow:doctor`.
+Kết thúc một dòng: `OK — sẵn sàng /agentflow:do #n` hoặc `<k> lỗi — sửa theo bảng rồi chạy lại /agentflow:doctor`.

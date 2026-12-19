@@ -109,8 +109,8 @@ MSG_DISPATCH = ("agent không chạy/rerun/cancel workflow trực tiếp — ở
 MSG_REF = "agent không sửa/xoá ref, branch protection hay ruleset trên remote qua API."
 MSG_TOKEN = "không in token — test sự tồn tại bằng `[ -n \"${VAR:-}\" ]`."
 MSG_FORCE = "force-push / mirror / xoá nhánh trên remote bị cấm. Sync bằng `git merge` rồi push thường."
-MSG_UNDRAFT = "chỉ SA (review ✅) hoặc orchestrator (QC người pass) mới undraft PR."
-MSG_DRAFT = "PR luôn mở dạng draft: chưa qua test staging + review thì chưa được merge."
+MSG_UNDRAFT = "chỉ lần chốt bằng code (`agentflow-board finalize`) hoặc orchestrator (QC người pass) mới undraft PR."
+MSG_DRAFT = "PR luôn mở dạng draft: chưa qua test staging và chốt thì chưa được merge."
 MSG_DESTROY = "agent không xoá repo hay package — token full scope làm được nhưng không lấy lại được; báo người nếu cần."
 REPO_ROOT = re.compile(r"(^|/)repos/[^/\s]+/[^/\s?#]+/?(?=[\s?#]|$)")  # DELETE here deletes the repository itself
 PACKAGES = re.compile(r"(^|/)(user|users/[^/\s]+|orgs/[^/\s]+)/packages/")
@@ -162,7 +162,7 @@ AUDIT_GH_READ = {"list", "view", "status", "diff", "checks"}
 # SA and DEV prompts are split by MODE (agents/<x>.md + references/<x>-<mode>.md, 3.23): a spawn writes nothing that lasts
 # (issue/PR write, board transition, commit) before it has read its MODE's procedure; a DEV commit also needs dev-code.md
 # and engineering.md (verify reads them only to fix). From the spawn's own transcript; cannot tell → let it through.
-PROCEDURE = {"sa": {"design": "sa-design.md", "review": "sa-review.md"},
+PROCEDURE = {"sa": {"design": "sa-design.md", "assist": "sa-assist.md"},
              "dev": {"new": "dev-code.md", "rework": "dev-code.md", "resume": "dev-code.md", "verify": "dev-verify.md"}}
 COMMIT_READS = ("dev-code.md", "engineering.md")
 GITHUB_WRITE = re.compile(r"(add_issue_comment|issue_write|pull_request_review_write|create_pull_request|update_pull_request"
@@ -694,7 +694,7 @@ def check_gh(args, session, scope, cmd):
         block("%s chỉ đọc — không đổi head của PR." % ROLE_NAME[session.role])
     if session.role == "audit" and head[:1] not in (["api"], ["search"]) and head != ["auth", "status"] and head[1:2] and head[1] not in AUDIT_GH_READ:
         block("Audit chỉ đọc GitHub (`gh … list|view|status|diff|checks`, `gh search`, `gh api` GET) — ticket do /agentflow:audit-improve tạo.")
-    if head == ["pr", "ready"] and session.role == "dev" and "--undo" not in args:
+    if head == ["pr", "ready"] and session.role in ("dev", "sa") and "--undo" not in args:  # 3.26: SA reviews no code, undrafts nothing
         block(MSG_UNDRAFT)
     if head == ["pr", "create"] and session.role == "dev" and "--draft" not in args and "-d" not in args:
         block(MSG_DRAFT)
@@ -1015,17 +1015,19 @@ def check_board_tool(args, session):
         block("subagent không chuyển dữ liệu board — `/agentflow:init` làm, người duyệt.")
     if sub == "sys" and session.role:
         block("SYS transition do orchestrator chạy (`agentflow-board sys`) — agent ghi bằng `transition`.")
+    if sub == "next" and session.role:
+        block("bước kế của ticket do orchestrator hỏi (`agentflow-board next`) — agent kết thúc bằng khối RESULT.")
     if sub == "group-sync" and session.role:
         block("Status của sub-issue theo nhóm do orchestrator đồng bộ (`agentflow-board group-sync`).")
     if sub == "dispatch" and session.role == "dev" and "--qc" in args:
         block("bản build cho QC người (`--qc`) do orchestrator chạy khi ticket sang In QC — DEV ghi `qc_release` vào state lúc giao review.")
-    if sub == "transition" and session.role == "dev" and re.search(r"--draft(=|\s+)false", " ".join(args)):
+    if sub == "transition" and session.role in ("dev", "sa") and re.search(r"--draft(=|\s+)false", " ".join(args)):
         block(MSG_UNDRAFT)
     if sub == "finalize" and session.role:
-        block("chốt ticket khi head không đổi từ ✅ code do orchestrator chạy (`agentflow-board finalize`) — SA chốt bằng review, DEV không undraft.")
+        block("chốt ticket do orchestrator chạy (`agentflow-board finalize`) — DEV giao chốt bằng `step: final` (dev.md §8), SA không chốt.")
     if sub == "transition":
         check_procedure(session)
-    if sub in ("transition", "sys", "finalize", "group-sync") and not session.role:
+    if sub in ("transition", "sys", "next", "finalize", "group-sync") and not session.role:
         check_claim(issue_flag(args), session.scope(), session, "không ghi gì lên nó")
 
 
@@ -1305,7 +1307,7 @@ def check_mcp(tool, ti, session):
             block("ghi file thẳng lên nhánh protected `%s` qua MCP bị cấm." % (branch or "default branch"))
     if "update_pull_request_branch" in low and role in READ_ONLY:
         block("%s chỉ đọc — không đổi head của PR." % ROLE_NAME[role])
-    if "update_pull_request" in low and "branch" not in low and ti.get("draft") is False and role == "dev":
+    if "update_pull_request" in low and "branch" not in low and ti.get("draft") is False and role in ("dev", "sa"):
         block(MSG_UNDRAFT)
     if "create_pull_request" in low and role in READ_ONLY:
         block("chỉ DEV mở PR.")
@@ -1324,10 +1326,12 @@ def check_write(path, ti, session, tool):
 
 
 SPAWN_TOOLS = ("Agent", "Task")
-# A turn that opens AgentFlow: a command typed (`/agentflow:do #12`, `claude -p "/agentflow:run"`), handed to
-# /loop, or the prompt a scheduled /loop firing hands back.
-FLOW_COMMAND = re.compile(r"<command-name>/agentflow:[\w-]+</command-name>|<command-name>/loop</command-name>\s*<command-args>[^<]*/agentflow:"
-                          r"|\A\s*/agentflow:[\w-]+")
+# A turn that opens AgentFlow: a command typed (`/agentflow:do #12`), or the prompt of a headless session
+# (`claude -p "/agentflow:do #12 --tick"`, what agentflow-autorun opens). /loop never does (3.25): one session would hold
+# every round, and agentflow-autorun is the loop — the prompt a /loop firing hands back stays closed too.
+FLOW_COMMAND = re.compile(r"<command-name>/agentflow:[\w-]+</command-name>")
+FLOW_PROMPT = re.compile(r"\A\s*/agentflow:[\w-]+")
+LOOPED = re.compile(r"<command-name>/loop</command-name>\s*<command-args>[^<]*?(/agentflow:[^<]*)")
 ANY_COMMAND = re.compile(r"<command-name>/[^<]+</command-name>")
 # Turn text Claude Code writes itself, in transcripts from before `origin` was recorded.
 NOT_A_TURN = ("<task-notification>", "<local-command-stdout>", "<local-command-stderr>", "<local-command-caveat>", "[Request interrupted")
@@ -1358,7 +1362,7 @@ def flow_open(transcript):
     """True while the person's turns are inside an /agentflow:* command: from the command, through the plain prompts that
     follow it ("tiếp tục", "đã kết nối lại mạng"), until another command (/goal included) or /clear. False before any
     command, None when the transcript cannot be read. A message typed while Claude works is an attachment, not a turn."""
-    is_open = False
+    is_open, looped = False, set()
     try:
         with open(transcript, encoding="utf-8", errors="replace") as fh:
             for line in fh:
@@ -1370,8 +1374,14 @@ def flow_open(transcript):
                     continue
                 if text is None:
                     continue
-                if FLOW_COMMAND.search(text):
+                loop = LOOPED.search(text)
+                if loop:
+                    is_open = False
+                    looped.add(loop.group(1).strip())
+                elif FLOW_COMMAND.search(text):
                     is_open = True
+                elif FLOW_PROMPT.search(text):
+                    is_open = text.strip() not in looped
                 elif ANY_COMMAND.search(text):
                     is_open = False
     except OSError:
@@ -1386,8 +1396,9 @@ def flow_allowed(session):
     return flow_open(session.transcript) is not False  # cannot tell: let it through rather than stop a run
 
 
-NOT_IN_COMMAND = ("chỉ chạy trong lệnh `/agentflow:*` người gõ (`/agentflow:do #n`, `/agentflow:run`, `/agentflow:audit-improve`…) — "
-                  "`/goal` hay prompt ngoài lệnh không chạy AgentFlow. Tự làm việc được giao, hoặc báo người lệnh phù hợp.")
+NOT_IN_COMMAND = ("chỉ chạy trong lệnh `/agentflow:*` người gõ (`/agentflow:do #n`, `/agentflow:audit-improve`…) hay session của "
+                  "`agentflow-autorun` — `/goal`, `/loop` hay prompt ngoài lệnh không chạy AgentFlow (chạy liên tục: "
+                  "`! agentflow-autorun schedule install`). Tự làm việc được giao, hoặc báo người lệnh phù hợp.")
 
 
 def check_spawn(ti, session):

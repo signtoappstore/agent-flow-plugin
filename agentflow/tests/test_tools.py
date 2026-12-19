@@ -1944,12 +1944,13 @@ class ResultCheck(unittest.TestCase):
         return res.stdout.strip()
 
     def test_valid(self):
-        for message in ("Xong.\n\nRESULT: in_review · ok\nPR: #5 @abc\nNOTE: x", "RESULT: ready · needs_info", "RESULT: in_qc · waiting_human", "RESULT: in_progress · verify", "RESULT: in_qc · blocked", "RESULT: in_progress · escalated", "RESULT: in_review · abort"):
+        for message in ("Xong.\n\nRESULT: in_review · ok\nPR: #5 @abc\nNOTE: x", "RESULT: ready · needs_info", "RESULT: in_qc · waiting_human", "RESULT: in_review · deploying", "RESULT: in_qc · blocked", "RESULT: in_progress · escalated", "RESULT: in_review · abort"):
             with self.subTest(message):
                 self.assertEqual(self.check(message), "")
 
     def test_invalid_is_sent_back(self):
-        for message in ("Tôi đã xong.", "", "RESULT: in_review", "RESULT: in_review · done", "RESULT: nowhere · ok", "result: ready · ok"):
+        for message in ("Tôi đã xong.", "", "RESULT: in_review", "RESULT: in_review · done", "RESULT: nowhere · ok", "result: ready · ok",
+                        "RESULT: in_progress · verify"):  # 3.26: the SA ✅ code of pre-3.24 tickets is gone
             with self.subTest(message):
                 self.assertEqual(json.loads(self.check(message))["decision"], "block")
 

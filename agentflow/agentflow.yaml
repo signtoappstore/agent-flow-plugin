@@ -12,8 +12,8 @@ board:
   status:
     backlog: "Backlog"               # PO — agent chỉ tạo issue vào đây
     ready: "Ready"                   # PO đã kéo vào — SA thiết kế (giải pháp, rủi ro, test case), rồi DEV nhặt
-    in_progress: "In Progress"       # DEV code + flow automation, deploy staging, chạy flow, tự sửa / sửa theo review
-    in_review: "In Review"           # flow đã pass trên staging — SA review
+    in_progress: "In Progress"       # DEV code + flow automation theo hợp đồng của SA, tự đối chiếu, deploy staging
+    in_review: "In Review"           # flow chạy trên staging — DEV tự sửa, xanh thì tự chốt (không có SA review code)
     in_qc: "In QC"                   # chờ QC người test mục QC tay của PR
     ready_to_merge: "Ready to Merge" # người approve + merge
     done: "Done"
@@ -35,7 +35,7 @@ labels:
   agent: "agentflow"                     # ticket do agent sở hữu (SA gắn khi thiết kế xong)
   blocked: "blocked"                     # chờ người gỡ — loop bỏ qua
   needs_info: "needs-info"               # thiếu thông tin — loop bỏ qua
-  changes_requested: "changes-requested" # SA review trả về — DEV sửa
+  changes_requested: "changes-requested" # SA gỡ khi DEV kẹt, hay người yêu cầu sửa — DEV sửa
   qc_failed: "qc-failed"                 # QC người trả về — DEV sửa
   qc_manual: "qc-manual"                 # chờ QC người test tay theo checklist
   # Nền tảng ticket chạm — một issue gắn được nhiều label. Key = tên nền tảng mà surfaces.<key>.platform trỏ tới.
@@ -134,11 +134,8 @@ people:
 
 # ── LOOP ─────────────────────────────────────────────────────────────────────
 run:
-  parallel: 2                  # số ticket xử lý song song (git worktree)
-  max_tasks: 5                 # số ticket đưa tới cổng người mỗi lượt /agentflow:run
-  max_review_rounds: 3         # số ❌ review liên tiếp; lần kế tiếp → escalate
   max_qc_rounds: 2             # số lần QC người fail cho đến khi pass; lần kế tiếp → escalate
-  max_test_rounds: 3           # số vòng DEV tự sửa khi flow fail trên staging trong một lượt; hết vòng → lỗi block lên issue
+  max_test_rounds: 3           # số vòng DEV tự sửa khi flow fail trên staging; hết vòng → SA gỡ, DEV thêm một vòng, vẫn fail → lỗi block
   max_regression: 6            # số flow có sẵn tối đa SA chọn chạy lại mỗi ticket (ngoài flow của ticket); phần dư → Đề xuất kiểm chứng thêm
   context_budget: 180000       # token context một lượt DEV; vượt ⇒ hook nhắc DEV checkpoint ở ranh giới bước gần nhất, lượt sau context mới (0 = tắt)
   # Model + effort của SA/DEV/Audit do plugin quyết (frontmatter agent + luật rủi ro), không khai ở đây: nâng plugin là mọi repo đồng bộ

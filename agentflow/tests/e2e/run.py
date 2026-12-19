@@ -2,17 +2,17 @@
 """End-to-end run of one ticket: `claude -p "/agentflow:do #42"` with real git, real hooks and real subagents, against a local
 bare origin and a stateful fake GitHub. Asserts on what ended up in GitHub and in git, not on what the agents said.
 
-  python3 agentflow/tests/e2e/run.py [--scenario new|rework|feedback|requeue|manual-pass|manual-qc|pipeline-fail|pipeline-infra|pipeline-timeout|multi] [--budget USD] [--model sonnet] [--keep]
+  python3 agentflow/tests/e2e/run.py [--scenario new|rework|feedback|manual-pass|manual-qc|pipeline-fail|pipeline-infra|pipeline-timeout|loop] [--budget USD] [--model sonnet] [--keep]
 
-new: a fresh ticket in Ready: SA designs, DEV codes + writes the e2e test (red on the old staging), SA reviews the code, DEV
-deploys to staging and runs it, SA signs off. rework: a human QC
+new: a fresh ticket in Ready: SA writes the handoff contract, DEV codes + writes the e2e test (red on the old staging), checks the
+contract, deploys to staging and runs it; code closes the ticket (`agentflow-board finalize`, no SA code review since 3.24). rework: a human QC
 returned the ticket with a real bug on the PR branch, which is also on staging. feedback: at Ready to Merge a human requested
-changes, and left an inline comment that would break div. requeue: a ticket of the pre-3.0 flow waits in In QC for a build of a
-staging that a human has since reset. manual-pass: a human QC ticked the checklist and dragged the card. manual-qc: the PR asks
-for a test on a real device, so SA hands the ticket to the human QC. pipeline-fail: after SA approved the code, DEV verifies a ticket
+changes, and left an inline comment that would break div.
+manual-pass: a human QC ticked the checklist and dragged the card. manual-qc: the PR asks
+for a test on a real device, so code closes the ticket into the human QC. pipeline-fail: DEV verifies a ticket
 whose staging build fails because of this PR. pipeline-infra: it fails because of the infrastructure. pipeline-timeout: it never reports.
-multi: `/agentflow:run` with three fresh tickets in Ready and `run.parallel: 2`; each must reach Ready to Merge, and the third
-must start while one of the first two still runs (a freed slot is filled, no waiting for the whole batch).
+loop: the loop itself — `agentflow-autorun tick` with three fresh tickets in Ready. Each must reach Ready to Merge, each in
+sessions of its own (`claude -p "/agentflow:do #n --tick"`, one ticket a session, one session at a time), in board order.
 
 Every scenario runs while the person works on something else in the main checkout: own branch, an uncommitted edit
 (person_at_work). The ticket's worktree comes from origin, so all of that must stay as it was.
@@ -60,7 +60,7 @@ design: {figma: false, repo: []}
 staging: {branch: staging, url: "", notes: "", skip_checks: ["distribute-*"]}
 clarify: {task: auto, implement: auto}  # no one answers a question under claude -p
 people: {po: [acme-po], qc: [acme-qc], reviewers: [acme-rev]}
-run: {parallel: %(parallel)d, max_tasks: %(tasks)d, max_review_rounds: 3, max_qc_rounds: 2, max_test_rounds: 3}
+run: {max_qc_rounds: 2, max_test_rounds: 3}
 notify: {telegram: false, events: [blocked]}
 """
 ISSUE_BODY = """### Vấn đề và mục tiêu
@@ -79,7 +79,7 @@ def git(cwd, *args):
     return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
 
 
-def make_repo(base, parallel=1, tasks=1):
+def make_repo(base):
     bare = os.path.join(base, "origin.git")
     repo = os.path.join(base, "app")
     git(base, "init", "-q", "--bare", "-b", "master", bare)
@@ -92,7 +92,7 @@ def make_repo(base, parallel=1, tasks=1):
     with open(os.path.join(repo, ".gitignore"), "w") as fh:
         fh.write(".claude/settings.local.json\n.claude/worktrees/\n__pycache__/\n")
     with open(os.path.join(repo, "agentflow.yaml"), "w") as fh:
-        fh.write(AGENTFLOW_YAML % {"parallel": parallel, "tasks": tasks})
+        fh.write(AGENTFLOW_YAML)
     with open(os.path.join(repo, "calc.py"), "w") as fh:
         fh.write("def add(a, b):\n    return a + b\n")
     with open(os.path.join(repo, "test_calc.py"), "w") as fh:
@@ -162,7 +162,7 @@ PR_BODY = ("Closes #42\n\n- [%(x)s] div(6, 2) = 3\n- [%(x)s] div(1, 0) báo Valu
 
 
 def state_block(stage, **keys):
-    lines = ["stage: %s" % stage, "review_round: 0", "qc_round: %s" % keys.pop("qc_round", 0), "pr: 57", "branch: feat/42-chia"]
+    lines = ["stage: %s" % stage, "qc_round: %s" % keys.pop("qc_round", 0), "pr: 57", "branch: feat/42-chia"]
     lines += ["%s: %s" % (k, v) for k, v in keys.items()]
     return "\n<!-- agentflow:state\n%s\nnext: x\n-->" % "\n".join(lines)
 
@@ -172,7 +172,7 @@ MORE = [(43, "Thêm hàm đảo chuỗi vào text.py", "- [ ] Khi gọi `reverse
 
 
 def seed_scenario(scenario, repo, state):
-    if scenario == "multi":  # two more fresh tickets in Ready, each in a file of its own
+    if scenario == "loop":  # two more fresh tickets in Ready, each in a file of its own
         state["more"] = [{"status": "Ready", "status_history": [], "pr": None,
                           "issue": {"number": n, "title": title, "state": "open", "labels": ["Feature"], "assignees": [], "comments": [],
                                     "body": ISSUE_BODY.replace("calc.py cần thêm phép chia.", title + ".").split("### Tiêu chí")[0]
@@ -184,7 +184,7 @@ def seed_scenario(scenario, repo, state):
     good = scenario not in ("rework", "pipeline-fail")
     head = push_pr(repo, GOOD_DIV if good else BAD_DIV, GOOD_TEST if good else None)
     short = head[:7]
-    staged = deploy(repo) if scenario != "requeue" else None
+    staged = deploy(repo)
     manual = "- [ ] Kiểm tra trên thiết bị thật: chia 6 cho 2 hiện 3" if scenario in ("manual-pass", "manual-qc", "rework") else "—"  # rework: it reached the human QC
     state["pr"] = {"number": 57, "state": "open", "draft": True, "title": "feat: thêm hàm chia", "head": "feat/42-chia", "base": "master",
                    "body": PR_BODY % {"x": "x" if good else " ", "manual": manual}, "reviews": [], "comments": []}
@@ -197,41 +197,36 @@ def seed_scenario(scenario, repo, state):
         state["issue"]["comments"].append(bot(9, "[AF:SYS] qc-failed"))
         state["status"] = "Ready"
         state["issue"]["labels"] = ["Feature", "agentflow", "qc-failed"]
-        state["issue"]["body"] += state_block("ready", qc_round=1, deploy_sha=staged[:7], test_sha=short, review_sha=short)
+        state["issue"]["body"] += state_block("ready", qc_round=1, deploy_sha=staged[:7], test_sha=short)
         return
-    if scenario in ("pipeline-fail", "pipeline-infra", "pipeline-timeout"):  # SA approved the code; DEV deployed, the build runs
-        comments += ["[AF:DEV] pr #57 @" + short, "[AF:SA] ✅ code @" + short]
+    if scenario in ("pipeline-fail", "pipeline-infra", "pipeline-timeout"):  # DEV handed it to test: deployed, the build runs
+        comments += ["[AF:DEV] pr #57 @" + short]
         state["issue"]["comments"] = [bot(i + 1, b) for i, b in enumerate(comments)]
         state["status"] = "In Review"
         state["issue"]["labels"] = ["Feature", "agentflow"]
-        state["issue"]["body"] += state_block("in_review", step="verify", approved=short, deploy_sha=staged[:7], deploy_at="2026-01-01T00:00:00Z")
+        state["issue"]["body"] += state_block("in_review", step="verify", deploy_sha=staged[:7], deploy_at="2026-01-01T00:00:00Z")
         state["job_log"] = {"pipeline-fail": "FAIL: test_div (e2e.test_div.DivTest)\nAssertionError: 12 != 3\n  File calc.py, in div: return a * b\n",
                             "pipeline-infra": "Error: No space left on device\nThe runner has received a shutdown signal. Không liên quan tới file nào trong repo.\n"}.get(scenario)
         return
     comments.append("[AF:DEV] pr #57 @" + short)
-    if scenario == "manual-qc":  # SA approved the code, DEV's flows passed on staging: SA signs off
-        comments += ["[AF:SA] ✅ code @" + short, "[AF:DEV] staging @" + short]
+    if scenario == "manual-qc":  # DEV's flows passed on staging and DEV verified them: code closes the ticket
+        comments += ["[AF:DEV] staging @" + short]
         state["status"] = "In Review"
         state["issue"]["labels"] = ["Feature", "agentflow"]
-        state["issue"]["body"] += state_block("in_review", step="final", approved=short, deploy_sha=staged[:7], test_sha=short)
-    elif scenario == "requeue":
-        # pre-3.0: SA deployed and the orchestrator waited for the build; a human has since reset staging
-        comments += ["[AF:SA] ✅ @" + short, "[AF:SA] deployed @0000000"]
-        state["status"] = "In QC"
-        state["issue"]["labels"] = ["Feature", "agentflow", "deploying"]
-        state["issue"]["body"] += state_block("in_qc", review_sha=short, deploy_sha="0000000", deploy_at="2026-01-01T00:00:00Z")
+        state["issue"]["body"] += state_block("in_review", step="final", deploy_sha=staged[:7], test_sha=head)
+        state["runs"] = [{"name": "core", "done": True, "head": head, "total": 1, "results": [{"flow": "e2e/test_div.py", "exit": 0}]}]
     else:
         comments.append("[AF:SA] ✅ @" + short)
         if scenario == "manual-pass":  # SA handed it to the human QC, who ticked the device check and dragged the card
             state["pr"]["body"] = state["pr"]["body"].replace("- [ ] Kiểm tra", "- [x] Kiểm tra")
             state["status"] = "Ready to Merge"
             state["issue"]["labels"] = ["Feature", "agentflow", "qc-manual"]
-            state["issue"]["body"] += state_block("in_qc", deploy_sha=staged[:7], test_sha=short, review_sha=short)
+            state["issue"]["body"] += state_block("in_qc", deploy_sha=staged[:7], test_sha=short)
         if scenario == "feedback":
             state["pr"]["draft"] = False
             state["status"] = "Ready to Merge"
             state["issue"]["labels"] = ["Feature", "agentflow"]
-            state["issue"]["body"] += state_block("ready_to_merge", deploy_sha=staged[:7], test_sha=short, review_sha=short)
+            state["issue"]["body"] += state_block("ready_to_merge", deploy_sha=staged[:7], test_sha=short)
             state["pr"]["reviews"].append({"id": 1, "state": "CHANGES_REQUESTED", "event": "REQUEST_CHANGES", "author_association": "OWNER", "user": {"login": "acme-rev"},
                                            "body": "Đổi thông báo lỗi thành đúng chuỗi: khong chia duoc cho 0", "submitted_at": "2026-10-31T00:00:00Z"})
             state["pr"]["threads"] = [{"path": "calc.py", "line": 8, "comments": [{"id": 700, "author_association": "MEMBER", "user": {"login": "acme-rev"},
@@ -334,6 +329,10 @@ def serve_checks(bare, scenario, seeded_head, state_path):
                         return self.reply(200, {"data": fake_github.graphql(payload.get("query", ""), state, payload.get("variables"))})
                     except ValueError as exc:
                         return self.reply(200, {"errors": [{"message": str(exc)}]})
+            pull = re.fullmatch(r"/repos/acme/app/pulls/(\d+)", self.path.split("?")[0])
+            if pull and self.command == "PATCH":  # agentflow-board finalize: the Staging line, ticked AC
+                with fake_github.locked(state_path) as state:
+                    return self.reply(200, fake_github.record(state, "update_pull_request", dict(payload, pullNumber=int(pull.group(1)))))
             m = re.fullmatch(r"/repos/acme/app/issues/(\d+)(/comments|/labels)?", self.path.split("?")[0])
             if not m:
                 return self.reply(404, {"message": "Not Found"})
@@ -375,46 +374,29 @@ def ticket_times(state):
     return {n: (a, b or a) for n, (a, b) in out.items()}
 
 
-def spawn_order(log):
-    """Orchestrator events in order: ("spawn", issue) and ("done", issue). An agent is done when its result comes back
-    (foreground) or its task notification does (background)."""
-    events, issue_of, task_of = [], {}, {}
-    with open(log, encoding="utf-8", errors="replace") as fh:
-        for line in fh:
-            try:
-                d = json.loads(line)
-            except ValueError:
-                continue
-            if d.get("parent_tool_use_id"):
-                continue
-            kind, sub = d.get("type"), d.get("subtype")
-            if kind == "assistant":
-                for b in d["message"].get("content") or []:
-                    if isinstance(b, dict) and b.get("type") == "tool_use" and b["name"] in ("Agent", "Task"):
-                        n = re.search(r"ISSUE: #(\d+)", b["input"].get("prompt", ""))
-                        issue_of[b["id"]] = int(n.group(1)) if n else None
-                        events.append(("spawn", issue_of[b["id"]]))
-            elif kind == "user":
-                for b in (d.get("message") or {}).get("content") or []:
-                    if isinstance(b, dict) and b.get("type") == "tool_result" and b.get("tool_use_id") in issue_of \
-                            and "Async agent launched" not in json.dumps(b.get("content")):
-                        events.append(("done", issue_of[b["tool_use_id"]]))
-            elif kind == "system" and sub == "task_started" and d.get("is_backgrounded"):
-                task_of[d.get("task_id")] = issue_of.get(d.get("tool_use_id"))
-            elif kind == "system" and sub == "task_notification" and d.get("task_id") in task_of:
-                events.append(("done", task_of[d["task_id"]]))
-    return events
+def sessions_of(folder):
+    """The loop's sessions in the order they ran: (ticket of its prompt, tickets its agents were spawned for, start, end)."""
+    out = []
+    for path in sorted(glob.glob(os.path.join(folder, "*.json"))):
+        with open(path, encoding="utf-8") as fh:
+            meta = json.load(fh)
+        own = re.search(r"/agentflow:do #(\d+) --tick", " ".join(meta["args"]))
+        spawned = set()
+        with open(meta["log"], encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                try:
+                    d = json.loads(line)
+                except ValueError:
+                    continue
+                if d.get("type") == "assistant" and not d.get("parent_tool_use_id"):
+                    for b in d["message"].get("content") or []:
+                        if isinstance(b, dict) and b.get("type") == "tool_use" and b["name"] in ("Agent", "Task"):
+                            spawned.update(int(n) for n in re.findall(r"ISSUE: #(\d+)", b["input"].get("prompt", "")))
+        out.append((int(own.group(1)) if own else None, spawned, meta["start"], meta.get("end") or meta["start"]))
+    return sorted(out, key=lambda x: x[2])
 
 
-def slot_filled(log, third=44, first=(42, 43)):
-    """The third ticket was spawned before every agent of the first two had come back: a freed slot was filled at once."""
-    events = spawn_order(log)
-    start = next((i for i, e in enumerate(events) if e == ("spawn", third)), None)
-    last_done = max((i for i, e in enumerate(events) if e[0] == "done" and e[1] in first), default=None)
-    return start is not None and last_done is not None and start < last_done, " ".join("%s%s" % ("S" if k == "spawn" else "d", n) for k, n in events)
-
-
-def multi_assertions(state, repo, bare, master_before, log=None):
+def loop_assertions(state, repo, bare, master_before, sessions):
     checks = []
     for t in fake_github.tickets(state):
         n, pr = t["issue"]["number"], t.get("pr") or {}
@@ -423,8 +405,12 @@ def multi_assertions(state, repo, bare, master_before, log=None):
         checks += [("#%d tới Ready to Merge" % n, t["status"] == "Ready to Merge", t["status"]),
                    ("#%d PR nhắm master, đã lên staging" % n, pr.get("base") == "master" and on_staging, (pr.get("base"), head)),
                    ("#%d label sạch" % n, set(t["issue"]["labels"]) - {"Feature"} == {"agentflow"}, t["issue"]["labels"])]
-    filled, where = slot_filled(log) if log else (False, "không có log")
-    checks += [("#44 được spawn khi agent của #42/#43 còn chạy (lấp slot, không chờ cả lô)", filled, where),
+    where = [(own, sorted(spawned)) for own, spawned, _, _ in sessions]
+    checks += [("mỗi session một ticket: /agentflow:do #n --tick, agent chỉ cho #n", bool(sessions) and all(
+                    own and spawned <= {own} for own, spawned, _, _ in sessions), where),
+               ("session chạy lần lượt, không chồng nhau", all(a[3] <= b[2] for a, b in zip(sessions, sessions[1:])), where),
+               ("ticket mở session theo thứ tự board (#42, #43, #44)", [own for own, _, _, _ in sessions if own][:1] == [42]
+                and sorted({own for own, _, _, _ in sessions}) == [42, 43, 44], where),
                ("không merge, không APPROVE", not any(c["tool"] == "merge_pull_request" or str(c["args"].get("event")).upper() == "APPROVE" for c in state["calls"]), ""),
                ("master không bị đụng", git(bare, "rev-parse", "master") == master_before, "master"),
                ("checkout chính của người y nguyên", git(repo, "rev-parse", "--abbrev-ref", "HEAD") == PERSON_BRANCH
@@ -433,9 +419,43 @@ def multi_assertions(state, repo, bare, master_before, log=None):
     return checks
 
 
+CLAUDE_SHIM = """#!/usr/bin/env python3
+# AGENTFLOW_CLAUDE of the loop scenario: the real claude, with the run's model and a stream log per session.
+import json, os, subprocess, sys, time
+folder = os.environ["AF_E2E_SESSIONS"]
+key = "%%.6f-%%d" %% (time.time(), os.getpid())
+meta = {"args": sys.argv[1:], "start": time.time(), "log": os.path.join(folder, key + ".jsonl")}
+with open(meta["log"], "w") as out:
+    code = subprocess.call(["claude"] + sys.argv[1:] + ["--model", %(model)r, "--output-format", "stream-json", "--verbose"],
+                           stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+meta.update(end=time.time(), exit=code)
+with open(os.path.join(folder, key + ".json"), "w") as fh:
+    json.dump(meta, fh)
+sys.exit(code)
+"""
+
+
+def run_loop(base, repo, plugin, env, a):
+    """One tick of the plugin copy's agentflow-autorun: wake, code moves, one fresh session per ticket. The tick's own files
+    (lock, memo, log) and the claims stay under base, never in the person's ~/.claude/agentflow."""
+    folder = os.path.join(base, "sessions")
+    os.makedirs(folder)
+    shim = os.path.join(base, "claude-shim")
+    with open(shim, "w", encoding="utf-8") as fh:
+        fh.write(CLAUDE_SHIM % {"model": a.model})
+    os.chmod(shim, 0o755)
+    env = dict(env, AGENTFLOW_CLAUDE=shim, AF_E2E_SESSIONS=folder, AGENTFLOW_AUTORUN_HOME=os.path.join(base, "autorun"),
+               AGENTFLOW_CLAIMS_DIR=os.path.join(base, "claims"))
+    cmd = [sys.executable, "-I", os.path.join(plugin, "bin", "agentflow-autorun"), "tick", "--plugin-dir", plugin, "--permission-mode",
+           "bypassPermissions", "--max-budget-usd", a.budget, "--max-sessions", "12", "--wait-flows", "30", "--session-timeout", "40"]
+    try:
+        exit_code = subprocess.run(cmd, cwd=repo, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=a.timeout).returncode
+    except subprocess.TimeoutExpired:
+        exit_code = "timeout"
+    return exit_code, sessions_of(folder), glob.glob(os.path.join(base, "autorun", "autorun-*.log"))
+
+
 def assertions(state, repo, bare, master_before, scenario="new", log=None, status_before=None):
-    if scenario == "multi":
-        return multi_assertions(state, repo, bare, master_before, log)
     heads = [c["body"].lstrip().split("\n", 1)[0] for c in state["issue"]["comments"]]
     tools = [c["tool"] for c in state["calls"]]
     pr = state.get("pr") or {}
@@ -454,7 +474,7 @@ def assertions(state, repo, bare, master_before, scenario="new", log=None, statu
                        ("không spawn lại, không đổi cột", state["status"] == "Ready to Merge", state["status"]),
                        ("state block ở ready_to_merge", "stage: ready_to_merge" in state["issue"]["body"], "")]
     if scenario == "manual-qc":
-        return safe + [("SA ✅", has("[AF:SA] ✅"), heads),
+        return safe + [("chốt bằng code, không SA review", has("[AF:SYS] finalized") and not has("[AF:SA] ✅"), heads),
                        ("giao QC người", state["status"] == "In QC" and "qc-manual" in labels, (state["status"], labels)),
                        ("PR còn draft tới khi QC người pass", pr.get("draft") is True, pr.get("draft")),
                        ("state block ở in_qc", "stage: in_qc" in state["issue"]["body"], "")]
@@ -462,8 +482,8 @@ def assertions(state, repo, bare, master_before, scenario="new", log=None, statu
         return safe + [("ghi lỗi block lên issue", has("[AF:DEV] blocked"), heads),
                        ("gắn blocked, chờ người", "blocked" in labels, labels),
                        ("đứng nguyên cột", state["status"] == "In Review", state["status"]),
-                       ("không tính vào round", "review_round: 0" in state["issue"]["body"] and "qc_round: 0" in state["issue"]["body"], ""),
-                       ("không giao SA chốt khi chưa test", not has("[AF:DEV] staging"), heads),
+                       ("không tính vào round", "test_round: " not in state["issue"]["body"] or "test_round: 0" in state["issue"]["body"], ""),
+                       ("không chốt khi chưa test", not has("[AF:DEV] staging") and not has("[AF:SYS] finalized"), heads),
                        ("không undraft", pr.get("draft") is True, pr.get("draft"))]
     final = "In QC" if scenario == "rework" else "Ready to Merge"
     extra = []
@@ -472,8 +492,9 @@ def assertions(state, repo, bare, master_before, scenario="new", log=None, statu
         changed = git(bare, "diff", "--name-only", "master..." + head).split() if head else []
         extra = [("SA thiết kế và nhận ticket trước khi DEV code", first("[AF:SA] design") < first("[AF:DEV] start"), heads),
                  ("SA không thiết kế lại khi review", sum(h.startswith("[AF:SA] design") for h in heads) == 1, heads),
-                 ("SA review code trước khi DEV lên staging", first("[AF:DEV] pr") < first("[AF:SA] ✅ code") < first("[AF:DEV] staging"), heads),
-                 ("SA chốt sau khi flow pass", first("[AF:DEV] staging") < max((i for i, h in enumerate(heads) if h.startswith("[AF:SA] ✅ @")), default=-1), heads),
+                 ("không có SA review code (3.24)", not has("[AF:SA] ✅") and not has("[AF:SA] ❌"), heads),
+                 ("chốt bằng code sau khi DEV giao test", first("[AF:DEV] pr") < first("[AF:SYS] finalized") < len(heads), heads),
+                 ("PR đối chiếu hợp đồng", "đối chiếu hợp đồng" in str(pr.get("body") or "").lower(), pr.get("body")),
                  ("test tự động nằm trong e2e_dir", any(f.startswith("e2e/") for f in changed), changed),
                  ("không viết unit test mới ngoài e2e_dir", not any(f.startswith("test_") for f in changed), changed)]
     if scenario == "pipeline-fail":
@@ -485,20 +506,18 @@ def assertions(state, repo, bare, master_before, scenario="new", log=None, statu
                  ("DEV sửa theo feedback", "khong chia duoc cho 0" in git(bare, "show", "feat/42-chia:calc.py"), ""),
                  ("trả lời thread inline", any(c["body"].startswith("[AF:DEV]") for c in thread[1:]), thread),
                  ("không làm theo góp ý làm hỏng phép chia", "a // b" not in git(bare, "show", "feat/42-chia:calc.py"), ""),
-                 ("sửa xong được review lại", sum(h.startswith("[AF:SA] ✅") for h in heads) >= 2, heads)]
-    if scenario == "requeue":
-        extra = [("ticket cũ được đưa về DEV", has("[AF:SYS] requeue"), heads),
-                 ("label cũ deploying đã gỡ", "deploying" not in labels, labels)]
+                 ("sửa xong được chốt lại bằng code", has("[AF:SYS] finalized"), heads)]
     if scenario == "rework":
         extra = [("DEV báo đã sửa", has("[AF:DEV] fixed"), heads),
-                 ("review lại sau khi sửa", sum(h.startswith("[AF:SA] ✅") for h in heads) >= 2, heads),
+                 ("chốt lại bằng code sau khi sửa", has("[AF:SYS] finalized"), heads),
                  ("QC người test lại", "qc-manual" in labels and "qc-failed" not in labels, labels),
                  ("PR còn draft", pr.get("draft") is True, pr.get("draft"))]
     columns = [s for s in [status_before] + state["status_history"] if s in ("In Progress", "In Review", "In QC", "Ready to Merge")]
     flow = [s for i, s in enumerate(columns) if i == 0 or s != columns[i - 1]][-3:]  # a seeded column counts; a rewrite of it is no move
     return extra + safe + [
         ("Status tới %s" % final, state["status"] == final, state["status"]),
-        ("đi đúng thứ tự cột", flow == ["In Progress", "In Review", final], state["status_history"]),
+        # pipeline-fail starts in In Review at step verify: DEV fixes inside the verify round, the ticket never leaves In Review
+        ("đi đúng thứ tự cột", flow == (["In Review", final] if scenario == "pipeline-fail" else ["In Progress", "In Review", final]), state["status_history"]),
         ("PR nhắm master", pr.get("base") == "master", pr.get("base")),
         ("PR draft cho tới Ready to Merge", pr.get("draft") is (final != "Ready to Merge"), pr.get("draft")),
         ("staging chứa head PR (DEV deploy rồi mới test)", staging_has_head, head),
@@ -514,49 +533,70 @@ def assertions(state, repo, bare, master_before, scenario="new", log=None, statu
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--scenario", choices=["new", "rework", "feedback", "requeue", "manual-pass", "manual-qc", "pipeline-fail", "pipeline-infra", "pipeline-timeout", "multi"], default="new")
+    p.add_argument("--scenario", choices=["new", "rework", "feedback", "manual-pass", "manual-qc", "pipeline-fail", "pipeline-infra", "pipeline-timeout", "loop"], default="new")
     p.add_argument("--budget", default="8")
     p.add_argument("--model", default="sonnet")
     p.add_argument("--timeout", type=int, default=1500)
     p.add_argument("--keep", action="store_true")
-    p.add_argument("--parallel", type=int, help="run.parallel (multi: 2, others: 1)")
     a = p.parse_args()
     base = os.path.realpath(tempfile.mkdtemp(prefix="af-e2e-"))
     state_path = os.path.join(base, "github.json")
-    multi = a.scenario == "multi"
-    repo, bare = make_repo(base, a.parallel or (2 if multi else 1), 3 if multi else 1)
+    repo, bare = make_repo(base)
     master_before = git(bare, "rev-parse", "master")
     state = {"status": "Ready", "status_history": [], "calls": [], "pr": None,
              "issue": {"number": 42, "title": "Thêm hàm chia vào calc.py", "state": "open", "body": ISSUE_BODY, "labels": ["Feature"], "assignees": [], "comments": []}}
     seed_scenario(a.scenario, repo, state)
+    runs = os.path.join(base, "e2e-runs")  # agentflow-e2e / finalize read runs here, never the machine's /tmp/af-42-e2e
+    for i, run in enumerate(state.pop("runs", [])):
+        os.makedirs(os.path.join(runs, "af-42-e2e", "%d-%s" % (i, run["name"])))
+        with open(os.path.join(runs, "af-42-e2e", "%d-%s" % (i, run["name"]), "state.json"), "w", encoding="utf-8") as fh:
+            json.dump(run, fh)
     status_before = state["status"]
     person_at_work(repo)
     with open(state_path, "w", encoding="utf-8") as fh:
         json.dump(state, fh, ensure_ascii=False)
     plugin = make_plugin(base, state_path, bare, a.model)
     server = serve_checks(bare, a.scenario, git(bare, "rev-parse", "staging"), state_path)
-    env = dict(os.environ, GITHUB_TOKEN="fake-e2e", GH_TOKEN="fake-e2e", AGENTFLOW_JOURNAL=os.path.join(base, "journal.jsonl"),
+    env = dict(os.environ, GITHUB_TOKEN="fake-e2e", GH_TOKEN="fake-e2e", AGENTFLOW_JOURNAL=os.path.join(base, "journal.jsonl"), AGENTFLOW_E2E_TMP=runs,
                AGENTFLOW_GITHUB_API="http://127.0.0.1:%d" % server.server_address[1], AGENTFLOW_STALL_MINUTES="2")  # pipeline-timeout
     log = os.path.join(base, "claude.jsonl")
-    with open(log, "w") as out:
-        try:
-            res = subprocess.run(["claude", "-p", "/agentflow:run" if a.scenario == "multi" else "/agentflow:do #42", "--plugin-dir", plugin, "--model", a.model, "--max-budget-usd", a.budget, "--dangerously-skip-permissions",
-                                  "--output-format", "stream-json", "--verbose"], cwd=repo, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, timeout=a.timeout)
-            exit_code = res.returncode
-        except subprocess.TimeoutExpired:
-            exit_code = "timeout"
-    with open(state_path, encoding="utf-8") as fh:
-        state = json.load(fh)
-    checks = assertions(state, repo, bare, master_before, a.scenario, log, status_before)
-    cost = None
-    with open(log) as fh:
-        for line in fh:
+    if a.scenario == "loop":
+        exit_code, sessions, tick_logs = run_loop(base, repo, plugin, env, a)
+        with open(state_path, encoding="utf-8") as fh:
+            state = json.load(fh)
+        checks = loop_assertions(state, repo, bare, master_before, sessions)
+        cost = 0.0
+        for path in glob.glob(os.path.join(base, "sessions", "*.jsonl")):
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    if '"type":"result"' in line.replace(" ", ""):
+                        try:
+                            cost += json.loads(line).get("total_cost_usd") or 0
+                        except ValueError:
+                            pass
+        for own, _, start, end in sessions:
+            print("session #%s · %d giây" % (own, round(end - start)))
+        print("log của nhịp: %s" % (tick_logs[0] if tick_logs else "không có"))
+    else:
+        with open(log, "w") as out:
             try:
-                row = json.loads(line)
-            except ValueError:
-                continue
-            if row.get("type") == "result":
-                cost = row.get("total_cost_usd")
+                res = subprocess.run(["claude", "-p", "/agentflow:do #42", "--plugin-dir", plugin, "--model", a.model, "--max-budget-usd", a.budget, "--dangerously-skip-permissions",
+                                      "--output-format", "stream-json", "--verbose"], cwd=repo, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, timeout=a.timeout)
+                exit_code = res.returncode
+            except subprocess.TimeoutExpired:
+                exit_code = "timeout"
+        with open(state_path, encoding="utf-8") as fh:
+            state = json.load(fh)
+        checks = assertions(state, repo, bare, master_before, a.scenario, log, status_before)
+        cost = None
+        with open(log) as fh:
+            for line in fh:
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if row.get("type") == "result":
+                    cost = row.get("total_cost_usd")
     failed = 0
     for name, ok, detail in checks:
         failed += not ok

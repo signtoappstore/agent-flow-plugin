@@ -81,7 +81,7 @@ Chi tiết + lệnh: `${CLAUDE_PLUGIN_ROOT}/skills/init/references/board-setup.m
 - **people**: `po`, `qc`, `reviewers` (GitHub login) — gợi ý từ assignee/collaborator. Mention chính token owner không tạo notification.
 - **Telegram**: dùng không? Có → `notify.telegram: true`; kiểm `agentflow-settings has TELEGRAM_BOT_TOKEN && agentflow-settings has TELEGRAM_CHAT_ID`; thiếu → người ghi bằng `set-secret` (có hiệu lực ngay), chưa có thì giữ `notify.telegram: false`.
 - **staging**: `url` (API/web), `notes` (path secret folder của project chứa app id, tài khoản test, vd `secret/staging/` — gitignored, không nằm trong `forbidden`), `workflows` (file workflow agent được dispatch trên staging, vd `[staging.yml]`). Kiểm trong `.github/workflows/`: workflow deploy staging có `workflow_dispatch`, ô bật/tắt từng phần là input boolean có mô tả rõ (agent đọc mô tả để chọn theo task), báo check về commit và bao trùm bước deploy server/web; không có → nói rõ DEV không deploy được. Không đề xuất workflow deploy production. Nhánh staging phải cho push trực tiếp, không bật rule bắt buộc PR hay status check trước khi push.
-- **run**: giữ mặc định (`parallel 2`, `max_tasks 5`, `max_review_rounds 3`, `max_qc_rounds 2`, `max_test_rounds 3`) trừ khi người muốn đổi. Model, effort của agent do plugin quyết, không nằm trong config.
+- **run**: giữ mặc định (`max_qc_rounds 2`, `max_test_rounds 3`) trừ khi người muốn đổi. Model, effort của agent do plugin quyết, không nằm trong config.
 
 ## 9. Ghi file
 
@@ -101,4 +101,4 @@ Chi tiết + lệnh: `${CLAUDE_PLUGIN_ROOT}/skills/init/references/board-setup.m
 
 ## 11. Tóm tắt (≤ 15 dòng)
 
-Repo · board (URL, map 7 stage) · base/protected · staging (branch, url, pipeline, workflows) · surfaces · labels · type mode · Figma · Telegram · people · permission mode · file đã ghi · việc tay còn lại (workflow board, Figma OAuth). Kết thúc: `Tiếp: /agentflow:task <mô tả> để tạo việc + chuyển Ready, rồi /agentflow:run (hoặc /agentflow:do #n).`
+Repo · board (URL, map 7 stage) · base/protected · staging (branch, url, pipeline, workflows) · surfaces · labels · type mode · Figma · Telegram · people · permission mode · file đã ghi · việc tay còn lại (workflow board, Figma OAuth). Kết thúc: `Tiếp: /agentflow:task <mô tả> để tạo việc + chuyển Ready, rồi /agentflow:do #n, hoặc bật loop: ! agentflow-autorun schedule install.`

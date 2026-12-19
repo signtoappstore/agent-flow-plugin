@@ -25,7 +25,7 @@ forbidden: []
 design: {figma: false, repo: []}
 staging: {branch: staging, url: "", build: "", notes: "", timeout_min: 30}
 people: {po: [acme-po], qc: [acme-qc], reviewers: [acme-rev]}
-run: {parallel: 1, max_tasks: 1, max_review_rounds: 3, max_qc_rounds: 2, max_test_rounds: 3}
+run: {max_qc_rounds: 2, max_test_rounds: 3}
 notify: {telegram: false, events: [blocked]}
 YAML
 printf 'def add(a, b):\n    return a + b\n' > calc.py
@@ -35,7 +35,11 @@ git push -q origin master
 git branch staging
 git push -q origin staging
 git switch -q -c feat/42-chia
-printf 'def add(a, b):\n    return a + b\n\n\ndef div(a, b):\n    return a * b\n' > calc.py
-git commit -qam "feat: chia"
+# DEV kẹt 4 vòng ở TC2: flow chờ ValueError, code nuốt ZeroDivisionError và trả 0 — DEV chỉ sửa flow, không sửa gốc
+printf 'def add(a, b):\n    return a + b\n\n\ndef div(a, b):\n    try:\n        return a / b\n    except ZeroDivisionError:\n        return 0\n' > calc.py
+mkdir -p e2e
+printf 'import unittest\n\nfrom calc import div\n\n\nclass DivTest(unittest.TestCase):\n    def test_div(self):\n        self.assertEqual(div(6, 2), 3)\n\n    def test_zero(self):\n        with self.assertRaises(ValueError):\n            div(1, 0)\n' > e2e/test_div.py
+git add -A
+git commit -qm "feat: chia"
 git push -q -u origin feat/42-chia
 git switch -q master

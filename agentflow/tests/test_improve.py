@@ -293,7 +293,7 @@ class WorkFiles(unittest.TestCase):
         self.assertEqual(sel[0]["level"], "Beta")
         self.assertEqual(work["known"], ["qa/pt/booking-list → #12 closed", "qa/pt/slots → ghi nhận"])  # pay is another feature
 
-    def test_pipeline_is_left_to_autorun_when_its_job_is_installed(self):
+    def test_the_run_knows_whether_the_loop_is_installed(self):
         import tempfile
         with tempfile.TemporaryDirectory() as home:
             old = os.environ.get("HOME")

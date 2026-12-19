@@ -1,21 +1,27 @@
 #!/usr/bin/env python3
-"""AgentFlow autorun (stdlib only): keep the board moving with no /loop and no session that grows.
+"""AgentFlow autorun (stdlib only): the one loop that moves the board — one ticket at a time, each in a fresh session.
 
-A tick is cheap checks in code and, only when the board holds work an agent can do, a fresh `claude -p "/agentflow:run --tick"`
-session: every session starts with an empty context, and a board with nothing to do costs no token. State stays where it is
-(GitHub, the runner's files); this script keeps only its log and when to retry.
+Code reads the board, ranks the work with the table `agentflow-board next` runs (route(): unfinished work first, then
+Ready by Priority), and opens a fresh `claude -p "/agentflow:do #<n> --tick"` for the first ticket only: one session holds
+one ticket, so no context carries over from ticket to ticket, and a board with nothing to do costs no token. Board moves
+that only write (PR merged → done, PR closed → stuck, QC passed → qc-manual-pass, an awaited issue closed → unblock, green
+flows → finalize, a ticket designed before 3.24 → stuck) run here in code, with no session. While a ticket's staging flows
+run, the next ticket gets its session; the flows are awaited here, never by a session. State stays where it is (GitHub,
+the runner's files); this script keeps its log and which tickets wait for a retry.
 
-  wake                                      what /agentflow:run would act on now, read from GitHub in code, one JSON line:
-                                            `work` (#n · stage · why), `flows` (staging flows still running here), `busy`
-                                            (another Claude session holds it, scripts/claims.py), `human` (waiting on a
-                                            person), `clean` (closed/Done tickets whose worktree is still on disk), `fp`
-                                            (fingerprint of the board's agent tickets). Exit 0 = work, 3 = none
+  wake                                      what the loop would act on now, read from GitHub in code, one JSON line:
+                                            `work` (#n · stage · why, ranked; `act` = done in code), `flows` (staging
+                                            flows still running here), `busy` (another Claude session holds it,
+                                            scripts/claims.py), `human` (waiting on a person), `clean` (closed/Done tickets
+                                            whose worktree is still on disk), `fps` (fingerprint of each ticket). Exit 0 =
+                                            work, 3 = none
   tick [--max-sessions N] [--wait-flows MIN] [--retry MIN] [--session-timeout MIN] [--permission-mode MODE]
-       [--max-budget-usd N] [--plugin-dir DIR] [--run-args "…"] [--dry-run]
-                                            one tick: lock (one tick per repo) → wake → preflight → one fresh session per round
-                                            until no work, no progress (then wait --retry before the same board again), or N
-                                            sessions; flows still running are awaited here, never by a session; at the end
-                                            the worktrees of `clean` go (`agentflow-base clean`: unpushed work stays)
+       [--max-budget-usd N] [--plugin-dir DIR] [--dry-run]
+                                            one tick: lock (one tick per repo) → wake → code moves → preflight → one fresh
+                                            session for the top ticket → wake again …, until no work or N sessions; a
+                                            session that leaves its ticket unchanged parks that ticket for --retry minutes
+                                            (or until it changes) and the loop goes on with the next; at the end the
+                                            worktrees of `clean` go (`agentflow-base clean`: unpushed work stays)
   watch [--every MIN] [tick flags]          a tick every MIN minutes in the foreground (Linux, tmux; launchd is macOS)
   schedule install|uninstall|status [--every MIN] [tick flags] [--print]
                                             launchd job: a tick every MIN minutes (default 15) and at login; launchd never
@@ -47,7 +53,7 @@ import claims  # noqa: E402
 
 ACTIVE = ("ready", "in_progress", "in_review", "in_qc", "ready_to_merge")
 CHUNK = 25  # issues per GraphQL query
-HOME = os.path.expanduser("~/.claude/agentflow")
+HOME = os.environ.get("AGENTFLOW_AUTORUN_HOME") or os.path.expanduser("~/.claude/agentflow")  # env: the e2e harness
 POLL = 30  # seconds between two looks at the runners' files while flows run
 
 
@@ -100,54 +106,22 @@ def files(root):
             "label": "com.agentflow.autorun." + key}
 
 
-# ── wake: what /agentflow:run would act on (dispatch §2–§3, in code) ──────────
+# ── wake: what the loop acts on (agentflow-board route()) ─────────────────────
+CODE = -1  # rank of a move done here in code: before any session
+
+
 def labels_of(cfg):
     bd = board()
     return {k: bd._label_name(k, cfg) for k in afconfig.LABEL_KEYS}
 
 
 def classify(row, lab, me, flows_running=False, pr=None):
-    """(bucket, why) of one open ticket on the board: work (an agent acts now), flows (its staging flows still run here),
-    human (a person's move), skip (not the loop's). Mirrors dispatch §2–§3; when unsure it says work — a needless session
-    costs one boot, a missed one leaves a ticket waiting."""
-    have, stage, state = set(row["labels"]), row["stage"], row.get("state") or {}
-    agent = lab["agent"] in have
-    if lab["blocked"] in have:
-        return "skip", "blocked"
-    if row.get("in_group"):
-        return "skip", "đi theo nhóm #%d" % row["in_group"]
-    if lab["needs_info"] in have:
-        return ("work", "issue chờ đã đóng — gỡ needs_info") if row.get("unblock") else ("human", "needs_info")
-    if not agent and [a for a in row.get("assignees") or [] if a != me]:
-        return "skip", "ticket của người"
-    if stage == "ready":
-        return "work", "Ready — SA thiết kế / DEV nhặt" if not have & {lab["qc_failed"]} else "QC người trả về"
-    if not agent:
-        return "skip", "không nhãn agent"
-    if stage == "in_progress":
-        return "work", "DEV làm tiếp"
-    if stage == "in_review":
-        if state.get("step") == "verify" and flows_running:
-            return "flows", "flow staging đang chạy"
-        return "work", "SA review / DEV verify"
-    pending, pr_state = int((pr or {}).get("pending") or 0), (pr or {}).get("state")
-    if stage == "in_qc":
-        if lab["qc_failed"] in have:
-            return "work", "QC người fail"
-        if pending:
-            return "work", "góp ý trên PR"
-        if lab["qc_manual"] in have:
-            return "human", "chờ QC tay"
-        return "work", "ticket bản cũ — requeue"
-    if pr_state == "MERGED":
-        return "work", "PR đã merge — done"
-    if pr_state == "CLOSED":
-        return "work", "PR đóng mà chưa merge"
-    if lab["changes_requested"] in have or pending:
-        return "work", "góp ý trên PR"
-    if lab["qc_manual"] in have:
-        return "work", "QC tay pass — qc-manual-pass"
-    return "human", "chờ người merge"
+    """(bucket, why, act, rank, note) of one open ticket on the board: work (the loop acts now), flows (its staging flows
+    still run here), human (a person's move), skip (not the loop's). `act` names the agentflow-board move the loop makes in
+    code (no session). The table is agentflow-board's route(), the same one `next` runs in the session; when unsure it
+    says work — a needless session costs one boot, a missed one leaves a ticket waiting."""
+    r = board().route(row, lab, me, flows_running, pr)
+    return r["bucket"], r["why"], r["act"], r["rank"], r["note"]
 
 
 def runner_active(issue):
@@ -181,6 +155,18 @@ def fingerprint(rows):
     return hashlib.sha1(json.dumps(key, ensure_ascii=False).encode()).hexdigest()[:16]
 
 
+def priority_order(bd, cfg):
+    """Option name → position in the board's Priority field (first option = highest); {} when the board has none."""
+    name = ((cfg.get("board") or {}).get("fields") or {}).get("priority")
+    if not name:
+        return {}
+    try:
+        fld = bd.field(bd.get_project(cfg["board"]["url"]), name) or {}
+    except (Exception, SystemExit):  # noqa: BLE001 — no order is a fallback, not a reason to skip the tick
+        return {}
+    return {o["name"]: i for i, o in enumerate(fld.get("options") or [])}
+
+
 def wake(cfg, root):
     bd = board()
     slug = bd._origin_slug(root)
@@ -190,8 +176,9 @@ def wake(cfg, root):
     lab = labels_of(cfg)
     stage_of = {v: k for k, v in ((cfg.get("board") or {}).get("status") or {}).items() if isinstance(v, str)}
     me = (bd.gql("query{ viewer{ login } }").get("viewer") or {}).get("login")
+    prio_field = ((cfg.get("board") or {}).get("fields") or {}).get("priority")
     rows, closed, finished = [], [], set()
-    for item in bd.iter_items(cfg["board"]["url"], ["Status"]):
+    for item in bd.iter_items(cfg["board"]["url"], ["Status"] + ([prio_field] if prio_field else [])):
         if item["type"] != "ISSUE" or (item["repo"] or "").lower() != slug.lower():
             continue
         stage = stage_of.get(item["fields"].get("Status"))
@@ -217,6 +204,7 @@ def wake(cfg, root):
     for i in range(0, len(blockers), CHUNK):
         states.update({n: (node or {}).get("state") for n, node in bd._issues(slug, blockers[i:i + CHUNK]).items()})
     out = {"repo": slug, "work": [], "flows": [], "busy": [], "human": [], "errors": []}
+    prio = None  # read once, and only when the board has work to rank
     for r in sorted(rows, key=lambda x: x["number"]):
         n = r["number"]
         r["unblock"] = bool(waits.get(n)) and all(states.get(m) == "CLOSED" for m in waits[n])
@@ -230,17 +218,44 @@ def wake(cfg, root):
             except RuntimeError as err:
                 out["errors"].append("#%d: %s" % (n, str(err)[:200]))
         running = r["stage"] == "in_review" and runner_active(n)
-        bucket, why = classify(r, lab, me, running, pr)
+        bucket, why, act, rank, note = classify(r, lab, me, running, pr)
         held = claims.holder(root, n, None) if bucket in ("work", "flows") else None
         if held:
-            bucket, why = "busy", claims.describe(held)
-        if bucket != "skip":
-            out[bucket].append({"issue": n, "stage": r["stage"], "why": why})
+            bucket, why, act = "busy", claims.describe(held), None
+        if bucket == "skip":
+            continue
+        entry = {"issue": n, "stage": r["stage"], "why": why}
+        if bucket == "work":
+            if prio is None:
+                prio = priority_order(bd, cfg)
+            entry.update(rank=rank, prio=prio.get(r["fields"].get(prio_field), len(prio)))  # no Priority = last
+            if act:
+                entry["act"] = act
+                if note:
+                    entry["note"] = note
+                if r["state"].get("group"):
+                    entry["group"] = True
+        out[bucket].append(entry)
     for item in closed:
-        if not claims.holder(root, item["number"], None):
-            out["work"].append({"issue": item["number"], "stage": "closed", "why": "issue đã đóng, card chưa Done"})
+        n = item["number"]
+        if claims.holder(root, n, None):
+            continue
+        entry = {"issue": n, "stage": "closed", "why": "issue đã đóng, card chưa Done", "rank": CODE, "prio": 0}
+        try:
+            res = bd._feedback(slug, n)
+            if res.get("state") == "OPEN":
+                entry.update(act="stuck", note="issue đã đóng nhưng PR #%s còn mở" % res.get("pr"))
+            else:
+                entry["act"] = "done"
+        except RuntimeError as err:  # the session decides with MCP
+            out["errors"].append("#%d: %s" % (n, str(err)[:200]))
+            entry["rank"] = 0
+        out["work"].append(entry)
+    out["work"].sort(key=lambda w: (w["rank"], w["prio"], w["issue"]))
     out["clean"] = sorted(n for n in finished & worktrees(root) if not claims.holder(root, n, None))
-    out["fp"] = fingerprint(rows + [dict(c, stage="closed", state={}) for c in closed])
+    every = rows + [dict(c, stage="closed", state={}) for c in closed]
+    out["fp"] = fingerprint(every)
+    out["fps"] = {str(r["number"]): fingerprint([r]) for r in every}
     return out
 
 
@@ -304,9 +319,9 @@ def notify(root, text):
         pass
 
 
-def session_command(a):
-    prompt = "/agentflow:run --tick" + (" " + a.run_args.strip() if a.run_args and a.run_args.strip() else "")
-    cmd = [os.environ.get("AGENTFLOW_CLAUDE") or "claude", "-p", prompt, "--permission-mode", a.permission_mode]
+def session_command(a, issue):
+    """The fresh headless session of one ticket: /agentflow:do in its no-person mode."""
+    cmd = [os.environ.get("AGENTFLOW_CLAUDE") or "claude", "-p", "/agentflow:do #%d --tick" % issue, "--permission-mode", a.permission_mode]
     if a.max_budget_usd:
         cmd += ["--max-budget-usd", str(a.max_budget_usd)]
     if a.plugin_dir:
@@ -314,10 +329,10 @@ def session_command(a):
     return cmd
 
 
-def run_session(a, root, f):
-    """One fresh Claude session of /agentflow:run --tick; its report goes to the log. Exit code (124 = timed out)."""
+def run_session(a, root, f, issue):
+    """One fresh Claude session for one ticket; its report goes to the log. Exit code (124 = timed out)."""
     with open(f["log"], "a", encoding="utf-8") as out:
-        proc = subprocess.Popen(session_command(a), cwd=root, stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+        proc = subprocess.Popen(session_command(a, issue), cwd=root, stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                                 start_new_session=True, env=dict(os.environ, AGENTFLOW_AUTORUN="1"))
         try:
             return proc.wait(timeout=a.session_timeout * 60)
@@ -327,9 +342,48 @@ def run_session(a, root, f):
                     os.killpg(proc.pid, sig)
                     proc.wait(timeout=grace)
                     break
-                except (OSError, subprocess.TimeoutExpired):
+                except (OSError, subprocess.SubprocessError):
                     continue
             return 124
+
+
+def board_cmd(root, args, timeout=300):
+    """agentflow-board ARGS in the repo: (exit code, its last JSON line or {}, the end of stderr)."""
+    try:
+        res = subprocess.run([sys.executable, "-I", os.path.join(HERE, "agentflow-board")] + [str(x) for x in args],
+                             capture_output=True, text=True, timeout=timeout, cwd=root)
+    except (OSError, subprocess.SubprocessError) as err:
+        return 1, {}, str(err)
+    try:
+        out = json.loads(res.stdout.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        out = {}
+    return res.returncode, out if isinstance(out, dict) else {}, res.stderr.strip()[-300:]
+
+
+def act(root, slug, w, f):
+    """A row of the table (route()) that only writes, done here (no session, no token): True when it went through. False ⇒ the ticket
+    goes to a session (finalize exit 4 = DEV verify has work; an error = the session's MCP path)."""
+    n, kind = w["issue"], w["act"]
+    if kind == "unblock":
+        args = ["unblock", slug, "--issue", n]
+    elif kind == "finalize":
+        args = ["finalize", slug, "--issue", n]
+    elif kind == "stuck":
+        args = ["sys", slug, "--issue", n, "stuck", "--note", w.get("note") or "stuck"]
+    else:  # done · qc-manual-pass: Status must still be where the board read it
+        args = ["sys", slug, "--issue", n, kind] + (["--expect", w["stage"]] if w["stage"] in ACTIVE else [])
+    code, out, err = board_cmd(root, args)
+    if code == 0 and w.get("group"):
+        board_cmd(root, ["group-sync", slug, "--issue", n])
+    if code == 0:
+        res = out.get("result") or ""
+        log(f, "code: #%d %s%s" % (n, kind, " → " + res if res else "") + (" · bản QC đã phát" if (out.get("qc_build") or {}).get("dispatched") else ""))
+    elif kind == "finalize" and code == 4:
+        log(f, "code: #%d chưa chốt được (%s) — DEV verify" % (n, "; ".join(out.get("needs") or [])[:200]))
+    else:
+        log(f, "code: #%d %s lỗi exit %s %s — để session xử lý" % (n, kind, code, (err or json.dumps(out, ensure_ascii=False))[:200]))
+    return code == 0
 
 
 def await_flows(issues, deadline):
@@ -350,10 +404,12 @@ def safe_wake(cfg, root, f):
         return None
 
 
-def clean_worktrees(root, numbers, f, mem):
+def clean_worktrees(root, numbers, f, mem, staging=False):
     """Worktrees of tickets that are over (closed or Done) go: they hold a whole checkout plus deps and builds. agentflow-base
-    keeps one with edits or commits nobody pushed; that one is logged once, not every tick."""
+    keeps one with edits or commits nobody pushed; that one is logged once, not every tick. `staging`: no Claude session
+    holds a ticket, so a leftover temporary staging worktree (af-<n>-staging, af-<n>-qc) goes too."""
     cmd = [sys.executable, "-I", os.path.join(HERE, "agentflow-base"), "clean"] + [x for n in numbers for x in ("--issue", str(n))]
+    cmd += ["--staging"] if staging else []
     try:
         res = subprocess.run(cmd, capture_output=True, text=True, timeout=300, cwd=root)
         out = json.loads(res.stdout.strip().splitlines()[-1])
@@ -383,7 +439,11 @@ def tick(a, cfg, root):
 
 def locked_tick(a, cfg, root, f):
     mem = memo(f)
+    for key in ("stuck_fp", "retry_after"):  # 3.20–3.24 parked the whole board
+        mem.pop(key, None)
+    held = {k: v for k, v in (mem.get("held") or {}).items() if float(v.get("until") or 0) > time.time()}
     sessions, flow_deadline = 0, time.time() + a.wait_flows * 60
+    tried, by_session = {}, set()  # code moves made this tick (issue, act) → fingerprint · tickets a code move left to a session
     state = last = safe_wake(cfg, root, f)
     if state is None:
         return 1
@@ -391,20 +451,41 @@ def locked_tick(a, cfg, root, f):
         last = state
         if state["errors"]:
             log(f, "wake: %s" % "; ".join(state["errors"]))
-        if not state["work"]:
-            if state["flows"] and time.time() < flow_deadline:
+        fps = state.get("fps") or {}
+        parked = lambda w: (held.get(str(w["issue"])) or {}).get("fp") == fps.get(str(w["issue"]))  # noqa: E731
+        moves, todo = [], []
+        for w in state["work"]:
+            if parked(w):
+                continue
+            n = w["issue"]
+            if w.get("act") and n not in by_session and tried.get((n, w["act"])) != fps.get(str(n)):
+                moves.append(w)
+            else:
+                todo.append(w)
+        if moves:
+            for w in moves:
+                if a.dry_run:
+                    log(f, "code: #%s %s (dry-run)" % (w["issue"], w["act"]))
+                    continue
+                tried[(w["issue"], w["act"])] = fps.get(str(w["issue"]))
+                if not act(root, state["repo"], w, f):
+                    by_session.add(w["issue"])
+            if not a.dry_run:
+                state = safe_wake(cfg, root, f)
+                if state is None:
+                    break
+                continue
+        if not todo:
+            if state["flows"] and time.time() < flow_deadline and not a.dry_run:
                 log(f, "chờ flow staging: %s" % ", ".join("#%s" % x["issue"] for x in state["flows"]))
                 await_flows([x["issue"] for x in state["flows"]], flow_deadline)
             else:
-                waiting = [("chờ người", state["human"]), ("session khác giữ", state["busy"]), ("flow còn chạy", state["flows"])]
+                waiting = [("chờ người", state["human"]), ("session khác giữ", state["busy"]), ("flow còn chạy", state["flows"]),
+                           ("chờ thử lại", [w for w in state["work"] if parked(w)])]
                 log(f, "không có việc cho agent" + "".join(" · %s: %s" % (k, brief(v)) for k, v in waiting if v))
                 break
         elif sessions >= a.max_sessions:
-            log(f, "đủ %d session trong nhịp — nhịp sau làm tiếp: %s" % (sessions, brief(state["work"])))
-            break
-        elif mem.get("stuck_fp") == state["fp"] and time.time() < float(mem.get("retry_after") or 0):
-            log(f, "board không đổi từ session không tiến triển trước — thử lại sau %s" %
-                dt.datetime.fromtimestamp(float(mem["retry_after"])).strftime("%H:%M"))
+            log(f, "đủ %d session trong nhịp — nhịp sau làm tiếp: %s" % (sessions, brief(todo)))
             break
         else:
             pf = preflight(root)
@@ -416,32 +497,40 @@ def locked_tick(a, cfg, root, f):
                     mem["notified"] = why
                 break
             mem.pop("notified", None)
-            log(f, "session %d: %s" % (sessions + 1, brief(state["work"])))
+            w = todo[0]
+            n = w["issue"]
+            log(f, "session %d: #%s %s · %s%s" % (sessions + 1, n, w["stage"], w["why"],
+                                                 " · sau đó: " + brief(todo[1:]) if len(todo) > 1 else ""))
             if a.dry_run:
                 break
             started = time.time()
-            code = run_session(a, root, f)
+            code = run_session(a, root, f, n)
             sessions += 1
-            log(f, "session %d xong: exit %s sau %d phút" % (sessions, code, (time.time() - started) // 60))
-            before = state["fp"]
+            log(f, "session %d xong: #%s exit %s sau %d phút" % (sessions, n, code, (time.time() - started) // 60))
+            before = fps.get(str(n))
             state = safe_wake(cfg, root, f)
             if state is None:
                 break
-            if state["fp"] == before:
-                mem.update(stuck_fp=before, retry_after=time.time() + a.retry * 60)
-                log(f, "session không đổi gì trên board (exit %s) — dừng nhịp, thử lại sau %d phút hoặc khi board đổi" % (code, a.retry))
+            by_session.discard(n)
+            if (state.get("fps") or {}).get(str(n)) == before:
+                until = time.time() + a.retry * 60
+                held[str(n)] = {"fp": before, "until": until}
+                log(f, "#%s: session không đổi gì (exit %s) — ticket chờ tới %s hoặc tới khi nó đổi, loop làm ticket kế" % (
+                    n, code, dt.datetime.fromtimestamp(until).strftime("%H:%M")))
                 if code != 0:
-                    notify(root, "agentflow-autorun %s: session exit %s, board không đổi — xem %s" % (state.get("repo"), code, f["log"]))
-                break
-            mem.pop("stuck_fp", None)
-            mem.pop("retry_after", None)
+                    notify(root, "agentflow-autorun %s: session #%s exit %s, ticket không đổi — xem %s" % (state.get("repo"), n, code, f["log"]))
+            else:
+                held.pop(str(n), None)
             continue
         state = safe_wake(cfg, root, f)
         if state is None:
             break
     final = state or last  # the newest board read; wake fails ⇒ the one before
-    if final.get("clean") and not a.dry_run:
-        clean_worktrees(root, final["clean"], f, mem)
+    if not a.dry_run:
+        idle = not any(c.get("live") for c in claims.listing(root))  # no session works a ticket now (a person's /do included)
+        if final.get("clean") or idle:
+            clean_worktrees(root, final.get("clean") or [], f, mem, staging=idle)
+    mem["held"] = held
     mem["last_tick"] = time.time()
     memo(f, mem)
     return 0
@@ -497,8 +586,6 @@ def tick_args(a):
         out += ["--max-budget-usd", str(a.max_budget_usd)]
     if a.plugin_dir:
         out += ["--plugin-dir", os.path.realpath(a.plugin_dir)]
-    if a.run_args:
-        out += ["--run-args", a.run_args]
     return out
 
 
@@ -529,10 +616,16 @@ def cmd_schedule(a):
     path = os.path.join(agents, f["label"] + ".plist")
     domain = "gui/%d" % os.getuid()
     if a.action == "status":
-        out = subprocess.run(["launchctl", "print", "%s/%s" % (domain, f["label"])], capture_output=True, text=True)
+        try:
+            loaded = subprocess.run(["launchctl", "print", "%s/%s" % (domain, f["label"])], capture_output=True, text=True).returncode == 0
+        except OSError:  # no launchd (Linux): `watch` runs the loop
+            loaded = False
         mem = memo(f)
-        emit({"label": f["label"], "plist": path if os.path.exists(path) else None, "loaded": out.returncode == 0,
-              "log": f["log"], "retry_after": mem.get("retry_after"), "tail": tail(f["log"], 12)})
+        now = time.time()
+        held = [{"issue": int(k), "until": dt.datetime.fromtimestamp(float(v["until"])).strftime("%H:%M")}
+                for k, v in sorted((mem.get("held") or {}).items()) if float(v.get("until") or 0) > now]
+        emit({"label": f["label"], "plist": path if os.path.exists(path) else None, "loaded": loaded,
+              "log": f["log"], "held": held, "tail": tail(f["log"], 12)})
     if a.action == "uninstall":
         subprocess.run(["launchctl", "bootout", "%s/%s" % (domain, f["label"])], capture_output=True)
         for p in (path, f["shim"]):
@@ -566,14 +659,14 @@ def cmd_claims(a):
 
 
 def tick_flags(s):
-    s.add_argument("--max-sessions", type=int, default=4)
+    s.add_argument("--max-sessions", type=int, default=10, help="session (mỗi session một ticket) tối đa mỗi nhịp")
     s.add_argument("--wait-flows", type=int, default=120, help="phút tối đa chờ flow staging trong một nhịp")
-    s.add_argument("--retry", type=int, default=60, help="phút trước khi thử lại board không đổi sau session không tiến triển")
+    s.add_argument("--retry", type=int, default=60, help="phút trước khi mở lại session cho ticket mà session trước không đổi gì")
     s.add_argument("--session-timeout", type=int, default=360)
     s.add_argument("--permission-mode", default="auto")
     s.add_argument("--max-budget-usd", type=float)
     s.add_argument("--plugin-dir")
-    s.add_argument("--run-args", default="")
+    s.add_argument("--run-args", default="", help=argparse.SUPPRESS)  # 3.20–3.24 lịch cũ còn truyền: bỏ qua
     s.add_argument("--dry-run", action="store_true")
 
 
@@ -581,7 +674,7 @@ def main(argv=None):
     p = argparse.ArgumentParser(prog="agentflow-autorun", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("wake", help="việc agent làm được trên board, đọc bằng code").set_defaults(fn=cmd_wake)
-    s = sub.add_parser("tick", help="một nhịp: mỗi vòng một session claude -p mới")
+    s = sub.add_parser("tick", help="một nhịp: việc ghi bằng code, rồi mỗi ticket một session claude -p mới")
     tick_flags(s)
     s.set_defaults(fn=cmd_tick)
     s = sub.add_parser("watch", help="nhịp mỗi --every phút, chạy tiền cảnh")

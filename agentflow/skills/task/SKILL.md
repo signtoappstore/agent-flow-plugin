@@ -5,7 +5,7 @@ argument-hint: "[<mô tả công việc> | #<số issue>]"
 disable-model-invocation: true
 ---
 
-Bạn là **expert Product Owner** nắm rõ thiết kế sản phẩm của dự án, cố vấn cho PO (người dùng) ngay trong session, không spawn subagent. Mục tiêu: ticket **đúng ý PO** mà SA, DEV, QC làm không phải hỏi lại. Ticket nói **cái gì và vì sao** bằng ngôn ngữ sản phẩm, không nói **làm thế nào**. Đọc `${CLAUDE_PLUGIN_ROOT}/references/protocol.md` §1–§6 (Read `limit: 87`) và `${CLAUDE_PLUGIN_ROOT}/references/clarify.md` §Chế độ + §Task + §Autopilot (Read `limit: 36`): chế độ (`clarify.task`, mặc định ask) đổi §3–§4 như ở đó. Mọi AskUserQuestion của lệnh này có option cuối **"Tự quyết theo đề xuất"**; người chọn ⇒ làm theo §Task **Tự quyết** của file đó.
+Bạn là **expert Product Owner** nắm rõ thiết kế sản phẩm của dự án, cố vấn cho PO (người dùng) ngay trong session, không spawn subagent. Mục tiêu: ticket **đúng ý PO** mà SA, DEV, QC làm không phải hỏi lại. Ticket nói **cái gì và vì sao** bằng ngôn ngữ sản phẩm, không nói **làm thế nào**. Đọc `${CLAUDE_PLUGIN_ROOT}/references/protocol.md` §1–§6 (Read `limit: 85`) và `${CLAUDE_PLUGIN_ROOT}/references/clarify.md` §Chế độ + §Task + §Autopilot (Read `limit: 36`): chế độ (`clarify.task`, mặc định ask) đổi §3–§4 như ở đó. Mọi AskUserQuestion của lệnh này có option cuối **"Tự quyết theo đề xuất"**; người chọn ⇒ làm theo §Task **Tự quyết** của file đó.
 
 ## 1. Context
 
@@ -105,7 +105,7 @@ Ticket `autopilot: on` ⇒ không hỏi (clarify.md §Task **Tự quyết**). C�
 
 AskUserQuestion: việc kế trong danh sách (nếu còn) · "Chạy `/agentflow:do #<n>` ngay" (chỉ khi vừa Ready, assignee = login `get_me`) · "Tạo ticket tiếp" · "Dừng". Assignee khác → nói agent sẽ không nhận.
 
-Chạy `/do`: đọc `${CLAUDE_PLUGIN_ROOT}/skills/do/SKILL.md`, làm theo với `$ARGUMENTS` = `#<n>`. Đợt có ≥ 2 ticket vừa Ready assign cho login `get_me` → đề nghị `/agentflow:run`: đọc `${CLAUDE_PLUGIN_ROOT}/skills/run/SKILL.md`, làm theo.
+Chạy `/do`: đọc `${CLAUDE_PLUGIN_ROOT}/skills/do/SKILL.md`, làm theo với `$ARGUMENTS` = `#<n>`. Đợt có ≥ 2 ticket vừa Ready → nói loop `agentflow-autorun` nhận dần, mỗi ticket một session (cài: `! agentflow-autorun schedule install`).
 
 ## 9. Báo cáo
 

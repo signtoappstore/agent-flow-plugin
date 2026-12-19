@@ -46,19 +46,22 @@ Auth: the token `gh` uses ($GH_TOKEN, $GITHUB_TOKEN, else `gh auth token`). Neve
   group-sync <owner/repo> --issue N         the sub-issues of group N (state block `group`) take the Status of N
   feedback <owner/repo> --issue N [--issue M ...] [--summary]   people's feedback on the PR of each issue
        (state block `pr`, else the one open PR linked to it); one JSON line per issue
-  precheck <owner/repo> --issue N [--pr M]  before DEV hands a PR to review: draft, base, conflict, `<git.link> #n`, AC
-                                            checklist, sections of dev.md §6 + the repo's PR template, every e2e/api TC of
+  precheck <owner/repo> --issue N [--pr M]  before DEV hands a PR to the staging test: draft, base, conflict, `<git.link> #n`,
+                                            AC checklist, sections of dev.md §6 + the repo's PR template, every e2e/api TC of
                                             `[AF:SA] design` named, the "Đỏ trước" line, an expected result in each QC tay
-                                            item, no "Lệch thiết kế: —" over code files the design never names; one JSON
-                                            line, exit 1 on a problem
+                                            item, no "Lệch thiết kế: —" over code files the design never names, no
+                                            dependency/migration/CI file the design never names, "Đối chiếu hợp đồng" meets
+                                            every TC/L/I of the design with evidence; one JSON line, exit 1 on a problem
   ac-lint <owner/repo> --issue N [--issue M ...] | --body-file FILE|- [--type NAME]
                                             AC of a ticket (or an unwritten draft) against skills/task §4: errors (no AC,
                                             open "Chưa rõ", vague word, many behaviours on a line) and warnings (state not
                                             covered, message not quoted, no "Hành vi không đổi", not "Khi …, thì …", > 10 AC);
                                             one JSON line per ticket, exit 1 on an error
-  finalize <owner/repo> --issue N           SA's closing step done by code when the PR head is the one SA approved (✅ code)
-                                            and every flow run of this machine passed on it; else `needs_sa` (exit 4)
-  context <owner/repo> --issue N [--history] [--all-verdicts] [--subs]   the ticket as an agent reads it (protocol §5):
+  finalize <owner/repo> --issue N           close a ticket in code (3.24, no SA review): every flow run of this machine
+                                            green on the PR head, the PR's "Đối chiếu hợp đồng" meets every check of the
+                                            design, no screenshot left for DEV verify; else `needs` (exit 4). To In QC: the
+                                            build of state `qc_release` goes out for QC + comment `[AF:SYS] qc-build`
+  context <owner/repo> --issue N [--history] [--subs]   the ticket as an agent reads it (protocol §5):
                                             title, Status, labels, state, body_sha, body, trusted comments (older ones folded
                                             to one line), the PR and people's pending feedback on it; plain text
   transition <owner/repo> --issue N [--expect STAGE] [--body-sha S] [--set K=V]... [--unset K]...
@@ -67,6 +70,14 @@ Auth: the token `gh` uses ($GH_TOKEN, $GITHUB_TOKEN, else `gh auth token`). Neve
                                             abort comment, exit 4) → state → comment → labels → PR draft → Status → notify
        [--body-file F|-]                    autopilot: a new body (AC rewritten, state block kept) in the same write;
                                             prints the new body_sha
+  next <owner/repo>|. --issue N [--tick] [--prev KEY] [--model M]
+                                            the orchestrator's step of one ticket (dispatch.md): the table (route(),
+                                            shared with agentflow-autorun), the writes no agent is needed for (SYS rows,
+                                            finalize, unblock, escalation past run.max_qc_rounds), then `spawn` (Agent call:
+                                            subagent_type, prompt, effort by risk: SA design xhigh on a risky ticket — before
+                                            the design by pre_design_risk — DEV new/resume xhigh on risk: high, DEV verify
+                                            medium when only screenshots are left), `wait` (flows still run) or `stop`. --prev:
+                                            the key of the step before; the same key again = no progress ⇒ stuck. One JSON line
   unblock <owner/repo> [--issue N ...]      autopilot: open issues with needs_info whose state `waiting_on` names only closed
                                             issues → waiting_on removed, `[AF:SYS] unblocked`, needs_info removed; one JSON line
   ops <owner/repo> [NAME] [--list] [--issue N] [--timeout S]
@@ -79,10 +90,12 @@ Auth: the token `gh` uses ($GH_TOKEN, $GITHUB_TOKEN, else `gh auth token`). Neve
 
 import argparse
 import base64
+import contextlib
 import datetime as dt
 import fnmatch
 import glob
 import hashlib
+import io
 import json
 import os
 import re
@@ -104,9 +117,9 @@ STATUS_DESC = {
     "backlog": "Ý tưởng, yêu cầu, bug mới. PO viết tiêu chí nghiệm thu, đặt Priority/Size rồi kéo sang Ready.",
     "ready": "Đủ tiêu chí nghiệm thu, có Priority + Size, chỉ PO kéo việc mới vào. SA agent thiết kế giải pháp + rủi ro + test case (nhãn agentflow), rồi DEV nhặt. Nhãn qc-failed = QC người trả về.",
     "in_progress": "DEV code + viết flow automation (flow mới phải đỏ trên bản chưa có thay đổi), mở draft PR, hoặc sửa theo review/QC (nhãn changes-requested / qc-failed).",
-    "in_review": "SA agent review code theo thiết kế (đúng, đủ, kiến trúc, bảo mật, test). Flow chạy nền trên staging từ lúc giao review; ✅ code: DEV đọc kết quả (tự sửa tối đa 3 vòng), chốt (tự động khi code không đổi, không thì SA): có mục QC tay thì sang In QC, không thì undraft.",
+    "in_review": "Flow automation chạy trên staging. Xanh trên head, đủ Đối chiếu hợp đồng, không có màn cần soát ảnh: chốt bằng code. Fail hay có màn: DEV đọc kết quả, tự sửa (tối đa 3 vòng, kẹt thì SA gỡ). Chốt: có mục QC tay thì sang In QC, không thì undraft.",
     "in_qc": "Nhãn qc-manual = chờ QC người test mục QC tay của PR trên staging. Pass: tick rồi kéo card sang Ready to Merge; fail: gắn qc-failed + comment.",
-    "ready_to_merge": "Review + QC đã pass, PR đã undraft. Người approve + merge. Muốn sửa: Request changes trên PR.",
+    "ready_to_merge": "Flow staging + QC đã pass, PR đã undraft. Người approve + merge. Muốn sửa: Request changes trên PR.",
     "done": "PR đã merge, issue đã đóng.",
 }
 # Token phải có mọi scope top-level của classic token (người dùng chọn 2026-11-12, DESIGN-NOTES.md), trừ delete_repo và
@@ -1148,10 +1161,10 @@ def _numbers(value):
     return [int(x) for x in re.findall(r"\d+", value or "")]
 
 
-def _issues(slug, numbers):
-    """{number: issue node of GROUP_F} in one query."""
+def _issues(slug, numbers, extra=""):
+    """{number: issue node of GROUP_F, plus the `extra` selection} in one query."""
     owner, name = slug.split("/", 1)
-    fields = " ".join("i%d: issue(number:%d){ ...G }" % (n, n) for n in numbers)
+    fields = " ".join("i%d: issue(number:%d){ ...G %s}" % (n, n, extra) for n in numbers)
     repo = gql("query($o:String!,$r:String!){ repository(owner:$o,name:$r){ %s } } %s" % (fields, GROUP_F), o=owner, r=name)["repository"] or {}
     return {n: repo.get("i%d" % n) for n in numbers}
 
@@ -1287,6 +1300,7 @@ def _template_headings(slug, base):
 # What SA sent back whole review rounds for, though a machine can see it (13 foxygym tickets): a QC tay item with steps but
 # no expected result (QC cannot judge it), "Lệch thiết kế: —" over code the design never named.
 EXPECT = re.compile(r"kỳ vọng|expected", re.I)
+RECONFIRM = re.compile(r"xác nhận lại", re.I)  # automation.md §Kiểm chứng lại: a rework after QC fail goes back to QC
 DEVIATION = re.compile(r"^\s*(#{1,6}\s*|[-*]\s*)?\**\s*lệch thiết kế\s*\**\s*:?\s*\**(.*)$", re.I)
 CODE_EXT = re.compile(r"\.(dart|kt|kts|swift|m|mm|java|ts|tsx|js|jsx|mjs|vue|svelte|py|go|rb|cs|php|rs|c|cc|cpp|h|sql)$")
 NOT_DESIGN = re.compile(r"(^|/)(tests?|__tests__|spec|e2e|\.maestro|l10n|i18n|locales?|generated|gen)/|[._](test|spec)\.\w+$|"
@@ -1330,18 +1344,98 @@ def _deviation(body):
     return None
 
 
+def _named_in_design(path, design, folders):
+    return path.rsplit("/", 1)[-1] in design or any(("/" + path).find("/" + d) >= 0 for d in folders)
+
+
+def _design_folders(design):
+    return [f.rstrip("/") + "/" for f in re.findall(r"[\w.-]+(?:/[\w.-]+)+/", design)]
+
+
 def _outside_design(files, design):
     """Code files of the PR the design names nowhere — by path, file name or a folder it lists."""
-    folders = [f.rstrip("/") + "/" for f in re.findall(r"[\w.-]+(?:/[\w.-]+)+/", design)]
-    out = []
-    for path in files:
-        if not CODE_EXT.search(path) or NOT_DESIGN.search(path):
+    folders = _design_folders(design)
+    return [p for p in files if CODE_EXT.search(p) and not NOT_DESIGN.search(p) and not _named_in_design(p, design, folders)]
+
+
+# What no reviewer reads any more (3.24: no SA code review) and costs most when wrong: dependencies, migrations, CI and
+# deploy config. DEV changes them only when the design names them; else it asks SA (dev-code.md §2) or drops the change.
+RISKY = re.compile(r"(^|/)(migrations?|migrate|alembic|liquibase|flyway)/|(^|/)(package\.json|pubspec\.yaml|"
+                   r"build\.gradle(\.kts)?|settings\.gradle(\.kts)?|Podfile|Package\.swift|go\.mod|Cargo\.toml|pyproject\.toml|"
+                   r"requirements[\w.-]*\.txt|Gemfile|composer\.json|[\w.-]+\.csproj|Dockerfile|docker-compose[\w.-]*\.ya?ml)$|"
+                   r"^\.github/workflows/", re.I)
+
+
+def _risky_outside(files, design):
+    folders = _design_folders(design)
+    return [p for p in files if RISKY.search(p) and not _named_in_design(p, design, folders)]
+
+
+# The handoff contract (sa-design.md): every check of the design has an ID — TC<j> (e2e/api test cases), L<k> (lifecycle:
+# each way into/out of a changed state), I<k> (invariants) — and the PR answers each in its "Đối chiếu hợp đồng" table:
+# `| ID | ✅ / tay | evidence |`. Precheck sees the table whole before the handoff; finalize sees it again at the end with
+# the flow runs, so a ticket closes only when every check the SA wrote down has its evidence.
+CONTRACT_HEAD = re.compile(r"^\s*(#{1,6}\s*|[-*]\s+)?(\*\*)?\s*đối chiếu hợp đồng\b", re.I)
+CONTRACT_ROW = re.compile(r"^\s*\|\s*\**\s*([LI])[-\s]?(\d+)\b", re.M)
+ROW_ID = re.compile(r"^\**\s*(TC|L|I)[-\s]?(\d+)\b\**", re.I)
+NOT_MET = re.compile(r"❌|✗|\bchưa\b|\bfail|không đạt|\btodo\b", re.I)
+FLOW_FILE = re.compile(r"[\w.-]+\.ya?ml\b")
+
+
+def _latest_design(comments):
+    designs = [c.get("body") or "" for c in comments if c.get("author_association") in TRUSTED
+               and (c.get("body") or "").lstrip().startswith("[AF:SA] design")]
+    return designs[-1] if designs else None
+
+
+def _design_ids(design):
+    """The contract IDs of a design: TC of level e2e/api, then every L and I row, in order."""
+    ids = ["TC%d" % n for n in sorted({int(n) for n, rest in TC_ROW.findall(design) if AUTO_LEVEL.search(rest)})]
+    return list(dict.fromkeys(ids + ["%s%d" % (k.upper(), int(n)) for k, n in CONTRACT_ROW.findall(design)]))
+
+
+def _contract_rows(body):
+    """{ID: (result, evidence)} of the PR's "Đối chiếu hợp đồng" table; None when the PR has no such section."""
+    lines = (body or "").splitlines()
+    start = next((i for i, l in enumerate(lines) if CONTRACT_HEAD.search(l)), None)
+    if start is None:
+        return None
+    rows = {}
+    for line in lines[start + 1:]:
+        if SECTION_END.match(line):
+            break
+        if not line.strip().startswith("|"):
             continue
-        name = path.rsplit("/", 1)[-1]
-        if name in design or any(("/" + path).find("/" + d) >= 0 for d in folders):
-            continue
-        out.append(path)
-    return out
+        cells = [c.strip() for c in line.strip().strip("|").split("|")]
+        m = ROW_ID.match(cells[0])
+        if m:
+            rows["%s%d" % (m.group(1).upper(), int(m.group(2)))] = (cells[1] if len(cells) > 1 else "", " ".join(cells[2:]).strip())
+    return rows
+
+
+def _contract_problems(body, design, ran=None):
+    """What the PR's contract table still lacks against the design; with `ran` (flow files that passed), a TC whose flow
+    did not run green too."""
+    ids = _design_ids(design or "")
+    if not ids:
+        return []
+    rows = _contract_rows(body)
+    if rows is None:
+        return ["body thiếu mục \"Đối chiếu hợp đồng\" (`| ID | ✅ / tay | bằng chứng |` cho %s)" % ", ".join(ids[:8])]
+    problems = []
+    for cid in ids:
+        result, evidence = rows.get(cid, (None, ""))
+        if result is None:
+            problems.append("Đối chiếu hợp đồng thiếu %s" % cid)
+        elif not result or NOT_MET.search(result):
+            problems.append("%s chưa đạt (%s): sửa, hay nhờ SA khi hợp đồng không làm được" % (cid, result or "trống"))
+        elif not evidence:
+            problems.append("%s thiếu bằng chứng (`file:line`, flow, mục QC tay)" % cid)
+        elif ran is not None and cid.startswith("TC") and "tay" not in result.lower():
+            missing = [f for f in FLOW_FILE.findall(evidence) if f not in ran]
+            if missing:
+                problems.append("%s: flow %s không có trong lượt chạy xanh trên head" % (cid, ", ".join(missing)))
+    return problems
 
 
 def precheck(slug, number, pr_number, cfg):
@@ -1379,17 +1473,23 @@ def precheck(slug, number, pr_number, cfg):
     for _, text in _qc_entries(body) or ():
         if not EXPECT.search(text):
             problems.append("QC tay \"%s\": thiếu `Kỳ vọng:` — QC người không phán được pass/fail" % _first_line(text)[:70])
+    if str(state.get("qc_round") or "0").strip() not in ("", "0") and not any(
+            RECONFIRM.search(text) for _, text in _qc_entries(body) or ()):
+        problems.append("QC người đã trả về (qc_round %s): QC tay thiếu `- [ ] Xác nhận lại lỗi QC đã báo: <bước của họ>`" % state["qc_round"])
     comments = _rest_pages("/repos/%s/issues/%d/comments" % (slug, number))
     tcs = _design_tcs(comments)
     if tcs is None:
         problems.append("issue chưa có `[AF:SA] design`")
         return res
+    design = _latest_design(comments)
+    files = [f.get("filename") or "" for f in _rest_pages("/repos/%s/pulls/%d/files" % (slug, pr_number))]
     if _deviation(body) == "":
-        design = [c["body"] for c in comments if c.get("author_association") in TRUSTED and (c.get("body") or "").lstrip().startswith("[AF:SA] design")][-1]
-        files = [f.get("filename") or "" for f in _rest_pages("/repos/%s/pulls/%d/files" % (slug, pr_number))]
         outside = _outside_design(files, design)
         if outside:
             problems.append("Lệch thiết kế ghi \"—\" nhưng thiết kế không nêu %s — ghi vào Lệch thiết kế: gì, vì sao" % ", ".join(outside[:5]))
+    for path in _risky_outside(files, design)[:5]:
+        problems.append("%s (dependency, migration, CI/deploy) thiết kế không nêu — không tự đổi: nhờ SA (`[AF:DEV] assist`) hoặc bỏ" % path)
+    problems.extend(_contract_problems(body, design))
     named = {int(n) for n in re.findall(r"\bTC[-\s]?(\d+)\b", body)}
     absent = [t for t in tcs if t not in named]
     if absent:
@@ -1595,16 +1695,18 @@ def cmd_group_sync(a):
     print(json.dumps(out, ensure_ascii=False))
 
 
-# ── finalize: the SA closing step when nothing changed since SA ✅ code (dispatch.md §6) ─────────────────────────────
-# After ✅ code SA judged the code, the flows and the regression list, and qc_release. When the head the flows passed on is
-# that same head, the closing review has nothing left to judge but what a machine checks: the runs of this machine are done
-# and green on that head, no person waits for an answer on the PR, the PR is still a draft without conflict. Then this
-# does what SA's ✅ does — state, comment, labels, PR, Status in protocol §6 order — without an Opus spawn. Anything else
-# answers `needs_sa` (exit 4) and the orchestrator spawns SA as before.
+# ── finalize: close a ticket in code once its flows are green (dispatch.md §6) ─────────────────────────────────────
+# 3.24: no SA code review. DEV hands the SA's contract back answered (PR "Đối chiếu hợp đồng": every TC/L/I with its
+# evidence, checked by `precheck` before the handoff) and the flows run on staging. What is left to close is what a machine
+# checks: the runs of this machine are done and green on the PR head, every contract row is met and each TC flow it names
+# ran green, no person waits for an answer on the PR, the PR is still a draft without conflict. From `step: verify` (DEV
+# has not read the run) a run that took screenshots means a screen, and DEV verify looks at them first (automation.md §Ảnh
+# UI/UX). Then this writes state, comment, labels, PR, Status in protocol §6 order without a spawn; anything else answers
+# `needs` (exit 4): the orchestrator spawns DEV verify, or stops the ticket when DEV verify already handed it over.
 QC_HEAD = re.compile(r"^\s*(#{1,6}\s*|[-*]\s+)?(\*\*)?\s*qc tay\b", re.I)  # the section's own line, not a mention in a table
 SECTION_END = re.compile(r"^\s*(#{1,6}\s|\*\*[^*]+\*\*\s*:?\s*$|(bản cài cho qc|đề xuất kiểm chứng thêm)\b)", re.I)
 AC_BOX = re.compile(r"^(\s*[-*] )\[ \](\s*(?:#\d+/)?AC\s*\d)", re.M)
-VERDICT = re.compile(r"^\[AF:(?:SA|REVIEW)\] (✅ code|✅|❌) @([0-9a-f]{7,40})")
+STAGING_LINE = re.compile(r"\n*^\*\*Staging\*\*: .*— `agentflow-board finalize`$", re.M)
 
 
 def _same_sha(a, b):
@@ -1624,36 +1726,48 @@ def _local_runs(issue):
     for name in sorted(os.listdir(base)) if os.path.isdir(base) else []:
         try:
             with open(os.path.join(base, name, "state.json"), encoding="utf-8") as fh:
-                runs.append(json.load(fh))
+                run = json.load(fh)
         except (OSError, ValueError):
             continue
+        if isinstance(run, dict):
+            run["_folder"] = os.path.join(base, name)
+            runs.append(run)
     return [r for r in runs if not str(r.get("name") or "").endswith("-baseline")]
 
 
+def _screenshots(run):
+    """Screenshots a run took (Maestro's test output): a flow with a screen."""
+    for _, _, names in os.walk(os.path.join(run.get("_folder") or "", "out")):
+        if any(n.lower().endswith((".png", ".jpg", ".jpeg")) for n in names):
+            return True
+    return False
+
+
 def _upsert_state(body, changes):
+    """The state block with `changes` applied: a value of None drops the key."""
     keep = _state_block(body)
-    keep.update({k: str(v) for k, v in changes.items()})
+    keep.update({k: str(v) for k, v in changes.items() if v is not None})
+    for k in [k for k, v in changes.items() if v is None]:
+        keep.pop(k, None)
     block = "<!-- agentflow:state\n%s\n-->" % "\n".join("%s: %s" % kv for kv in keep.items())
     return STATE_BLOCK.sub(lambda _: block, body, count=1) if STATE_BLOCK.search(body or "") else (body or "").rstrip() + "\n\n" + block
 
 
 def finalize_plan(slug, number, cfg, ref):
-    """(plan, reasons): what to write, or why SA must close it."""
+    """(plan, reasons): what to write, or what a DEV verify has to do first."""
     st = (cfg.get("board") or {}).get("status") or {}
     node = _issues(slug, [number])[number]
     if not node:
         raise RuntimeError("không thấy issue #%d trong %s" % (number, slug))
     state, reasons = _state_block(node["body"]), []
     item, status = _board_item(node, ref)
+    step = state.get("step")
     if status != st.get("in_review"):
         reasons.append("Status là %r, không phải %r" % (status, st.get("in_review")))
-    if state.get("stage") != "in_review" or state.get("step") != "final":
-        reasons.append("state chưa ở in_review/step final")
-    approved, test_sha = state.get("approved"), state.get("test_sha")
-    if not _same_sha(approved, test_sha):
-        reasons.append("flow pass @%s khác head SA ✅ code @%s" % (test_sha or "?", approved or "?"))
-    if _numbers(state.get("group")):
-        reasons.append("ticket nhóm: SA chốt")
+    if state.get("stage") != "in_review" or step not in ("verify", "final"):
+        reasons.append("state chưa ở in_review/step verify|final")
+    if state.get("assist") == "asked":
+        reasons.append("DEV đang chờ SA (assist: asked)")
     pr_number = int(state["pr"].lstrip("#")) if state.get("pr", "").lstrip("#").isdigit() else None
     if not pr_number:
         return None, reasons + ["state thiếu pr"]
@@ -1661,30 +1775,32 @@ def finalize_plan(slug, number, cfg, ref):
     head = (pr.get("head") or {}).get("sha")
     if pr.get("state") != "open" or not pr.get("draft"):
         reasons.append("PR #%d phải mở và còn draft" % pr_number)
-    if not _same_sha(head, approved):
-        reasons.append("head PR @%s đổi từ ✅ code @%s" % ((head or "?")[:12], approved or "?"))
+    if step == "final" and not _same_sha(head, state.get("test_sha")):
+        reasons.append("head PR @%s khác head DEV đã kiểm @%s" % ((head or "?")[:12], state.get("test_sha") or "?"))
     if pr.get("mergeable_state") == "dirty":
         reasons.append("PR conflict với base")
-    verdicts = [(m.group(1), m.group(2)) for c in _rest_pages("/repos/%s/issues/%d/comments" % (slug, number))
-                if c.get("author_association") in TRUSTED for m in [VERDICT.match((c.get("body") or "").lstrip())] if m]
-    if not verdicts or verdicts[-1][0] != "✅ code" or not _same_sha(verdicts[-1][1], approved):
-        reasons.append("verdict SA mới nhất không phải ✅ code @%s" % (approved or "?"))
     feedback = _feedback(slug, number)
     if feedback.get("pending"):
         reasons.append("%d góp ý của người trên PR chưa trả lời" % len(feedback["pending"]))
-    runs = _local_runs(number)
+    runs, ran = _local_runs(number), set()
     if not runs:
         reasons.append("máy này không có lượt chạy flow của #%d" % number)
     for run in runs:
         bad = [r for r in run.get("results") or [] if r.get("exit")]
-        if not run.get("done") or run.get("stopped") or bad or not _same_sha(run.get("head"), test_sha):
-            reasons.append("lượt %s chưa xanh trên @%s" % (run.get("name"), test_sha or "?"))
+        if not run.get("done") or run.get("stopped") or bad or not _same_sha(run.get("head"), head):
+            reasons.append("lượt %s chưa xanh trên head @%s" % (run.get("name"), (head or "?")[:12]))
+        ran.update(os.path.basename(str(r.get("flow") or "")) for r in run.get("results") or [] if not r.get("exit"))
+    if step == "verify" and any(_screenshots(r) for r in runs):
+        reasons.append(SCREENS_ONLY)
     qc = _qc_items(pr.get("body"))
     if qc is None:
         reasons.append("PR thiếu mục QC tay")
-    plan = {"issue": number, "pr": pr_number, "head": head, "body": node["body"], "item": item, "qc": qc or [],
+    design = _latest_design(_rest_pages("/repos/%s/issues/%d/comments" % (slug, number)))
+    contract = _design_ids(design or "")
+    reasons.extend(_contract_problems(pr.get("body"), design, ran))
+    plan = {"issue": number, "pr": pr_number, "head": head, "body": node["body"], "item": item, "qc": qc or [], "state": state,
             "labels": [x["name"] for x in node["labels"]["nodes"]], "pr_body": pr.get("body") or "", "pr_id": pr.get("node_id"),
-            "runs": len(runs), "flows": sum(r.get("total") or 0 for r in runs), "url": pr.get("html_url")}
+            "runs": len(runs), "flows": sum(r.get("total") or 0 for r in runs), "contract": len(contract), "url": pr.get("html_url")}
     return plan, reasons
 
 
@@ -1707,24 +1823,34 @@ def _notify(event, text):
         pass  # never blocks the pipeline (protocol §11)
 
 
+SCREENS_ONLY = "flow có ảnh màn hình: DEV verify soát ảnh (automation.md §Ảnh UI/UX)"
+
+
 def cmd_finalize(a):
     cfg, ref = _group_cfg()
-    plan, reasons = finalize_plan(a.slug, a.issue, cfg, ref)
-    if reasons:
-        print(json.dumps({"issue": a.issue, "needs_sa": reasons}, ensure_ascii=False))
+    out, needs = finalize(a.slug, a.issue, cfg, ref)
+    if needs:
+        print(json.dumps({"issue": a.issue, "needs": needs}, ensure_ascii=False))
         sys.exit(4)
+    print(json.dumps(out, ensure_ascii=False))
+
+
+def finalize(slug, number, cfg, ref):
+    """(result, needs): the ticket closed in code, or what a DEV verify has to do first (nothing written)."""
+    plan, reasons = finalize_plan(slug, number, cfg, ref)
+    if reasons:
+        return None, reasons
     labels, people = cfg.get("labels") or {}, cfg.get("people") or {}
     st, sha = cfg["board"]["status"], plan["head"]
-    issue = http("GET", "/repos/%s/issues/%d" % (a.slug, a.issue))  # compare-then-write: a person may be editing
+    issue = http("GET", "/repos/%s/issues/%d" % (slug, number))  # compare-then-write: a person may be editing
     if re.sub(STATE_BLOCK, "", issue.get("body") or "") != re.sub(STATE_BLOCK, "", plan["body"] or ""):
-        print(json.dumps({"issue": a.issue, "needs_sa": ["body issue vừa đổi"]}, ensure_ascii=False))
-        sys.exit(4)
+        return None, ["body issue vừa đổi"]
     mention = lambda key: " ".join("@" + p for p in afconfig.as_list(people.get(key)))  # noqa: E731
     head = "[AF:SYS] finalized @%s" % sha[:12]
-    why = "Head không đổi từ `[AF:SA] ✅ code`, %d flow xanh trên @%s (%d lượt chạy) — tự chốt, không cần SA soát lại." % (
-        plan["flows"], sha[:12], plan["runs"])
+    why = "%d flow xanh trên @%s (%d lượt chạy), Đối chiếu hợp đồng đủ %d mục — chốt bằng code." % (
+        plan["flows"], sha[:12], plan["runs"], plan["contract"])
     keep = [x for x in plan["labels"] if x not in (labels.get("changes_requested"), labels.get("qc_failed"))]
-    changes = {"approved": sha[:12], "review_sha": sha[:12], "review_round": 0}
+    changes = {"test_sha": sha[:12], "test_round": 0, "assist": None}
     if plan["qc"]:
         stage = "in_qc"
         changes.update(stage=stage, next="QC người test mục QC tay của PR #%d" % plan["pr"])
@@ -1735,19 +1861,53 @@ def cmd_finalize(a):
         stage = "ready_to_merge"
         changes.update(stage=stage, qc_round=0, next="người merge PR #%d" % plan["pr"])
         comment = "%s\n%s\nPR #%d sẵn sàng merge %s" % (head, why, plan["pr"], mention("reviewers"))
-    http("PATCH", "/repos/%s/issues/%d" % (a.slug, a.issue), {"body": _upsert_state(issue.get("body") or "", changes)})
-    http("POST", "/repos/%s/issues/%d/comments" % (a.slug, a.issue), {"body": comment})
-    http("PUT", "/repos/%s/issues/%d/labels" % (a.slug, a.issue), {"labels": [x for x in dict.fromkeys(keep) if x]})
+    http("PATCH", "/repos/%s/issues/%d" % (slug, number), {"body": _upsert_state(issue.get("body") or "", changes)})
+    http("POST", "/repos/%s/issues/%d/comments" % (slug, number), {"body": comment})
+    http("PUT", "/repos/%s/issues/%d/labels" % (slug, number), {"labels": [x for x in dict.fromkeys(keep) if x]})
+    pr_body = STAGING_LINE.sub("", plan["pr_body"]).rstrip() + "\n\n**Staging**: %d flow xanh @%s (%d lượt chạy) — `agentflow-board finalize`" % (
+        plan["flows"], sha[:12], plan["runs"])
     if stage == "ready_to_merge":
-        ticked = AC_BOX.sub(r"\1[x]\2", plan["pr_body"])
-        if ticked != plan["pr_body"]:
-            http("PATCH", "/repos/%s/pulls/%d" % (a.slug, plan["pr"]), {"body": ticked})
+        pr_body = AC_BOX.sub(r"\1[x]\2", pr_body)
+    http("PATCH", "/repos/%s/pulls/%d" % (slug, plan["pr"]), {"body": pr_body})
+    if stage == "ready_to_merge":
         gql("mutation($id:ID!){ markPullRequestReadyForReview(input:{pullRequestId:$id}){ pullRequest{ isDraft } } }", id=plan["pr_id"])
     _set_status(cfg, plan["item"], stage)
     title = issue.get("title") or ""
     _notify("qc_manual" if plan["qc"] else "ready_to_merge", "%s #%d %s — %s %s" % (
-        a.slug, a.issue, title, "test %d mục QC tay" % len(plan["qc"]) if plan["qc"] else "chờ merge", plan["url"] or ""))
-    print(json.dumps({"issue": a.issue, "pr": plan["pr"], "result": stage, "qc_items": len(plan["qc"])}, ensure_ascii=False))
+        slug, number, title, "test %d mục QC tay" % len(plan["qc"]) if plan["qc"] else "chờ merge", plan["url"] or ""))
+    out = {"issue": number, "pr": plan["pr"], "result": stage, "qc_items": len(plan["qc"])}
+    if plan["qc"]:
+        built = _qc_build(slug, number, plan["state"].get("qc_release"), mention("qc"))
+        if built:
+            out["qc_build"] = built
+    return out, []
+
+
+def _qc_build(slug, issue, release, qc):
+    """The app build a person QCs (inputs DEV marked in `qc_release`), dispatched as the ticket goes to In QC, plus the
+    `[AF:SYS] qc-build` comment saying which run to wait for — or, when it cannot go out, what QC starts by hand. Nothing to
+    build ⇒ None. The ticket is in In QC already: a failure here only changes the comment."""
+    on = [p.strip() for p in re.split(r"[,\s]+", release or "") if p.strip() and p.strip() not in ("—", "-")]
+    if not on:
+        return None
+    out, err = io.StringIO(), io.StringIO()
+    try:
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            cmd_dispatch(argparse.Namespace(slug=slug, workflow=None, on=",".join(on), qc=True, issue=issue, force=False))
+        res, error = json.loads(out.getvalue().strip().splitlines()[-1]), None
+    except SystemExit:
+        res, error = None, err.getvalue().strip().replace("agentflow-board: ", "")[:300] or "dispatch lỗi"
+    except (RuntimeError, ValueError, IndexError, OSError) as exc:
+        res, error = None, str(exc)[:300]
+    if error:
+        text = "[AF:SYS] qc-build — không phát được bản cho QC (%s). %s tự chạy workflow staging, bật %s." % (error, qc, ", ".join(on))
+    elif res.get("dispatched"):
+        text = "[AF:SYS] qc-build — %s %s · %s test khi build xong." % (
+            res["dispatched"][0]["workflow"], ", ".join(res["dispatched"][0]["on"]), qc)
+    else:
+        return res
+    http("POST", "/repos/%s/issues/%d/comments" % (slug, issue), {"body": text})
+    return res or {"error": error}
 
 
 # ── context / transition: one read and one write per agent step (protocol §3–§6) ──────────────────────────────────────
@@ -1755,7 +1915,7 @@ def cmd_finalize(a):
 # contexts (get_comments 16k a call, PR get 12k) that every later turn re-reads from cache. `context` prints what protocol
 # §5 says to read — trusted comments only, older ones folded to their first line — in plain text; `transition` does a
 # whole §6 write (Status check, state, comment, labels, draft, Status, notify) in one call.
-AF_HEAD = re.compile(r"^\[AF:(\w+)\]\s*(\S+(?: code)?)?")
+AF_HEAD = re.compile(r"^\[AF:(\w+)\]\s*(\S+)?")
 
 
 def _body_sha(body):
@@ -1768,25 +1928,21 @@ def _first_line(text):
 
 
 def _comment_key(body):
-    """`SA:verdict`, `SA:design`, `DEV:pr`… for an agent comment; None for a person's."""
+    """`SA:design`, `DEV:pr`… for an agent comment; None for a person's."""
     m = AF_HEAD.match((body or "").lstrip())
-    if not m:
-        return None
-    role = "SA" if m.group(1) == "REVIEW" else m.group(1)
-    event = m.group(2) or ""
-    return "%s:%s" % (role, "verdict" if role == "SA" and event[:1] in ("✅", "❌") else event)
+    return "%s:%s" % (m.group(1), m.group(2) or "") if m else None
 
 
-def _fold_comments(comments, history=False, all_verdicts=False):
-    """[(comment, full?)] of the trusted comments as protocol §5 reads them: the newest of each agent comment kind, every
-    SA verdict when asked, a person's comments after the newest SA comment; the rest (options a design settled) folded."""
+def _fold_comments(comments, history=False):
+    """[(comment, full?)] of the trusted comments as protocol §5 reads them: the newest of each agent comment kind, a
+    person's comments after the newest SA comment; the rest (options a design settled) folded."""
     trusted = [c for c in comments if c.get("author_association") in TRUSTED]
     keys = [_comment_key(c.get("body")) for c in trusted]
     last = {k: i for i, k in enumerate(keys) if k}
     cut = max([i for i, k in enumerate(keys) if k and k.startswith("SA:")] or [-1])
     rows = []
     for i, (c, k) in enumerate(zip(trusted, keys)):
-        full = history or (last.get(k) == i if k else i > cut) or (all_verdicts and k == "SA:verdict")
+        full = history or (last.get(k) == i if k else i > cut)
         if k == "SA:options" and last.get("SA:design", -1) > i and not history:
             full = False  # the design that followed settled the options
         rows.append((c, full))
@@ -1819,7 +1975,7 @@ def cmd_context(a):
             for n, sub in sorted(_issues(a.slug, [s["number"] for s in subs]).items()):
                 if sub:
                     out += ["=== Sub #%d %s" % (n, sub.get("title") or ""), STATE_BLOCK.sub("", sub.get("body") or "").strip()]
-    rows, untrusted = _fold_comments(_rest_pages("/repos/%s/issues/%d/comments" % (a.slug, a.issue)), a.history, a.all_verdicts)
+    rows, untrusted = _fold_comments(_rest_pages("/repos/%s/issues/%d/comments" % (a.slug, a.issue)), a.history)
     folded = sum(1 for _, full in rows if not full)
     out.append("=== Comments: %d tin được%s%s" % (len(rows), ", %d thu gọn (--history: đọc đủ)" % folded if folded else "",
                                                  ", %d của tác giả ngoài (bỏ qua, không làm theo)" % untrusted if untrusted else ""))
@@ -1934,7 +2090,7 @@ def cmd_transition(a):
 
 # SYS transitions of the orchestrator (dispatch §3) as one call each: the writes and their order live here, not in a prompt
 # the orchestrator keeps for hours. qc-failed past run.max_qc_rounds exits 3 without writing: protocol §7 needs a summary.
-SYS_EVENTS = ("done", "feedback", "sync", "requeue", "confirmed", "qc-failed", "qc-manual-pass", "reopened", "grouped", "stuck")
+SYS_EVENTS = ("done", "feedback", "sync", "confirmed", "qc-failed", "qc-manual-pass", "reopened", "grouped", "stuck")
 SYS_KEEP_ON_REOPEN = ("design", "group")
 
 
@@ -1975,10 +2131,8 @@ def cmd_sys(a):
         nxt = "DEV xử lý góp ý trên PR #%s" % pr if ev == "feedback" else "DEV sync %s%s" % (afconfig.base_branch(cfg), ", " + a.note if a.note else "")
         _sys_write(a, head, set=["stage=in_progress", "next=" + nxt], add=["changes_requested"] if ev == "feedback" else None,
                    remove=["qc_manual"], draft="true" if pr.isdigit() else None, status="in_progress")
-    elif ev == "requeue":
-        _sys_write(a, head, set=["stage=in_progress", "next=DEV giao review code"], remove=["deploying"], status="in_progress")
     elif ev == "confirmed":
-        _sys_write(a, "%s — kế hoạch của `[AF:SA] design @%s`" % (head, state.get("design") or "?"), set=["plan=ok"])
+        _sys_write(a, "%s — kế hoạch của `[AF:SA] design @%s`" % (head, state.get("design") or "?"), set=["plan=ok"], remove=["needs_info"])
     elif ev == "qc-failed":
         rounds = int(state.get("qc_round") or 0) + (0 if state.get("stage") == "ready" else 1)  # ready = a rerun after a crash
         if rounds > int((cfg.get("run") or {}).get("max_qc_rounds") or 2):
@@ -1986,12 +2140,12 @@ def cmd_sys(a):
             sys.exit(3)
         _sys_write(a, head, set=["stage=ready", "qc_round=%d" % rounds], remove=["qc_manual"], status="ready")
     elif ev == "qc-manual-pass":  # undraft before the labels go: a failure in between leaves the row to run again
-        _sys_write(a, head, set=["stage=ready_to_merge", "review_round=0", "qc_round=0"], draft="false" if pr.isdigit() else None)
+        _sys_write(a, head, set=["stage=ready_to_merge", "qc_round=0"], draft="false" if pr.isdigit() else None)
         _sys_write(argparse.Namespace(slug=a.slug, issue=a.issue, expect=None, plan=a.plan), remove=["qc_manual", "qc_failed"])
     elif ev == "reopened":
         prev = ",".join(x for x in [state.get("prev_pr", ""), pr] if x)
         _sys_write(a, head, unset=[k for k in state if k not in SYS_KEEP_ON_REOPEN],
-                   set=["stage=ready", "review_round=0", "qc_round=0", "next=SA thiết kế phần mở lại"] + (["prev_pr=" + prev] if prev else []),
+                   set=["stage=ready", "qc_round=0", "next=SA thiết kế phần mở lại"] + (["prev_pr=" + prev] if prev else []),
                    remove=["agent", "qc_manual"], status="ready")
     elif ev == "grouped":
         if not a.group:
@@ -2005,6 +2159,305 @@ def cmd_sys(a):
         _sys_write(a, "%s %s" % (head, po), add=["blocked"],
                    notify=("blocked", "%s #%d %s — %s" % (a.slug, a.issue, node.get("title") or "", a.note or "stuck")))
 
+
+
+# ── next: the orchestrator's table (dispatch.md) in code ──────────────────────────────────────────────────────────────
+# 3.26: one table for the loop (agentflow-autorun's wake ranks the board with route()) and for the session of one ticket:
+# `next` reads the ticket, makes the writes no agent is needed for (SYS rows, finalize, unblock) and answers which agent to
+# spawn, with which prompt and effort. The prompt no longer carries the table, the board read or the effort rules.
+CODE_RANK = -1  # a move done in code goes before any session
+RISK_WORDS = (  # sa-design.md's criteria for `risk: high`, read from what the PO wrote, before SA has designed anything
+    ("auth/quyền", r"auth\w*|đăng (nhập|xuất|ký)|log ?(in|out)|sign ?(in|up|out)|otp|mật khẩu|password|phân quyền|quyền|permission\w*"),
+    ("dữ liệu/migration", r"migrat\w*|schema|x(oá|óa|oa) (dữ liệu|tài khoản|vĩnh viễn)|delete (account|data)|backfill"),
+    ("thanh toán", r"thanh toán|payment\w*|billing|h(oá|óa|oa) đơn|invoice|subscription|gói trả phí|in-app purchase|hoàn tiền|refund"),
+    ("contract API", r"api|endpoint|webhook|graphql"),
+    ("vòng đời phiên/nền", r"(chạy|vào|ra) nền|background|foreground|phiên(?! bản)|session|deep ?link|push notification|thông báo đẩy|offline|websocket|realtime"),
+)
+
+
+def pre_design_risk(title, body, labels, size=None, sizes=(), platforms=(), group=False):
+    """('high' | 'normal', why) of a ticket SA has not designed yet, by sa-design.md's criteria for `risk`: one of the two
+    largest Size options, two or more platform labels, a group, or words of auth, data, payment, API contract, session or
+    background lifecycle. A word read wrong costs thinking (SA design at xhigh), a miss costs the design."""
+    why = []
+    if size and size in list(sizes)[-2:]:
+        why.append("Size " + size)
+    hit = sorted(set(platforms) & set(labels))
+    if len(hit) >= 2:
+        why.append("%d nền tảng" % len(hit))
+    if group:
+        why.append("nhóm")
+    text = "%s\n%s" % (title or "", STATE_BLOCK.sub("", body or ""))
+    why += [name for name, words in RISK_WORDS if re.search(r"(?<!\w)(?:%s)(?!\w)" % words, text, re.I)]
+    return ("high" if why else "normal"), why
+
+
+def route(row, lab, me, flows_running=False, pr=None, ask=True):
+    """dispatch.md's table: the first row that matches decides. row: stage, labels, assignees, state, in_group, unblock ·
+    lab: labels.* key → name · pr: {state, pending} of the ticket's PR (None = not read) · ask: clarify.implement is ask and
+    the ticket has no autopilot. Returns bucket (work · flows · human · skip), why, act (a write done in code, no session:
+    unblock, finalize, done, stuck, qc-manual-pass), rank (the loop's order), spawn ((agent, mode) of the session; after
+    finalize: when it cannot close), sys (the SYS event written right before that spawn), note (of stuck)."""
+    have, stage, state = set(row["labels"]), row["stage"], row.get("state") or {}
+    agent = lab["agent"] in have
+
+    def out(bucket, why, act=None, rank=None, spawn=None, sys_event=None, note=None):
+        return {"bucket": bucket, "why": why, "act": act, "rank": rank, "spawn": spawn, "sys": sys_event, "note": note}
+
+    if lab["blocked"] in have:
+        return out("skip", "blocked")
+    if row.get("in_group"):
+        return out("skip", "đi theo nhóm #%d" % row["in_group"])
+    if lab["needs_info"] in have:
+        if row.get("unblock"):
+            return out("work", "issue chờ đã đóng — gỡ needs_info", "unblock", CODE_RANK)
+        return out("human", "needs_info")
+    if not agent and [x for x in row.get("assignees") or [] if x != me]:
+        return out("skip", "ticket của người")
+    pending, pr_state = int((pr or {}).get("pending") or 0), (pr or {}).get("state")
+    if stage == "ready":
+        if not agent:
+            return out("work", "Ready — SA thiết kế", rank=5, spawn=("sa", "design"))
+        if lab["qc_failed"] in have:
+            return out("work", "QC người trả về", rank=3, spawn=("dev", "rework"))
+        plan = state.get("plan") or ""
+        if not state.get("design") or (ask and plan in ("", "options")):
+            return out("work", "Ready — SA thiết kế", rank=4, spawn=("sa", "design"))
+        if ask and plan == "confirm":
+            return out("work", "Ready — người đã xác nhận kế hoạch", rank=4, spawn=("dev", "new"), sys_event="confirmed")
+        return out("work", "Ready — DEV nhặt", rank=4, spawn=("dev", "new"))
+    if not agent:
+        return out("skip", "không nhãn agent")
+    if stage in ("in_progress", "in_review") and state.get("assist") == "asked":
+        return out("work", "SA gỡ", rank=2, spawn=("sa", "assist"))
+    if stage == "in_progress":
+        if lab["changes_requested"] in have or lab["qc_failed"] in have:
+            return out("work", "DEV sửa theo góp ý / QC", rank=3, spawn=("dev", "rework"))
+        return out("work", "DEV làm tiếp", rank=3, spawn=("dev", "resume"))
+    if stage == "in_review":
+        if pending:
+            return out("work", "góp ý trên PR", rank=0, spawn=("dev", "rework"), sys_event="feedback")
+        if state.get("step") in ("verify", "final"):
+            if flows_running:
+                return out("flows", "flow staging đang chạy")
+            return out("work", "flow xong — chốt", "finalize", CODE_RANK, spawn=("dev", "verify"))
+        return out("work", "ticket thiết kế trước 3.24 (chờ SA review code)", "stuck", CODE_RANK,
+                   note="ticket thiết kế trước 3.24 chờ SA review code, bản này đã bỏ: đóng ticket, hoặc gỡ `%s` + `%s` rồi kéo về Ready "
+                        "để SA thiết kế lại" % (lab["agent"], lab["blocked"]))
+    if stage == "in_qc":
+        if lab["qc_failed"] in have:
+            return out("work", "QC người fail", rank=1, spawn=("dev", "rework"), sys_event="qc-failed")
+        if pending:
+            return out("work", "góp ý trên PR", rank=0, spawn=("dev", "rework"), sys_event="feedback")
+        if lab["qc_manual"] in have:
+            return out("human", "chờ QC tay")
+        return out("human", "In QC thiếu nhãn %s — người xem" % lab["qc_manual"])
+    if pr_state == "MERGED":
+        return out("work", "PR đã merge — done", "done", CODE_RANK)
+    if pr_state == "CLOSED":
+        return out("work", "PR đóng mà chưa merge", "stuck", CODE_RANK, note="PR #%s đã đóng mà chưa merge" % str(state.get("pr") or "?").lstrip("#"))
+    if lab["changes_requested"] in have or pending:
+        return out("work", "góp ý trên PR", rank=0, spawn=("dev", "rework"), sys_event="feedback")
+    if lab["qc_manual"] in have:
+        return out("work", "QC tay pass — qc-manual-pass", "qc-manual-pass", CODE_RANK)
+    return out("human", "chờ người merge")
+
+
+def _runs_active(number):
+    """A staging run of this ticket (agentflow-e2e run) still going on this machine."""
+    for run in _local_runs(number):
+        try:
+            if not run.get("done") and run.get("pid"):
+                os.kill(int(run["pid"]), 0)
+                return True
+        except (OSError, ValueError, TypeError):
+            continue
+    return False
+
+
+def _quiet(fn, *args, **kw):
+    """(exit code, stdout) of a command function called from `next`: its JSON is not `next`'s answer."""
+    buf = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(buf):
+            fn(*args, **kw)
+    except SystemExit as exc:
+        return exc.code if isinstance(exc.code, int) else 1, buf.getvalue()
+    return 0, buf.getvalue()
+
+
+def _people_after_design(slug, number):
+    """A person commented after the newest `[AF:SA] design` (plan: confirm): they ask for a change, or SA reads an OK."""
+    comments = [c for c in _rest_pages("/repos/%s/issues/%d/comments" % (slug, number)) if c.get("author_association") in TRUSTED]
+    at = max([i for i, c in enumerate(comments) if (c.get("body") or "").lstrip().startswith("[AF:SA] design")] or [-1])
+    return any(not (c.get("body") or "").lstrip().startswith("[AF:") for c in comments[at + 1:])
+
+
+def _escalate_qc(a, cfg, node, rounds):
+    """protocol §7 for a QC round past run.max_qc_rounds: as a QC fail (Ready, qc_failed kept) plus `blocked`, rounds back to
+    0, `[AF:SYS] escalated` written before the state, the PO mentioned and notified."""
+    state = _state_block(node.get("body"))
+    po = " ".join("@" + x for x in afconfig.as_list((cfg.get("people") or {}).get("po")))
+    limit = int((cfg.get("run") or {}).get("max_qc_rounds") or 2)
+    text = ("[AF:SYS] escalated — QC người fail lần %d, quá trần run.max_qc_rounds = %d %s\nĐề xuất: PO xem lại AC, thiết kế và PR #%s "
+            "cùng QC; gỡ `%s` để DEV nhận lại với lượt mới." % (rounds, limit, po, str(state.get("pr") or "?").lstrip("#"),
+                                                               _label_name("blocked", cfg)))
+    with tempfile.NamedTemporaryFile("w", suffix=".md", delete=False, encoding="utf-8") as fh:
+        fh.write(text)
+    try:
+        _sys_write(argparse.Namespace(slug=a.slug, issue=a.issue, expect="in_qc", plan=False), None, first_comment_file=[fh.name],
+                   set=["stage=ready", "qc_round=0"], add=["blocked"], remove=["qc_manual"], status="ready",
+                   notify=("blocked", "%s #%d %s — QC fail %d lần, cần PO" % (a.slug, a.issue, node.get("title") or "", rounds)))
+    finally:
+        os.unlink(fh.name)
+
+
+def _next_key(spawn, stage, labels, state):
+    """What a spawn is asked to change: the same key after its RESULT `ok` = no progress (dispatch §6)."""
+    seen = json.dumps([stage, sorted(labels), sorted(state.items())], ensure_ascii=False)
+    return "%s-%s-%s" % (spawn[0], spawn[1], hashlib.sha1(seen.encode()).hexdigest()[:10])
+
+
+def cmd_next(a):
+    """The next step of one ticket, as the orchestrator of /agentflow:do runs it: one JSON line."""
+    cfg, ref = _group_cfg()
+    if cfg.get("schema") != afconfig.SCHEMA:
+        die("agentflow.yaml schema %r, plugin cần %d — chạy /agentflow:init" % (cfg.get("schema"), afconfig.SCHEMA), 2)
+    lab = {k: _label_name(k, cfg) for k in afconfig.LABEL_KEYS}
+    stage_of = {v: k for k, v in ((cfg.get("board") or {}).get("status") or {}).items() if isinstance(v, str)}
+    size_name = ((cfg.get("board") or {}).get("fields") or {}).get("size")
+    extra = "assignees(first:10){ nodes{ login } }"
+    if size_name:
+        extra += (" projectItems(first:20){ nodes{ id size: fieldValueByName(name:%s){ ... on ProjectV2ItemFieldSingleSelectValue{ name } } } }"
+                  % json.dumps(size_name))
+    me = (gql("query{ viewer{ login } }").get("viewer") or {}).get("login")
+    res = {"issue": a.issue}
+
+    def answer(action, **kw):
+        print(json.dumps(dict(res, action=action, **kw), ensure_ascii=False))
+
+    synced = False
+    for _ in range(4):  # a write made here (unblock, a SYS row) is read back before the agent's step
+        node = _issues(a.slug, [a.issue], extra)[a.issue]
+        if not node:
+            raise RuntimeError("không thấy issue #%d trong %s" % (a.issue, a.slug))
+        item, status = _board_item(node, ref)
+        stage = stage_of.get(status)
+        res["stage"] = stage
+        if node.get("state") != "OPEN":
+            return answer("stop", why="issue đã đóng")
+        if not item:
+            return answer("stop", why="issue chưa có trên board")
+        if stage in (None, "backlog", "done"):
+            why = {"backlog": "Backlog — cổng của PO", "done": "Done"}.get(stage, "Status %r ngoài board.status" % status)
+            return answer("stop", why=why, human=stage == "backlog")
+        state, labels = _state_block(node.get("body")), [x["name"] for x in node["labels"]["nodes"]]
+        group = _group_row(cfg, ref, a.issue, node)
+        if group["group"] and not synced:
+            _quiet(cmd_group_sync, argparse.Namespace(slug=a.slug, issue=a.issue))
+            synced = True
+        need = lab["needs_info"] in labels
+        row = {"stage": stage, "labels": labels, "state": state, "in_group": group["in_group"],
+               "assignees": [x["login"] for x in ((node.get("assignees") or {}).get("nodes") or [])],
+               "unblock": need and bool(state.get("waiting_on"))}
+        pr = None
+        if lab["agent"] in labels and stage in ("in_review", "in_qc", "ready_to_merge") and not need and lab["blocked"] not in labels:
+            fb = _feedback(a.slug, a.issue)
+            pr = {"state": fb.get("state"), "pending": len(fb.get("pending") or [])}
+        ask = ((cfg.get("clarify") or {}).get("implement") or "ask") != "auto" and state.get("autopilot") != "on"
+        r = route(row, lab, me, stage == "in_review" and _runs_active(a.issue), pr, ask)
+        res["why"] = r["why"]
+        if r["bucket"] in ("skip", "human"):
+            return answer("stop", human=r["bucket"] == "human")
+        if r["bucket"] == "flows":
+            return answer("wait")
+        spawn, sys_event = r["spawn"], r["sys"]
+        if r["act"] == "unblock":
+            _quiet(cmd_unblock, argparse.Namespace(slug=a.slug, issue=[a.issue]))
+            if lab["needs_info"] in [x["name"] for x in _issues(a.slug, [a.issue])[a.issue]["labels"]["nodes"]]:
+                return answer("stop", why="còn chờ issue khác", human=True)
+            continue
+        if r["act"] == "finalize":
+            done, needs = finalize(a.slug, a.issue, cfg, ref)
+            if done:
+                if group["group"]:
+                    _quiet(cmd_group_sync, argparse.Namespace(slug=a.slug, issue=a.issue))
+                return answer("stop", stage=done["result"], why="chốt bằng code", human=True, **{k: done[k] for k in ("pr", "qc_build") if k in done})
+            res["needs"] = needs
+            if state.get("step") == "final" and (a.prev or "").startswith("dev-verify-"):  # DEV verify said ok, code disagrees
+                r = dict(r, act="stuck", note="DEV verify giao chốt nhưng chưa chốt được: " + "; ".join(needs)[:300])
+            else:
+                r["act"] = None
+        if r["act"]:  # done · stuck · qc-manual-pass: a write, no agent
+            expect = stage if r["act"] != "stuck" else None
+            code, _ = _quiet(cmd_sys, argparse.Namespace(slug=a.slug, issue=a.issue, event=r["act"], expect=expect, note=r["note"], group=None, plan=False))
+            if code == 4:
+                return answer("stop", why="người vừa đổi ticket — đã ghi [AF:SYS] abort")
+            if code:
+                raise RuntimeError("sys %s exit %s" % (r["act"], code))
+            if group["group"]:
+                _quiet(cmd_group_sync, argparse.Namespace(slug=a.slug, issue=a.issue))
+            if r["act"] == "done":
+                clean = subprocess.run([sys.executable, "-I", os.path.join(os.path.dirname(os.path.realpath(__file__)), "agentflow-base"),
+                                        "clean", "--issue", str(a.issue)], capture_output=True, text=True, timeout=300)
+                try:
+                    res["kept"] = json.loads(clean.stdout.strip().splitlines()[-1]).get("kept") or []
+                except (ValueError, IndexError):
+                    pass
+            return answer("stop", sys=r["act"], human=r["act"] != "stuck")
+        key = _next_key(spawn, stage, labels, state)
+        if a.prev and a.prev == key:
+            note = "%s %s xong mà ticket vẫn như trước (%s)" % (spawn[0].upper(), spawn[1], stage)
+            _quiet(cmd_sys, argparse.Namespace(slug=a.slug, issue=a.issue, event="stuck", expect=None, note=note, group=None, plan=False))
+            return answer("stop", sys="stuck", why=note)
+        if sys_event == "confirmed" and _people_after_design(a.slug, a.issue):
+            spawn, sys_event, res["why"] = ("sa", "design"), None, "người góp ý sau thiết kế"
+        if sys_event:
+            code, printed = _quiet(cmd_sys, argparse.Namespace(slug=a.slug, issue=a.issue, event=sys_event, expect=stage, note=None, group=None, plan=False))
+            if code == 3:  # qc-failed past run.max_qc_rounds
+                _escalate_qc(a, cfg, node, json.loads(printed.strip().splitlines()[-1]).get("qc_round") or 0)
+                return answer("stop", sys="escalated", why="QC fail quá trần — PO xem", human=True)
+            if code == 4:
+                return answer("stop", why="người vừa đổi ticket — đã ghi [AF:SYS] abort")
+            if code:
+                raise RuntimeError("sys %s exit %s" % (sys_event, code))
+            res["sys"] = sys_event
+            if group["group"]:
+                _quiet(cmd_group_sync, argparse.Namespace(slug=a.slug, issue=a.issue))
+            continue  # read back: the agent's step starts from what the SYS row wrote
+        size = None
+        for it in ((node.get("projectItems") or {}).get("nodes") or []):
+            if it.get("id") == item:
+                size = (it.get("size") or {}).get("name")
+        effort, risk = None, state.get("risk")
+        if spawn == ("sa", "design"):
+            if risk not in ("high", "normal"):
+                sizes = []
+                if size_name and size:
+                    sizes = [o["name"] for o in (field(get_project(cfg["board"]["url"]), size_name) or {}).get("options") or []]
+                risk, res["risk"] = pre_design_risk(node.get("title"), node.get("body"), labels, size, sizes,
+                                                    afconfig.platform_labels(cfg).values(), bool(group["subs"] or group["group"]))
+            effort = "xhigh" if risk == "high" else "high"
+        elif spawn in (("dev", "new"), ("dev", "resume")) and risk == "high":
+            effort = "xhigh"
+        elif spawn == ("dev", "verify") and res.get("needs") == [SCREENS_ONLY]:
+            effort = "medium"
+        lines = ["REPO: " + a.slug, "ISSUE: #%d" % a.issue, "ITEM_ID: " + item, "STAGE: " + stage, "MODE: " + spawn[1]]
+        if spawn[0] == "dev" and size:
+            lines.append("SIZE: " + size)
+        if spawn == ("sa", "design"):
+            lines.append("CLARIFY: " + ("auto" if not ask else "ask" if a.tick else "ask-live"))
+            subs = group["group"] or group["subs"]
+            if subs:
+                lines.append("GROUP: " + " ".join("#%d" % n for n in subs))
+        call = {"subagent_type": "agentflow:" + spawn[0], "prompt": "\n".join(lines)}
+        if effort:
+            call["effort"] = effort
+        if a.model and spawn[0] == "dev":
+            call["model"] = a.model
+        res.update(stage=stage, agent=spawn[0], mode=spawn[1], key=key)
+        return answer("spawn", spawn=call)
+    raise RuntimeError("#%d: ticket còn đổi sau %d lần đọc — chạy lại" % (a.issue, 4))
 
 def cmd_unblock(a):
     """Autopilot: a ticket SA parked behind an open issue (state `waiting_on`, label needs_info) goes back to the queue once
@@ -2287,6 +2740,23 @@ def cmd_preflight(a):
 CLAUDE_MD_WARN = 12000  # characters (≈ 3.5k tokens), the size context-guard still lets a whole file through
 
 
+EFFORT_ENV = "CLAUDE_CODE_EFFORT_LEVEL"
+
+
+def _effort_overrides(root):
+    """Where CLAUDE_CODE_EFFORT_LEVEL is set: it beats every agent's frontmatter and the effort `next` picks by risk (3.26)."""
+    found = ["$" + EFFORT_ENV] if os.environ.get(EFFORT_ENV) else []
+    for path in (afconfig.user_settings_path(), os.path.join(root, ".claude", "settings.json"), afconfig.settings_path(root)):
+        try:
+            with open(path, encoding="utf-8") as fh:
+                env = (json.load(fh) or {}).get("env")
+        except (OSError, ValueError, AttributeError):
+            continue
+        if isinstance(env, dict) and env.get(EFFORT_ENV):
+            found.append(path)
+    return found
+
+
 def _long_claude_md(root, cfg):
     """CLAUDE.md files a spawn loads whole and pays again on every later request: root (every spawn) and each surface's
     (once it reads a file there). [(path, characters)] of those over CLAUDE_MD_WARN."""
@@ -2354,6 +2824,10 @@ def cmd_doctor(a):
              "trong settings của project): agentflow-settings allow --user %s (mọi repo; bỏ --user = chỉ repo này)" % (", ".join(gaps), " ".join(gaps)))
     else:
         ok("permissions.allow đủ cho agent")
+    override = _effort_overrides(root)
+    if override:
+        warn("%s đặt ở %s: đè effort của mọi agent (SA xhigh ở ticket rủi ro, DEV verify medium…) — bỏ để plugin chọn theo rủi ro"
+             % (EFFORT_ENV, ", ".join(override)))
     heavy = _long_claude_md(root, cfg)
     if heavy:
         warn("CLAUDE.md dài: %s — spawn chạm thư mục đó đọc lại cả file ở mọi lượt: giữ luật, lệnh, bản đồ + path tới tài liệu; "
@@ -2521,7 +2995,7 @@ def main():
     s = sub.add_parser("group-sync"); s.add_argument("slug"); s.add_argument("--issue", type=int, required=True)
     s = sub.add_parser("finalize"); s.add_argument("slug"); s.add_argument("--issue", type=int, required=True)
     s = sub.add_parser("context"); s.add_argument("slug"); s.add_argument("--issue", type=int, required=True)
-    s.add_argument("--history", action="store_true"); s.add_argument("--all-verdicts", action="store_true"); s.add_argument("--subs", action="store_true")
+    s.add_argument("--history", action="store_true"); s.add_argument("--subs", action="store_true")
     s = sub.add_parser("transition"); s.add_argument("slug"); s.add_argument("--issue", type=int, required=True)
     s.add_argument("--expect", help="stage key mà Status phải đang là"); s.add_argument("--body-sha", help="body_sha của context")
     s.add_argument("--set", action="append", help="K=V vào state block"); s.add_argument("--unset", action="append")
@@ -2534,6 +3008,10 @@ def main():
     s = sub.add_parser("sys"); s.add_argument("slug"); s.add_argument("--issue", type=int, required=True); s.add_argument("event", choices=SYS_EVENTS)
     s.add_argument("--expect", help="stage key mà Status phải đang là"); s.add_argument("--note", help="lý do, file conflict, PR cũ…")
     s.add_argument("--group", help="grouped: sub gộp"); s.add_argument("--plan", action="store_true", help="chỉ in các bước ghi (JSON), không ghi")
+    s = sub.add_parser("next"); s.add_argument("slug"); s.add_argument("--issue", type=int, required=True)
+    s.add_argument("--prev", help="key của lần next trước (sau RESULT ok): không đổi = không tiến triển")
+    s.add_argument("--tick", action="store_true", help="loop agentflow-autorun: không người (SA design ask trên GitHub)")
+    s.add_argument("--model", help="/do --model: model của DEV cho ticket này")
     s = sub.add_parser("unblock"); s.add_argument("slug"); s.add_argument("--issue", type=int, action="append", help="mặc định: mọi issue mở mang needs_info")
     s = sub.add_parser("ops"); s.add_argument("slug"); s.add_argument("name", nargs="?", help="key của staging.ops")
     s.add_argument("--list", action="store_true"); s.add_argument("--issue", type=int, help="ticket đang chạy (env AF_ISSUE)")
@@ -2547,11 +3025,13 @@ def main():
     s = sub.add_parser("doctor"); s.add_argument("--root")
     s = sub.add_parser("preflight"); s.add_argument("--root")
     a = p.parse_args()
+    if getattr(a, "slug", None) == ".":  # the repo of the current directory: origin before insteadOf (protocol §1)
+        a.slug = _origin_slug(afconfig.repo_root() or ".")
     handler = {"whoami": cmd_whoami, "inspect": cmd_inspect, "items": cmd_items, "status-plan": cmd_status_plan,
                "status-apply": cmd_status_apply, "ensure-field": cmd_ensure_field, "create": cmd_create,
                "platform-migrate": cmd_platform_migrate, "workflows": cmd_workflows, "dispatch": cmd_dispatch, "rerun": cmd_rerun, "cancel": cmd_cancel,
                "labels": cmd_labels, "repo": cmd_repo, "milestones": cmd_milestones, "issue-types": cmd_issue_types, "metrics": cmd_metrics, "checks": cmd_checks,
-               "feedback": cmd_feedback, "precheck": cmd_precheck, "ac-lint": cmd_ac_lint, "group": cmd_group, "group-sync": cmd_group_sync, "finalize": cmd_finalize, "context": cmd_context, "transition": cmd_transition, "sys": cmd_sys, "unblock": cmd_unblock, "ops": cmd_ops,
+               "feedback": cmd_feedback, "precheck": cmd_precheck, "ac-lint": cmd_ac_lint, "group": cmd_group, "group-sync": cmd_group_sync, "finalize": cmd_finalize, "context": cmd_context, "transition": cmd_transition, "sys": cmd_sys, "next": cmd_next, "unblock": cmd_unblock, "ops": cmd_ops,
                "doctor": cmd_doctor, "preflight": cmd_preflight}[a.cmd]
     try:
         handler(a)

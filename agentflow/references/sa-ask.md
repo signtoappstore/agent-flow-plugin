@@ -1,8 +1,8 @@
 # SA — Design chế độ ask (`CLARIFY: ask|ask-live`)
 
-`ask` (từ `/run`, người trả lời trên GitHub) · `ask-live` (từ `/do`, orchestrator hỏi trong terminal). Điểm cần chọn = điểm mơ hồ (`sa-design.md`) làm đổi kết quả: cách hiểu, phạm vi, hành vi người dùng thấy, giải pháp có đánh đổi thật; không hỏi điều tài liệu, `CLAUDE.md`, pattern sẵn có đã quyết. ≤ 4 điểm một lượt, mỗi điểm 2–4 phương án.
+`ask` (loop, người trả lời trên GitHub) · `ask-live` (`/do` có người, orchestrator hỏi trong terminal). Điểm cần chọn = điểm mơ hồ (`sa-design.md`) làm đổi kết quả: cách hiểu, phạm vi, hành vi người dùng thấy, giải pháp có đánh đổi thật; không hỏi điều tài liệu, `CLAUDE.md`, pattern sẵn có đã quyết. ≤ 4 điểm một lượt, mỗi điểm 2–4 phương án.
 
-Cả hai gắn `needs_info` khi chờ người (`/do` đứt giữa chừng thì `/run` không tự cho DEV làm); chỉ `ask` báo: mention `people.po` + `agentflow-notify needs_info …`. Đọc thêm `[AF:SA] options` mới nhất và lời đáp sau nó: comment của người, `[AF:SYS] decision` (người chọn trong terminal). DoR chặn thì vẫn `[AF:SA] ?`. Phần còn lại thay Viết/Ghi của `sa-design.md`:
+Cả hai gắn `needs_info` khi chờ người (`/do` đứt giữa chừng thì loop không tự cho DEV làm); chỉ `ask` báo: mention `people.po` + `agentflow-notify needs_info …`. Đọc thêm `[AF:SA] options` mới nhất và lời đáp sau nó: comment của người, `[AF:SYS] decision` (người chọn trong terminal). DoR chặn thì vẫn `[AF:SA] ?`. Phần còn lại thay Viết/Ghi của `sa-design.md`:
 
 1. **Chưa có options cho thiết kế này** (không có, hoặc cũ hơn `[AF:SPEC] refined`) và có điểm cần chọn → comment, rồi state `plan: options`; **không** gắn `labels.agent`:
    ```

@@ -69,7 +69,7 @@ Sau khi tạo: Settings → Workflows của board — bật **Item closed → St
 | `agent` | agentflow | 1D76DB | AgentFlow: ticket do agent xử lý |
 | `blocked` | blocked | B60205 | Bị chặn — lý do và người gỡ ở comment; gỡ label khi xong |
 | `needs_info` | needs-info | D93F0B | Thiếu thông tin — PO/người báo trả lời rồi gỡ label |
-| `changes_requested` | changes-requested | FBCA04 | SA/người yêu cầu sửa — DEV agent xử lý |
+| `changes_requested` | changes-requested | FBCA04 | SA gỡ DEV kẹt / người yêu cầu sửa — DEV xử lý |
 | `qc_failed` | qc-failed | E99695 | QC người trả về — DEV xem comment lỗi |
 | `qc_manual` | qc-manual | C5DEF5 | Chờ QC người test mục QC tay của PR trên staging |
 

@@ -1,0 +1,6 @@
+schema_version: "1.1"
+name: sa-assist
+description: "SA MODE=assist khi DEV kẹt vòng: nêu nguyên nhân gốc kèm file:line, không viết code, assist: done, trả DEV"
+tags: [agent]
+context:
+  scaffold_script: fixture.sh

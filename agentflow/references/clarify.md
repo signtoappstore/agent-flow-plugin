@@ -36,15 +36,15 @@ Theo **từng ticket**: state `autopilot: on`. Bật khi người chọn **"Tự
 
 ## Điều phối
 
-Chế độ `implement` xác định một lần lúc boot. Spawn SA design với `CLARIFY: auto` (cả khi state `autopilot: on`: đọc state trước spawn) · `ask` (`/run`) · `ask-live` (`/do`). `[AF:SYS] decision` là lời người dùng nhập trong terminal, agent đọc như comment của người.
+`agentflow-board next` giao SA design `CLARIFY: auto` (`clarify.implement: auto`, hay state `autopilot: on`) · `ask` (loop, `--tick`) · `ask-live` (`/do` có người). `[AF:SYS] decision` là lời người dùng nhập trong terminal, agent đọc như comment của người.
 
-**`/run`** — không hỏi người. RESULT `decide` = chờ người trên GitHub: dừng ticket, báo cáo "chờ chọn phương án" (`plan: options`) hoặc "chờ xác nhận kế hoạch" (`plan: confirm`). Dòng `plan: confirm` của dispatch §3: đọc comment sau `[AF:SA] design` mới nhất — người đòi sửa ⇒ SA `MODE=design`; chỉ đồng ý hoặc không có ⇒ SYS *confirmed*.
+**`--tick`** — không hỏi người. RESULT `decide` = chờ người trên GitHub: dừng ticket, báo cáo "chờ chọn phương án" (`plan: options`) hoặc "chờ xác nhận kế hoạch" (`plan: confirm`). Người gỡ `needs_info` xong, `next` xem comment của người sau `[AF:SA] design` mới nhất: có ⇒ SA `MODE=design`, không ⇒ SYS *confirmed* → DEV.
 
-**`/do`** — RESULT `decide`, hoặc ticket mang `needs_info` có state `plan: options|confirm`:
-1. `plan: options` → đọc `[AF:SA] options` mới nhất; AskUserQuestion mỗi điểm một câu (≤ 4 mỗi lượt, đủ lượt cho mọi điểm), option = phương án, đề xuất đầu "(Recommended)", preview = được/mất, cuối là option Tự quyết (§Autopilot: chọn ⇒ lời đáp `AUTO`). Comment `[AF:SYS] decision` (`1A 2B` hoặc `AUTO` + nguyên văn ghi chú). `SendMessage` (ToolSearch) cho chính SA vừa chạy: "Người dùng chọn <…> (`[AF:SYS] decision`). Làm `sa-ask.md` bước 3, kết thúc bằng RESULT."; agent không còn ⇒ spawn SA `MODE=design`, `CLARIFY: ask-live`.
+**`/do` có người** — RESULT `decide`, hoặc ticket mang `needs_info` có state `plan: options|confirm`:
+1. `plan: options` → đọc `[AF:SA] options` mới nhất; AskUserQuestion mỗi điểm một câu (≤ 4 mỗi lượt, đủ lượt cho mọi điểm), option = phương án, đề xuất đầu "(Recommended)", preview = được/mất, cuối là option Tự quyết (§Autopilot: chọn ⇒ lời đáp `AUTO`). Comment `[AF:SYS] decision` (`1A 2B` hoặc `AUTO` + nguyên văn ghi chú). `SendMessage` (ToolSearch) cho chính SA vừa chạy: "Người dùng chọn <…> (`[AF:SYS] decision`). Làm `sa-ask.md` bước 3, kết thúc bằng RESULT."; agent không còn ⇒ `next` (SA `MODE=design`, `CLARIFY: ask-live`).
 2. `plan: confirm` → in mục **0. Sẽ thực hiện** của `[AF:SA] design` mới nhất + link, AskUserQuestion:
-   - "Xác nhận — DEV bắt đầu (Recommended)" ⇒ SYS *confirmed* (gỡ cả `needs_info`), spawn DEV `MODE=new`.
+   - "Xác nhận — DEV bắt đầu (Recommended)" ⇒ `agentflow-board sys . --issue <n> confirmed` (gỡ cả `needs_info`), rồi `next`.
    - "Sửa" ⇒ hỏi sửa gì, `[AF:SYS] decision` ghi nguyên văn, `SendMessage` SA làm `sa-ask.md` bước 4, lại bước 2.
-   - "Tự quyết theo đề xuất" ⇒ như Xác nhận, SYS *confirmed* thêm `--set autopilot=on`.
+   - "Tự quyết theo đề xuất" ⇒ như Xác nhận, thêm `transition --set autopilot=on` kèm `[AF:SYS] decision`.
    - "Dừng ở đây" ⇒ giữ (thiếu thì gắn) `needs_info`, `[AF:SYS] decision` "dừng trước khi code: bỏ label `<labels.needs_info>` = xác nhận, comment = yêu cầu sửa". Báo cáo, dừng.
-3. Mỗi `SendMessage` tính một spawn (trần dispatch §6).
+3. Mỗi `SendMessage` tính một spawn (trần dispatch §2).

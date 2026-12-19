@@ -13,8 +13,8 @@ back, so a run can run again or be killed at any point. No database outside GitH
   plan <owner/repo> --map FILE [--base REF] [--feature F | --focus TEXT] [--lenses L,L] [--out DIR]
                                             the run's work, one JSON line: paused, campaign tickets by stage, `promote` (Backlog
                                             tickets `improve.auto_ready` lets go to Ready, within `improve.wip`), `action`
-                                            (verify · audit · reaudit · focus · idle: feature, lenses, why), `pipeline` (false
-                                            when the agentflow-autorun launchd job drives the board), `digest_due`; --out
+                                            (verify · audit · reaudit · focus · idle: feature, lenses, why), `autorun` (the
+                                            agentflow-autorun launchd job drives the board), `digest_due`; --out
                                             writes DIR/plan.json (areas to test, why, last cells per role) and DIR/known.md
                                             (fingerprints already filed or noted) for the auditors
   record <owner/repo> --feature F[,F] --kind audit|verify|focus --sha SHA [--ready LEVEL] [--index FILE] [--run FILE]
@@ -549,14 +549,15 @@ def plan(bd, cfg, root, slug, areas, base_ref, today=None, feature=None, focus=N
     wanted = [x for x in wanted if x in ("qa", "ux", "product", "arch")]
     if wanted and res["action"]["kind"] in ("audit", "reaudit", "focus"):
         res["action"]["lenses"] = wanted  # the person's lenses; a verify stays qa
-    res["pipeline"] = not autorun_installed(root)
+    res["autorun"] = autorun_installed(root)  # the run never moves tickets itself: only the loop does (3.25)
     res["digest_due"] = state.get("digest") != (today or dt.date.today().isoformat())
     res["_ctx"] = {"state": state, "nodes": nodes, "features": features}
     return res
 
 
 def autorun_installed(root):
-    """The agentflow-autorun launchd job drives this repo's board (one fresh session a round): a run leaves SA/DEV to it."""
+    """The agentflow-autorun launchd job drives this repo's board (one fresh session a ticket). False ⇒ the run's report says
+    how to install it: tickets the run sends to Ready move only through that loop."""
     main = os.path.realpath(afconfig.main_root(root) or root)
     key = re.sub(r"[^A-Za-z0-9]+", "-", os.path.basename(main.rstrip("/")) or "repo").strip("-").lower()  # = autorun job_key
     return os.path.exists(os.path.expanduser("~/Library/LaunchAgents/com.agentflow.autorun.%s.plist" % key))

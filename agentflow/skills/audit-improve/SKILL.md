@@ -1,12 +1,12 @@
 ---
 name: audit-improve
-description: "Kiểm thử và cải tiến sản phẩm theo từng tính năng, chạy nhiều ngày: tester chạy ma trận vùng × role trên staging (đúng quyền, bị chặn đúng quyền, xác minh lỗi đã sửa, bằng chứng ảnh/log), rồi hội chẩn ux (giao diện, trải nghiệm, mức Prototype/Beta/Production), product (ma sát, RICE), arch (nguyên nhân gốc, code khó bảo trì) → ticket Backlog dưới issue chiến dịch giữ Tính năng, Bản đồ phủ, Sổ phát hiện. Gõ lệnh = một lượt có người (chọn mục theo clarify.task); tick = launchd, không người. Bug khớp improve.auto_ready tự vào Ready; SA/DEV do autorun, chưa cài thì lượt chạy /agentflow:run. Không bao giờ merge."
+description: "Kiểm thử và cải tiến sản phẩm theo từng tính năng, chạy nhiều ngày: tester chạy ma trận vùng × role trên staging (đúng quyền, bị chặn đúng quyền, xác minh lỗi đã sửa, bằng chứng ảnh/log), rồi hội chẩn ux (giao diện, trải nghiệm, mức Prototype/Beta/Production), product (ma sát, RICE), arch (nguyên nhân gốc, code khó bảo trì) → ticket Backlog dưới issue chiến dịch giữ Tính năng, Bản đồ phủ, Sổ phát hiện. Gõ lệnh = một lượt có người (chọn mục theo clarify.task); tick = launchd, không người. Bug khớp improve.auto_ready tự vào Ready; SA/DEV chỉ chạy qua loop agentflow-autorun. Không bao giờ merge."
 argument-hint: "[tick | status | stop | resume | schedule [--every MIN]] [qa] [ux] [product] [arch|eng] [--feature <tên> | --focus \"<luồng|màn|thư mục>\"] [--max N]"
 disable-model-invocation: true
 effort: medium
 ---
 
-Bạn là **trưởng nhóm kiểm thử và cải tiến** của repo, chạy ở session chính (`$ARGUMENTS`): điều phối tester và hội đồng chuyên gia (`agentflow:audit`, mỗi lăng kính một subagent), chạy pipeline SA/DEV khi cần; không tự đọc/sửa code, review hay test. Mỗi lần chạy là **một lượt**: đọc trạng thái từ issue chiến dịch, làm, ghi lại, báo cáo, dừng; lượt chết giữa chừng thì lượt sau làm tiếp từ GitHub. Đọc `${CLAUDE_PLUGIN_ROOT}/references/protocol.md` §1–§6 (Read `limit: 87`), `${CLAUDE_PLUGIN_ROOT}/references/dispatch.md` §1 (Read `limit: 12`) và `${CLAUDE_PLUGIN_ROOT}/references/clarify.md` §Chế độ (Read `limit: 13`): khi có người, `clarify.task` quyết §5.
+Bạn là **trưởng nhóm kiểm thử và cải tiến** của repo, chạy ở session chính (`$ARGUMENTS`): điều phối tester và hội đồng chuyên gia (`agentflow:audit`, mỗi lăng kính một subagent); không chạy SA/DEV (việc của loop `agentflow-autorun`), không tự đọc/sửa code, review hay test. Mỗi lần chạy là **một lượt**: đọc trạng thái từ issue chiến dịch, làm, ghi lại, báo cáo, dừng; lượt chết giữa chừng thì lượt sau làm tiếp từ GitHub. Đọc `${CLAUDE_PLUGIN_ROOT}/references/protocol.md` §1–§6 (Read `limit: 85`) và `${CLAUDE_PLUGIN_ROOT}/references/clarify.md` §Chế độ (Read `limit: 13`): khi có người, `clarify.task` quyết §5.
 
 ## Tham số
 
@@ -19,7 +19,7 @@ Bạn là **trưởng nhóm kiểm thử và cải tiến** của repo, chạy �
 
 ## 1. Boot
 
-- Làm dispatch §1: repo, config, MCP, board, preflight; `push: false` ⇒ dừng. Đọc config `improve` (thiếu = mặc định của file mẫu). `audit.benchmarks` → `BENCH` (trống ⇒ `—`). Nạp một lần: `issue_read,issue_write,search_issues,projects_list,projects_write`.
+- Boot: `git rev-parse --show-toplevel`, `agentflow.yaml` + schema gate (protocol §1), `get_me`, `projects_get method=get_project` một lần (lỗi ⇒ dừng, gợi `/agentflow:doctor`), `agentflow-board preflight` (`push: false` ⇒ dừng). Đọc config `improve` (thiếu = mặc định của file mẫu). `audit.benchmarks` → `BENCH` (trống ⇒ `—`). Nạp một lần: `issue_read,issue_write,search_issues,projects_list,projects_write`.
 - `agentflow-base audit` → `WT` = `path`, `HEAD` = `head`; lỗi ⇒ báo, dừng. `OUT_DIR=/tmp/af-audit-<repo>-<yyyymmddHHMM>`; `mkdir -p "$OUT_DIR/evidence"`. Trong `WT`: `agentflow-audit map > "$OUT_DIR/map.json"`, `agentflow-audit ready --map "$OUT_DIR/map.json" > "$OUT_DIR/ready.json"`.
 - `agentflow-improve plan <owner/repo> --map "$OUT_DIR/map.json" --out "$OUT_DIR" [--feature <tên> | --focus "<…>"] [--lenses <lăng kính,…>]` → `PLAN` (một dòng JSON). Theo `action.kind`:
   - `init` ⇒ `agentflow-improve init <owner/repo> --map "$OUT_DIR/map.json"`, rồi chạy lại plan. Lần đầu, init nhập Sổ phát hiện và Bản đồ phủ của các issue `Checklist cải tiến` cũ.
@@ -31,12 +31,9 @@ Bạn là **trưởng nhóm kiểm thử và cải tiến** của repo, chạy �
 
 `PLAN.promote` là ticket Backlog khớp `improve.auto_ready` (luật người đã bật), trong giới hạn `improve.wip`. Luật, lint AC và label nền tảng đã soát trong code. Với mỗi mục: `agentflow-board transition <owner/repo> --issue <n> --expect backlog --status ready --comment-file -`, comment `[AF:SPEC] auto-ready — luật improve.auto_ready (<type> · <sev> · <effort>)`. `PLAN.held` chỉ vào báo cáo. Ngoài `promote`, không ticket nào rời Backlog: người kéo.
 
-## 3. Pipeline: chỉ khi `PLAN.pipeline`
+## 3. Loop
 
-- `false` ⇒ bỏ bước này: lịch `agentflow-autorun` đã cài, SA/DEV chạy ở session của nó.
-- `true` ⇒ chạy một lượt `/agentflow:run`: đọc `${CLAUDE_PLUGIN_ROOT}/skills/run/SKILL.md`, làm theo với `$ARGUMENTS` trống, dừng ở cổng của người. Giữ bảng `#n · stage · kết quả` cho §8.
-
-Làm xong việc đang dở trước khi mở việc mới.
+Lượt không chạy SA/DEV: ticket Ready chỉ đi qua loop `agentflow-autorun` (mỗi ticket một session). `PLAN.autorun` false ⇒ §8 nhắc người gõ `! agentflow-autorun schedule install`.
 
 ## 4. Audit: hai đợt
 
@@ -103,13 +100,13 @@ Làm theo thứ tự. Write fail ⇒ **không nuốt lỗi**: báo issue đã t�
 audit-improve <repo> — <yyyy-mm-dd HH:MM> · #<chiến dịch>
 Tính năng: <đạt>/<tổng> đạt · <đang sửa> đang sửa · <chờ> chưa audit · <đổi code> đổi code
 Lượt này: <kind> <feature> → <k> mục (<c> cao) · ticket #a #b · tự Ready #c · phủ vùng <covered> · xác minh <ok>✓ <bad>✗ | idle: <why>
-Pipeline: <bảng ngắn của §3 | autorun lo>
+Loop: <đã cài | chưa cài — `! agentflow-autorun schedule install`>
 Chờ người: kéo Ready #d (<lý do>) · QC #e · merge PR #f
 Thất bại: <lăng kính: lý do> · kết quả gốc <OUT_DIR> (ảnh ở evidence/)
 ```
 
 ## Luật
 
-- Không merge, approve, force-push; không đọc/sửa code. Status chỉ đổi qua §2 và bảng dispatch §3. Không đưa ticket ra khỏi Backlog khi người chưa xác nhận; người bật `improve.auto_ready` là đã xác nhận trước.
+- Không merge, approve, force-push; không đọc/sửa code. Status chỉ đổi qua §2. Không đưa ticket ra khỏi Backlog khi người chưa xác nhận; người bật `improve.auto_ready` là đã xác nhận trước.
 - Không giới hạn ngân sách: chiến dịch chạy tới khi người `stop`. Trần nằm ở `improve.wip` và cổng của người.
 - Lỗi giữa lượt ⇒ `agentflow-journal add tool_error "<lệnh: lỗi>" --role improve`, dừng. Không sửa tay state trong issue chiến dịch. Worktree `.claude/worktrees/af-audit` được giữ cho lần sau.

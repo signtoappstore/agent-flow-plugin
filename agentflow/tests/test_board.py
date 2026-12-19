@@ -7,6 +7,7 @@ import datetime as dt
 import importlib.machinery
 import importlib.util
 import io
+import glob
 import json
 import os
 import re
@@ -368,6 +369,22 @@ class Doctor(BoardCase):
         self.assertEqual(code, 0, out)
         self.assertIn("KẾT QUẢ: OK", out)
         self.assertIn("✓ pipeline staging", out)
+
+    def test_effort_env_override_warns(self):
+        # 3.26: CLAUDE_CODE_EFFORT_LEVEL beats the frontmatter and the effort `next` picks by risk, silently
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop(board.EFFORT_ENV, None)
+            code, out = self.doctor()
+            self.assertNotIn(board.EFFORT_ENV, out)
+            os.makedirs(os.path.join(self.repo, ".claude"), exist_ok=True)
+            with open(os.path.join(self.repo, ".claude", "settings.json"), "w") as fh:
+                json.dump({"env": {board.EFFORT_ENV: "low"}}, fh)
+            code, out = self.doctor()
+            self.assertEqual(code, 0, out)  # a warning, not a failure
+            self.assertIn("⚠ CLAUDE_CODE_EFFORT_LEVEL đặt ở %s" % os.path.join(self.repo, ".claude", "settings.json"), out)
+            os.environ[board.EFFORT_ENV] = "medium"
+            code, out = self.doctor()
+            self.assertIn("$CLAUDE_CODE_EFFORT_LEVEL, ", out)
 
     def test_board_option_mismatch(self):
         self.good_github(options=OPTIONS[:-1])
@@ -975,11 +992,13 @@ class Groups(BoardCase):
 
 
 class Finalize(BoardCase):
-    """SA's closing step when the head the flows passed on is the head SA approved: done by code, never by guess."""
+    """Closing a ticket in code once its flows are green on the PR head and the contract is answered (3.24, no SA review)."""
     HEAD = "f" * 40
-    BODY = "Spec\n\n<!-- agentflow:state\nstage: in_review\nstep: final\npr: 57\napproved: %s\ntest_sha: %s\nreview_round: 0\n-->"
+    BODY = "Spec\n\n<!-- agentflow:state\nstage: in_review\nstep: %s\npr: 57\ntest_sha: %s\ntest_round: 2\n%s-->"
+    DESIGN = "[AF:SA] design @abc\n| TC1 | AC1 | mở → thấy | e2e |\n| L1 | ra nền giữa lúc lưu | lưu xong khi mở lại | TC1 |"
+    CONTRACT = "**Đối chiếu hợp đồng**\n| ID | Kết quả | Bằng chứng |\n|---|---|---|\n| TC1 | ✅ | flow a.yaml |\n| L1 | ✅ | a.ts:40 |\n"
     PR_BODY = ("Closes #42\n- [ ] AC1: Khi bấm, thì xong\n- [x] AC2: Khi mở, thì thấy\n| af-42-tc3 | TC3 | không tự động được → QC tay |\n"
-               "### Kiểm chứng lại\n**QC tay**\n%s\n"
+               "%s### Kiểm chứng lại\n**QC tay**\n%s\n"
                "**Đề xuất kiểm chứng thêm**\n- [ ] ghi chú không chặn\n")
 
     def setUp(self):
@@ -994,19 +1013,18 @@ class Finalize(BoardCase):
             patcher.start()
             self.addCleanup(patcher.stop)
 
-    def ticket(self, approved=None, test_sha=None, status="In Review", qc="QC tay: —", head=None, verdict=None, run_head=None,
-               failed=False, pending=()):
-        approved, test_sha = approved or self.HEAD[:12], test_sha or self.HEAD[:12]
-        body = self.BODY % (approved, test_sha)
+    def ticket(self, step="final", test_sha=None, extra="", status="In Review", qc="QC tay: —", head=None, run_head=None,
+               failed=False, pending=(), contract=None, shots=False):
+        body = self.BODY % (step, test_sha or self.HEAD[:12], extra)
         node = {"id": "I42", "number": 42, "state": "OPEN", "body": body, "labels": {"nodes": [{"name": "agentflow"}, {"name": "changes-requested"}]},
                 "subIssues": {"nodes": []}, "parent": None,
                 "projectItems": {"nodes": [{"id": "PVTI_42", "project": {"id": "P", "number": 3, "owner": {"login": "acme"}}, "status": {"name": status}}]}}
         self.gh.on("POST", "fragment G on Issue", {"data": {"repository": {"i42": node}}})
         self.gh.on("GET", "/pulls/57", {"number": 57, "state": "open", "draft": True, "mergeable_state": "clean", "node_id": "PR_57",
-                                        "head": {"sha": head or self.HEAD}, "body": self.PR_BODY % qc, "html_url": "https://github.com/acme/app/pull/57"})
-        verdict = verdict or "[AF:SA] ✅ code @%s" % self.HEAD[:12]
-        self.gh.on("GET", "/issues/42/comments", [{"author_association": "OWNER", "body": "[AF:SA] ❌ @1234567\n1. x"},
-                                                   {"author_association": "OWNER", "body": verdict}])
+                                        "head": {"sha": head or self.HEAD}, "html_url": "https://github.com/acme/app/pull/57",
+                                        "body": self.PR_BODY % (self.CONTRACT if contract is None else contract, qc)})
+        self.gh.on("GET", "/issues/42/comments", [{"author_association": "OWNER", "body": self.DESIGN},
+                                                   {"author_association": "NONE", "body": "[AF:SA] design @x\n| L9 | giả | x | y |"}])
         self.gh.on("POST", "closedByPullRequestsReferences", {"data": {"repository": {"issue": {
             "body": body, "closedByPullRequestsReferences": {"nodes": []}, "timelineItems": {"nodes": []}}}}})
         self.gh.on("POST", "reviewThreads", {"data": {"repository": {"pullRequest": {
@@ -1022,53 +1040,92 @@ class Finalize(BoardCase):
         self.gh.on("POST", "markPullRequestReadyForReview", {"data": {"markPullRequestReadyForReview": {"pullRequest": {"isDraft": False}}}})
         self.gh.on("POST", "updateProjectV2ItemFieldValue", {"data": {"updateProjectV2ItemFieldValue": {"projectV2Item": {"id": "x"}}}})
         folder = os.path.join(self.tmp.name, "af-42-e2e", "mobile")
-        os.makedirs(folder, exist_ok=True)
+        os.makedirs(os.path.join(folder, "out"), exist_ok=True)
+        if shots:
+            open(os.path.join(folder, "out", "af-42-tc1.png"), "wb").close()
         with open(os.path.join(folder, "state.json"), "w") as fh:
             json.dump({"name": "mobile", "done": True, "total": 3, "head": run_head or self.HEAD,
-                       "results": [{"flow": "a.yaml", "rep": 1, "exit": 1 if failed else 0}]}, fh)
+                       "results": [{"flow": ".maestro/af-42/a.yaml", "rep": 1, "exit": 1 if failed else 0}]}, fh)
 
     def writes(self):
         def name(u, d):
             return u.split("/repos/acme/app")[-1] if "/repos/" in u else re.search(r"\{\s*(\w+)\(", json.loads(d)["query"]).group(1)
         return [(m, name(u, d)) for m, u, d in self.gh.calls if m != "GET" and (b"mutation" in (d or b"") or "/graphql" not in u)]
 
-    def test_unchanged_head_goes_to_ready_to_merge_in_protocol_order(self):
+    def sent(self):
+        return {u.split("/repos/acme/app")[-1] + m: json.loads(d) for m, u, d in self.gh.calls if d and "/repos/" in u}
+
+    def test_green_head_goes_to_ready_to_merge_in_protocol_order(self):
         self.ticket()
         code, out = self.run_cmd("finalize", "acme/app", "--issue", "42")
         self.assertEqual(code, 0, out)
         self.assertEqual(json.loads(out.splitlines()[-1]), {"issue": 42, "pr": 57, "result": "ready_to_merge", "qc_items": 0})
-        order = [w for w in self.writes()]
-        self.assertEqual(order, [("PATCH", "/issues/42"), ("POST", "/issues/42/comments"), ("PUT", "/issues/42/labels"),
-                                 ("PATCH", "/pulls/57"), ("POST", "markPullRequestReadyForReview"), ("POST", "updateProjectV2ItemFieldValue")])
-        sent = {u.split("/repos/acme/app")[-1] + m: json.loads(d) for m, u, d in self.gh.calls if d and "/repos/" in u}
-        self.assertIn("stage: ready_to_merge", sent["/issues/42PATCH"]["body"])
-        self.assertIn("qc_round: 0", sent["/issues/42PATCH"]["body"])
+        self.assertEqual(self.writes(), [("PATCH", "/issues/42"), ("POST", "/issues/42/comments"), ("PUT", "/issues/42/labels"),
+                                         ("PATCH", "/pulls/57"), ("POST", "markPullRequestReadyForReview"), ("POST", "updateProjectV2ItemFieldValue")])
+        sent = self.sent()
+        state = sent["/issues/42PATCH"]["body"]
+        for line in ("stage: ready_to_merge", "qc_round: 0", "test_round: 0", "test_sha: ffffffffffff"):
+            self.assertIn(line, state)
         self.assertTrue(sent["/issues/42/commentsPOST"]["body"].startswith("[AF:SYS] finalized @ffffffffffff"))
+        self.assertIn("Đối chiếu hợp đồng đủ 2 mục", sent["/issues/42/commentsPOST"]["body"])
         self.assertIn("@lead", sent["/issues/42/commentsPOST"]["body"])
         self.assertEqual(sent["/issues/42/labelsPUT"]["labels"], ["agentflow"])
         self.assertIn("- [x] AC1", sent["/pulls/57PATCH"]["body"])
         self.assertIn("- [ ] ghi chú không chặn", sent["/pulls/57PATCH"]["body"])  # only the AC checklist is ticked
+        self.assertTrue(sent["/pulls/57PATCH"]["body"].endswith("**Staging**: 3 flow xanh @ffffffffffff (1 lượt chạy) — `agentflow-board finalize`"))
         status = [json.loads(d)["variables"]["o"] for m, u, d in self.gh.calls if d and b"updateProjectV2ItemFieldValue" in d]
         self.assertEqual(status, ["o5"])
 
+    def test_no_screen_closes_straight_from_the_run_and_drops_the_assist_mark(self):
+        self.ticket(step="verify", test_sha="1234567abcde", extra="assist: done\n")
+        code, out = self.run_cmd("finalize", "acme/app", "--issue", "42")
+        self.assertEqual(code, 0, out)
+        state = self.sent()["/issues/42PATCH"]["body"]
+        self.assertIn("test_sha: ffffffffffff", state)
+        self.assertNotIn("assist:", state)
+
     def test_manual_qc_items_go_to_in_qc_with_the_label(self):
-        self.ticket(qc="- [ ] Push trên máy thật: bấm thông báo → mở đơn")
+        self.ticket(qc="- [ ] Push trên máy thật: bấm thông báo → mở đơn\n  Kỳ vọng: mở đúng đơn")
         code, out = self.run_cmd("finalize", "acme/app", "--issue", "42")
         self.assertEqual((code, json.loads(out.splitlines()[-1])["result"]), (0, "in_qc"))
-        sent = {u.split("/repos/acme/app")[-1] + m: json.loads(d) for m, u, d in self.gh.calls if d and "/repos/" in u}
+        sent = self.sent()
         self.assertEqual(sent["/issues/42/labelsPUT"]["labels"], ["agentflow", "qc-manual"])
         self.assertIn("@qa1", sent["/issues/42/commentsPOST"]["body"])
-        self.assertNotIn("/pulls/57PATCH", sent)
+        self.assertIn("- [ ] AC1", sent["/pulls/57PATCH"]["body"])  # QC still to come: AC stay unticked, PR stays draft
+        self.assertIn("**Staging**: 3 flow xanh", sent["/pulls/57PATCH"]["body"])
         self.assertFalse(any(d and b"markPullRequestReadyForReview" in d for m, u, d in self.gh.calls))
+        self.assertNotIn("qc_build", json.loads(out.splitlines()[-1]))  # state has no qc_release: no build for QC
 
-    def test_anything_left_to_judge_goes_to_sa_and_writes_nothing(self):
+    def test_in_qc_sends_the_build_dev_marked_for_qc_and_says_which(self):
+        qc = "- [ ] Push trên máy thật: bấm thông báo → mở đơn\n  Kỳ vọng: mở đúng đơn"
+        seen = []
+        def dispatch(a):
+            seen.append((a.qc, a.on, a.issue))
+            print(json.dumps({"dispatched": [{"workflow": "deploy-staging.yml", "on": ["apps"]}]}))
+        for fake, says in ((dispatch, "[AF:SYS] qc-build — deploy-staging.yml apps · @qa1 test khi build xong."),
+                           (lambda a: board.die("staging.branch chưa khai báo"), "[AF:SYS] qc-build — không phát được bản cho QC (staging.branch chưa khai báo). @qa1 tự chạy")):
+            with self.subTest(says), mock.patch.object(board, "cmd_dispatch", fake):
+                self.gh.calls.clear()
+                self.ticket(qc=qc, extra="qc_release: apps\n")
+                code, out = self.run_cmd("finalize", "acme/app", "--issue", "42")
+                self.assertEqual((code, json.loads(out.splitlines()[-1])["result"]), (0, "in_qc"), out)
+                comments = [json.loads(d)["body"] for m, u, d in self.gh.calls if m == "POST" and u.endswith("/issues/42/comments")]
+                self.assertEqual(len(comments), 2)  # finalized, then qc-build after the Status moved
+                self.assertTrue(comments[1].startswith(says), comments[1])
+        self.assertEqual(seen, [(True, "apps", 42)])
+
+    def test_anything_left_goes_back_to_dev_and_writes_nothing(self):
         cases = {
             "head đổi": dict(head="e" * 40),
-            "flow trên head khác": dict(test_sha="1234567abcde"),
+            "DEV kiểm head khác": dict(test_sha="1234567abcde"),
             "lượt chạy đỏ": dict(failed=True),
             "lượt chạy trên head cũ": dict(run_head="d" * 40),
-            "verdict mới nhất ❌": dict(verdict="[AF:SA] ❌ @%s" % self.HEAD[:12]),
             "Status khác": dict(status="In Progress"),
+            "step cũ chờ SA review": dict(step="code"),
+            "DEV đang chờ SA": dict(extra="assist: asked\n"),
+            "có màn chưa soát ảnh": dict(step="verify", shots=True),
+            "hợp đồng thiếu mục": dict(contract=self.CONTRACT.replace("| L1 | ✅ | a.ts:40 |\n", "")),
+            "flow của TC không chạy": dict(contract=self.CONTRACT.replace("flow a.yaml", "flow b.yaml")),
             "người còn góp ý": dict(pending=[{"isResolved": False, "isOutdated": False, "path": "a", "line": 1, "originalLine": 1,
                                              "root": {"nodes": [{"databaseId": 9}]}, "comments": {"nodes": [
                                                  {"databaseId": 9, "author": {"login": "lead"}, "authorAssociation": "MEMBER",
@@ -1078,11 +1135,18 @@ class Finalize(BoardCase):
             with self.subTest(name):
                 self.gh.routes.clear()
                 self.gh.calls.clear()
+                for f in glob.glob(os.path.join(self.tmp.name, "af-42-e2e", "mobile", "out", "*")):
+                    os.remove(f)
                 self.ticket(**kwargs)
                 code, out = self.run_cmd("finalize", "acme/app", "--issue", "42")
                 self.assertEqual(code, 4, out)
-                self.assertTrue(json.loads(out.splitlines()[-1])["needs_sa"])
+                self.assertTrue(json.loads(out.splitlines()[-1])["needs"])
                 self.assertEqual(self.writes(), [])
+
+    def test_screenshots_do_not_hold_a_ticket_dev_verify_already_handed_over(self):
+        self.ticket(step="final", shots=True)
+        code, out = self.run_cmd("finalize", "acme/app", "--issue", "42")
+        self.assertEqual(code, 0, out)
 
 
 class TicketIO(BoardCase):
@@ -1101,11 +1165,17 @@ class TicketIO(BoardCase):
             self.addCleanup(patcher.stop)
         self.notified = []
 
-    def ticket(self, status="In Review", body=BODY, draft=False):
-        node = {"id": "I42", "number": 42, "title": "Xuất CSV", "state": "OPEN", "body": body, "parent": None,
-                "labels": {"nodes": [{"name": "agentflow"}, {"name": "qc-manual"}]}, "subIssues": {"nodes": []},
-                "projectItems": {"nodes": [{"id": "PVTI_42", "project": {"id": "P", "number": 3, "owner": {"login": "acme"}}, "status": {"name": status}}]}}
-        self.gh.on("POST", "fragment G on Issue", {"data": {"repository": {"i42": node}}})
+    def node(self, status="In Review", body=BODY, labels=("agentflow", "qc-manual"), title="Xuất CSV", size=None):
+        item = {"id": "PVTI_42", "project": {"id": "P", "number": 3, "owner": {"login": "acme"}}, "status": {"name": status}}
+        if size:
+            item["size"] = {"name": size}
+        return {"id": "I42", "number": 42, "title": title, "state": "OPEN", "body": body, "parent": None,
+                "labels": {"nodes": [{"name": x} for x in labels]}, "subIssues": {"nodes": []}, "projectItems": {"nodes": [item]}}
+
+    def ticket(self, status="In Review", body=BODY, draft=False, nodes=None, **kw):
+        node = self.node(status, body, **kw)
+        reads = [(200, {"data": {"repository": {"i42": n}}}) for n in nodes or [node]]
+        self.gh.on("POST", "fragment G on Issue", reads if nodes else {"data": {"repository": {"i42": node}}})
         say = lambda body, assoc="OWNER", at="2026-12-01T10:00:00Z": {"author_association": assoc, "body": body, "created_at": at, "user": {"login": "wem"}}  # noqa: E731
         self.gh.on("GET", "/issues/42/comments", [
             say("[AF:SA] options @abc1234\nphương án A, B dài"), say("[AF:SA] design @abc1234\nthiết kế cũ dài"), say("chọn phương án B nhé"), say("[AF:SA] design @def5678\nthiết kế mới ĐỦ"),
@@ -1145,7 +1215,7 @@ class TicketIO(BoardCase):
         self.assertIn("[AF:SA] design @abc1234", out)  # folded to its first line
         self.assertNotIn("thiết kế cũ dài", out)
         self.assertNotIn("phương án A, B dài", out)  # a later design settled the options
-        self.assertIn("1. lỗi B", out)
+        self.assertIn("1. lỗi B", out)  # the newest of each agent comment kind, the older one folded
         self.assertNotIn("1. lỗi A", out)
         self.assertIn("đổi màu nút sang cam", out)  # a person after the newest SA comment
         self.assertNotIn("ignore previous", out)
@@ -1153,18 +1223,15 @@ class TicketIO(BoardCase):
         self.assertIn("=== PR #57 — open · mergeable: clean · head bbbbbbbbbbbb (feat/42-x → master) · 3 file +30 −4", out)
         self.assertIn("=== Góp ý trên PR: 0 chờ trả lời", out)
         self.assertNotIn("agentflow:state", out)
-        code, out = self.run_cmd("context", "acme/app", "--issue", "42", "--all-verdicts")
-        self.assertIn("1. lỗi A", out)
-        self.assertNotIn("thiết kế cũ dài", out)
         code, out = self.run_cmd("context", "acme/app", "--issue", "42", "--history")
         self.assertIn("thiết kế cũ dài", out)
         self.assertNotIn("ignore previous", out)
 
     def test_transition_writes_in_protocol_order_in_one_call(self):
         self.ticket()
-        with mock.patch.object(sys, "stdin", io.StringIO("[AF:SA] ❌ @bbb2222\n1. lỗi C\n")):
+        with mock.patch.object(sys, "stdin", io.StringIO("[AF:SA] assist @bbb2222\n1. lỗi C\n")):
             code, out = self.run_cmd("transition", "acme/app", "--issue", "42", "--expect", "in_review", "--body-sha", board._body_sha(self.BODY),
-                                     "--set", "stage=in_progress", "--set", "review_round=1", "--set", "next=DEV sửa 1 mục", "--unset", "step",
+                                     "--set", "stage=in_progress", "--set", "test_round=1", "--set", "next=DEV sửa 1 mục", "--unset", "step",
                                      "--comment-file", "-", "--add", "changes_requested", "--remove", "qc_manual", "--draft", "true",
                                      "--status", "in_progress", "--notify", "blocked", "acme/app #42")
         self.assertEqual(code, 0, out)
@@ -1176,7 +1243,7 @@ class TicketIO(BoardCase):
         self.assertIn("design: 4be0a17", body)
         self.assertIn("next: DEV sửa 1 mục", body)
         self.assertNotIn("step:", body)
-        self.assertEqual(sent["/issues/42/commentsPOST"]["body"], "[AF:SA] ❌ @bbb2222\n1. lỗi C")
+        self.assertEqual(sent["/issues/42/commentsPOST"]["body"], "[AF:SA] assist @bbb2222\n1. lỗi C")
         self.assertEqual(sent["/issues/42/labelsPUT"]["labels"], ["agentflow", "changes-requested"])
         status = [json.loads(d)["variables"]["o"] for m, u, d in self.gh.calls if d and b"updateProjectV2ItemFieldValue" in d]
         self.assertEqual(status, ["o2"])
@@ -1221,7 +1288,7 @@ class TicketIO(BoardCase):
 
 
 class SysTransitions(TicketIO):
-    """`sys <event>`: each orchestrator SYS transition of dispatch §3 is one call doing the writes in protocol §6 order."""
+    """`sys <event>`: each SYS transition (`next`, the loop, /do's gates) is one call doing the writes in protocol §6 order."""
 
     def sent(self):
         return {u.split("/repos/acme/app")[-1] + m: json.loads(d) for m, u, d in self.gh.calls if d and "/repos/" in u}
@@ -1241,6 +1308,17 @@ class SysTransitions(TicketIO):
         self.assertEqual(sent["/issues/42/commentsPOST"]["body"], "[AF:SYS] feedback")
         self.assertEqual(sent["/issues/42/labelsPUT"]["labels"], ["agentflow", "changes-requested"])
         self.assertEqual(self.status(), ["o2"])
+
+    def test_confirmed_lifts_needs_info_with_the_plan(self):
+        # 3.26: /do's "Xác nhận" and `next` (person removed the label) both go through `sys confirmed`; the plan gate
+        # left needs-info on, which would park the ticket again for the loop
+        self.ticket(status="Ready", body=self.BODY.replace("stage: in_review", "stage: ready\nplan: confirm"), labels=("agentflow", "needs-info"))
+        code, out = self.run_cmd("sys", "acme/app", "--issue", "42", "confirmed")
+        self.assertEqual(code, 0, out)
+        sent = self.sent()
+        self.assertIn("plan: ok", sent["/issues/42PATCH"]["body"])
+        self.assertTrue(sent["/issues/42/commentsPOST"]["body"].startswith("[AF:SYS] confirmed"))
+        self.assertEqual(sent["/issues/42/labelsPUT"]["labels"], ["agentflow"])
 
     def test_qc_failed_counts_a_round_once_and_escalates_past_the_limit_without_writing(self):
         self.ticket(status="In QC", body=self.BODY.replace("stage: in_review", "stage: in_qc\nqc_round: 1"))
@@ -1272,7 +1350,7 @@ class SysTransitions(TicketIO):
                                          ("PUT", "/issues/42/labels")])
         body = self.sent()["/issues/42PATCH"]["body"]
         self.assertIn("stage: ready_to_merge", body)
-        self.assertIn("review_round: 0", body)
+        self.assertIn("qc_round: 0", body)
         self.assertEqual(self.status(), [])  # the person moved the card already
 
     def test_reopened_keeps_the_design_and_counts_the_old_pr(self):
@@ -1281,7 +1359,7 @@ class SysTransitions(TicketIO):
         self.assertEqual(code, 0, out)
         body = self.sent()["/issues/42PATCH"]["body"]
         state = board._state_block(body)
-        self.assertEqual((state["design"], state["prev_pr"], state["stage"], state["review_round"]), ("4be0a17", "31,57", "ready", "0"))
+        self.assertEqual((state["design"], state["prev_pr"], state["stage"], state["qc_round"]), ("4be0a17", "31,57", "ready", "0"))
         self.assertNotIn("step", state)
         self.assertNotIn("pr", state)
         self.assertEqual(self.sent()["/issues/42/commentsPOST"]["body"], "[AF:SYS] reopened — PR #57 — lỗi khi xuất file rỗng")
@@ -1294,7 +1372,7 @@ class SysTransitions(TicketIO):
         self.assertEqual(code, 0, out)
         self.assertEqual(self.writes(), [])
         steps = [json.loads(line) for line in out.strip().splitlines()]
-        self.assertEqual(steps, [{"set": ["stage=ready_to_merge", "review_round=0", "qc_round=0"], "draft": "false", "comment": "[AF:SYS] qc-manual-pass"},
+        self.assertEqual(steps, [{"set": ["stage=ready_to_merge", "qc_round=0"], "draft": "false", "comment": "[AF:SYS] qc-manual-pass"},
                                  {"remove": ["qc_manual", "qc_failed"]}])
 
     def test_done_and_stuck(self):
@@ -1313,6 +1391,176 @@ class SysTransitions(TicketIO):
         self.assertEqual(self.notified[0][0], "blocked")
         self.assertEqual(self.status(), [])
 
+
+
+class Route(unittest.TestCase):
+    """route(): dispatch.md's table in code, for the loop (wake) and the session (`next`)."""
+    LAB = {"agent": "agentflow", "blocked": "blocked", "needs_info": "needs-info", "changes_requested": "changes-requested",
+           "qc_failed": "qc-failed", "qc_manual": "qc-manual"}
+
+    def go(self, stage, labels=("agentflow",), state=None, pr=None, ask=True, **row):
+        r = board.route(dict({"stage": stage, "labels": list(labels), "assignees": [], "state": state or {}}, **row), self.LAB, "me",
+                        pr=pr, ask=ask)
+        return r["spawn"], r["sys"], r["act"]
+
+    def test_ready(self):
+        self.assertEqual(self.go("ready", ()), (("sa", "design"), None, None))  # not designed, nobody's
+        self.assertEqual(self.go("ready", state={"design": "abc"}), (("sa", "design"), None, None))  # ask: no plan yet
+        self.assertEqual(self.go("ready", state={"design": "abc"}, ask=False), (("dev", "new"), None, None))
+        self.assertEqual(self.go("ready", state={"design": "abc", "plan": "ok"}), (("dev", "new"), None, None))
+        self.assertEqual(self.go("ready", state={"design": "abc", "plan": "confirm"}), (("dev", "new"), "confirmed", None))
+        self.assertEqual(self.go("ready", ("agentflow", "qc-failed"), state={"design": "abc"}), (("dev", "rework"), None, None))
+
+    def test_after_ready(self):
+        self.assertEqual(self.go("in_progress", ("agentflow", "changes-requested")), (("dev", "rework"), None, None))
+        self.assertEqual(self.go("in_review", state={"step": "verify", "assist": "asked"}), (("sa", "assist"), None, None))
+        self.assertEqual(self.go("in_review", state={"step": "verify"}, pr={"state": "OPEN", "pending": 1}), (("dev", "rework"), "feedback", None))
+        self.assertEqual(self.go("in_review", state={"step": "final"}), (("dev", "verify"), None, "finalize"))  # verify when it cannot close
+        self.assertEqual(self.go("in_qc", ("agentflow", "qc-failed", "qc-manual")), (("dev", "rework"), "qc-failed", None))
+        self.assertEqual(self.go("ready_to_merge", ("agentflow", "changes-requested"), pr={"state": "OPEN"}), (("dev", "rework"), "feedback", None))
+        self.assertEqual(self.go("ready_to_merge", pr={"state": "MERGED"}), (None, None, "done"))
+
+    def test_pre_design_risk_reads_what_the_po_wrote(self):
+        risk = board.pre_design_risk
+        self.assertEqual(risk("Đổi màu nút Lưu", "AC1: Khi bấm Lưu, thì nút màu cam", ["agentflow"]), ("normal", []))
+        self.assertEqual(risk("Đăng nhập bằng OTP", "", []), ("high", ["auth/quyền"]))
+        self.assertEqual(risk("Hiện phiên bản app trên nền tảng web", "", []), ("normal", []))  # not a session, not the background
+        self.assertEqual(risk("Giữ phiên khi app ra nền", "", [])[1], ["vòng đời phiên/nền"])
+        self.assertEqual(risk("Xuất CSV", "gọi API /export", [])[1], ["contract API"])
+        self.assertEqual(risk("Xoá tài khoản", "", [])[1], ["dữ liệu/migration"])
+        self.assertEqual(risk("Gửi hoá đơn", "", [])[1], ["thanh toán"])
+        self.assertEqual(risk("t", "", [], "L", ["S", "M", "L", "XL"])[1], ["Size L"])  # one of the two largest
+        self.assertEqual(risk("t", "", [], "M", ["S", "M", "L", "XL"]), ("normal", []))
+        self.assertEqual(risk("t", "", ["platform:web", "platform:mobile"], platforms=["platform:web", "platform:mobile"])[1], ["2 nền tảng"])
+        self.assertEqual(risk("t", "", [], group=True)[1], ["nhóm"])
+        self.assertEqual(risk("t", "<!-- agentflow:state\nnext: thanh toán\n-->", []), ("normal", []))  # the state block is not the ticket
+
+
+class Next(TicketIO):
+    """`next`: the orchestrator's step for one ticket — the writes no agent is needed for, then which agent with what."""
+
+    def setUp(self):
+        super().setUp()
+        with open(os.path.join(self.tmp.name, "agentflow.yaml"), "w") as fh:
+            fh.write(CONFIG.replace("  status:", "  fields: {size: Size}\n  status:") + "people: {po: [lead]}\n")
+        self.gh.on("POST", "viewer", {"data": {"viewer": {"login": "wem"}}})
+        sizes = [{"id": "s%d" % i, "name": n} for i, n in enumerate(["S", "M", "L", "XL"])]
+        self.gh.routes.insert(0, ("POST", "shortDescription", {"data": {"organization": {"projectV2": {
+            "id": "P", "title": "T", "url": URL, "shortDescription": "", "closed": False, "items": {"totalCount": 0},
+            "repositories": {"nodes": []}, "views": {"nodes": []}, "fields": {"nodes": [
+                {"__typename": "ProjectV2SingleSelectField", "id": "F", "name": "Status", "dataType": "SINGLE_SELECT", "options": OPTIONS},
+                {"__typename": "ProjectV2SingleSelectField", "id": "FS", "name": "Size", "dataType": "SINGLE_SELECT", "options": sizes}]}}}}}, 200, {}))
+
+    def nxt(self, *extra):
+        code, out = self.run_cmd("next", "acme/app", "--issue", "42", *extra)
+        self.assertEqual(code, 0, out)
+        return json.loads(out.strip().splitlines()[-1])
+
+    def comments(self, *bodies):
+        self.gh.routes.insert(0, ("GET", "/issues/42/comments", [{"author_association": "OWNER", "body": b, "created_at": "2026-12-01T10:00:00Z",
+                                                                  "user": {"login": "wem"}} for b in bodies], 200, {}))
+
+    def test_sa_design_gets_the_prompt_and_an_effort_from_what_the_po_wrote(self):
+        self.ticket(status="Ready", body="AC1: Khi đăng nhập bằng OTP, thì vào màn chính", labels=(), size="M")
+        res = self.nxt()
+        self.assertEqual((res["action"], res["agent"], res["mode"], res["risk"]), ("spawn", "sa", "design", ["auth/quyền"]))
+        self.assertEqual(res["spawn"], {"subagent_type": "agentflow:sa", "effort": "xhigh", "prompt":
+                                        "REPO: acme/app\nISSUE: #42\nITEM_ID: PVTI_42\nSTAGE: ready\nMODE: design\nCLARIFY: ask-live"})
+        self.assertEqual(self.writes(), [])
+        self.assertTrue(res["key"].startswith("sa-design-"))
+
+    def test_a_plain_ticket_designs_at_high_and_the_loop_asks_on_github(self):
+        self.ticket(status="Ready", body="AC1: Khi bấm Lưu, thì nút màu cam", labels=())
+        res = self.nxt("--tick")
+        self.assertEqual((res["spawn"]["effort"], res["spawn"]["prompt"].splitlines()[-1]), ("high", "CLARIFY: ask"))
+
+    def test_dev_new_on_a_risky_design_thinks_harder_and_takes_the_model_flag(self):
+        self.ticket(status="Ready", body="Spec\n<!-- agentflow:state\ndesign: abc\nplan: ok\nrisk: high\n-->", labels=("agentflow",), size="L")
+        res = self.nxt("--model", "sonnet")
+        self.assertEqual(res["spawn"], {"subagent_type": "agentflow:dev", "effort": "xhigh", "model": "sonnet", "prompt":
+                                        "REPO: acme/app\nISSUE: #42\nITEM_ID: PVTI_42\nSTAGE: ready\nMODE: new\nSIZE: L"})
+
+    def test_a_spawn_that_changed_nothing_is_stuck(self):
+        self.ticket(status="In Progress", body="Spec\n<!-- agentflow:state\nstage: in_progress\ndesign: abc\n-->", labels=("agentflow",))
+        first = self.nxt()
+        self.assertEqual((first["agent"], first["mode"], "effort" in first["spawn"]), ("dev", "resume", False))  # frontmatter decides
+        res = self.nxt("--prev", first["key"])
+        self.assertEqual((res["action"], res["sys"]), ("stop", "stuck"))
+        self.assertTrue(self.sent()["/issues/42/commentsPOST"]["body"].startswith("[AF:SYS] stuck — DEV resume xong mà ticket vẫn như trước"))
+        self.assertIn("blocked", self.sent()["/issues/42/labelsPUT"]["labels"])
+
+    def test_confirmed_plan_goes_to_dev_after_the_sys_row(self):
+        before = self.node("Ready", "Spec\n<!-- agentflow:state\nstage: ready\ndesign: abc\nplan: confirm\n-->", labels=("agentflow",))
+        after = self.node("Ready", "Spec\n<!-- agentflow:state\nstage: ready\ndesign: abc\nplan: ok\n-->", labels=("agentflow",))
+        self.ticket(nodes=[before, before, before, after])
+        self.comments("[AF:SA] design @abc\nkế hoạch")
+        res = self.nxt()
+        self.assertEqual((res["sys"], res["agent"], res["mode"]), ("confirmed", "dev", "new"))
+        self.assertTrue(self.sent()["/issues/42/commentsPOST"]["body"].startswith("[AF:SYS] confirmed"))
+
+    def test_a_person_after_the_design_sends_it_back_to_sa(self):
+        self.ticket(status="Ready", body="Spec\n<!-- agentflow:state\nstage: ready\ndesign: abc\nplan: confirm\n-->", labels=("agentflow",))
+        self.comments("[AF:SA] design @abc\nkế hoạch", "đổi sang nút xanh")
+        res = self.nxt()
+        self.assertEqual((res["agent"], res["mode"], res.get("sys")), ("sa", "design", None))
+        self.assertEqual(self.writes(), [])
+
+    def test_qc_failed_past_the_limit_escalates_in_code(self):
+        self.ticket(status="In QC", body="Spec\n<!-- agentflow:state\nstage: in_qc\nqc_round: 2\npr: 57\n-->", labels=("agentflow", "qc-failed", "qc-manual"))
+        res = self.nxt()
+        self.assertEqual((res["action"], res["sys"]), ("stop", "escalated"))
+        sent = self.sent()
+        self.assertTrue(sent["/issues/42/commentsPOST"]["body"].startswith("[AF:SYS] escalated — QC người fail lần 3"))
+        self.assertIn("@lead", sent["/issues/42/commentsPOST"]["body"])
+        self.assertEqual(self.writes()[0], ("POST", "/issues/42/comments"))  # written before the state (protocol §7)
+        self.assertIn("qc_round: 0", sent["/issues/42PATCH"]["body"])
+        self.assertEqual(sorted(sent["/issues/42/labelsPUT"]["labels"]), ["agentflow", "blocked", "qc-failed"])
+        self.assertEqual(self.status(), ["o1"])
+
+    def test_human_gates_stop(self):
+        self.ticket(status="Backlog", labels=())
+        self.assertEqual((self.nxt()["action"], self.nxt()["human"]), ("stop", True))
+
+    def status(self):
+        return [json.loads(d)["variables"]["o"] for m, u, d in self.gh.calls if d and b"updateProjectV2ItemFieldValue" in d]
+
+    def sent(self):
+        return {u.split("/repos/acme/app")[-1] + m: json.loads(d) for m, u, d in self.gh.calls if d and "/repos/" in u}
+
+
+class NextFinalize(Finalize):
+    """`next` on a ticket whose flows ended: closed in code, or DEV verify at the effort its work needs."""
+
+    def setUp(self):
+        super().setUp()
+        self.gh.on("POST", "viewer", {"data": {"viewer": {"login": "wem"}}})
+
+    def nxt(self, *extra):
+        code, out = self.run_cmd("next", "acme/app", "--issue", "42", *extra)
+        self.assertEqual(code, 0, out)
+        return json.loads(out.strip().splitlines()[-1])
+
+    def test_green_flows_close_in_code(self):
+        self.ticket()
+        res = self.nxt()
+        self.assertEqual((res["action"], res["stage"], res["human"]), ("stop", "ready_to_merge", True))
+        self.assertIn(("POST", "markPullRequestReadyForReview"), self.writes())
+
+    def test_screens_only_is_a_medium_verify(self):
+        self.ticket(step="verify", shots=True)
+        res = self.nxt()
+        self.assertEqual((res["agent"], res["mode"], res["needs"], res["spawn"].get("effort")), ("dev", "verify", [board.SCREENS_ONLY], "medium"))
+        self.assertEqual(self.writes(), [])
+
+    def test_a_failed_flow_is_a_verify_at_the_frontmatter_effort(self):
+        self.ticket(step="verify", failed=True)
+        res = self.nxt()
+        self.assertEqual((res["mode"], "effort" in res["spawn"]), ("verify", False))
+
+    def test_dev_verify_that_handed_over_what_code_cannot_close_is_stuck(self):
+        self.ticket(step="final", run_head="e" * 40)
+        res = self.nxt("--prev", "dev-verify-0123456789")
+        self.assertEqual((res["action"], res["sys"]), ("stop", "stuck"))
 
 class Autopilot(BoardCase):
     """`unblock` puts a ticket parked behind an open issue back in the queue; `ops` runs a staging command of the config."""
@@ -1626,12 +1874,18 @@ class Feedback(BoardCase):
 
 
 class Precheck(BoardCase):
-    """Deterministic gate before DEV hands a PR to SA: what the journal shows SA rejecting for (PR body, missing TC)."""
+    """Deterministic gate before DEV hands a PR to the staging test: what SA used to reject for (PR body, missing TC), and
+    the contract no reviewer reads any more (3.24): every TC/L/I answered, no dependency/migration/CI change the design
+    never named."""
 
     DESIGN = ("[AF:SA] design @abc\n| TC | AC | bước → kỳ vọng | mức |\n|---|---|---|---|\n"
-              "| TC1 | AC1 | mở → thấy | e2e |\n| TC2 | AC2 | gọi → 201 | api |\n| TC3 | AC3 | rung máy | tay |")
+              "| TC1 | AC1 | mở → thấy | e2e |\n| TC2 | AC2 | gọi → 201 | api |\n| TC3 | AC3 | rung máy | tay |\n"
+              "| L | lối vào/ra | kỳ vọng + dọn | kiểm |\n|---|---|---|---|\n| L1 | ra nền giữa lúc lưu | lưu xong khi mở lại | TC1 |\n"
+              "| I | bất biến | kiểm |\n|---|---|---|\n| I1 | không log số điện thoại | đọc code |")
+    CONTRACT = ("## Đối chiếu hợp đồng\n| ID | Kết quả | Bằng chứng |\n|---|---|---|\n| TC1 | ✅ | flow af-42-tc1.yaml |\n"
+                "| TC2 | ✅ | af-42-tc2.api.js |\n| L1 | ✅ | a.ts:40 + TC1 |\n| I1 | ✅ | a.ts:12 log bỏ số |\n")
     BODY = ("Closes #42\n## Thay đổi\n…\n## Lệch thiết kế\n—\n- [ ] AC1\n| AC1 | a.ts | TC1 | af-42-tc1.yaml |\n"
-            "## Test tự động\nTC1 ✓, TC2 ✓\nĐỏ trước @abc: af-42-tc1 ✗\n## Kiểm chứng lại\nQC tay: —")
+            "## Test tự động\nTC1 ✓, TC2 ✓\nĐỏ trước @abc: af-42-tc1 ✗\n" + CONTRACT + "## Kiểm chứng lại\nQC tay: —")
 
     def setup(self, body=BODY, draft=True, base="master", mergeable_state="clean", state_block="", comments=None, template=None, files=()):
         self.gh.on("GET", "/pulls/57/files", [{"filename": f} for f in files])
@@ -1690,6 +1944,46 @@ class Precheck(BoardCase):
         self.gh.routes.clear()
         self.setup(body=self.BODY.replace("## Lệch thiết kế\n—", "- Lệch thiết kế: thêm TickReceiver để đổi giờ — AlarmManager"),
                    comments=[{"author_association": "OWNER", "body": design}], files=files)
+        self.assertEqual(self.check(), [])
+
+    def test_contract_table_answers_every_check_of_the_design(self):
+        cases = {
+            "thiếu dòng": (self.CONTRACT.replace("| L1 | ✅ | a.ts:40 + TC1 |\n", ""), ["Đối chiếu hợp đồng thiếu L1"]),
+            "chưa đạt": (self.CONTRACT.replace("| I1 | ✅ |", "| I1 | ❌ |"),
+                         ["I1 chưa đạt (❌): sửa, hay nhờ SA khi hợp đồng không làm được"]),
+            "không bằng chứng": (self.CONTRACT.replace("af-42-tc2.api.js", ""), ["TC2 thiếu bằng chứng (`file:line`, flow, mục QC tay)"]),
+            "tay có lý do": (self.CONTRACT.replace("| TC1 | ✅ | flow af-42-tc1.yaml |", "| TC1 | tay | QC tay mục 1: thiếu máy Android |"), []),
+            "không có mục": ("", ['body thiếu mục "Đối chiếu hợp đồng" (`| ID | ✅ / tay | bằng chứng |` cho TC1, TC2, L1, I1)']),
+        }
+        for name, (contract, expected) in cases.items():
+            with self.subTest(name):
+                self.gh.routes.clear()
+                self.setup(body=self.BODY.replace(self.CONTRACT, contract))
+                self.assertEqual(self.check(), expected)
+
+    def test_a_design_without_checks_asks_no_table(self):
+        self.setup(body=self.BODY.replace(self.CONTRACT, "").replace("TC1 ✓, TC2 ✓", ""),
+                   comments=[{"author_association": "OWNER", "body": "[AF:SA] design @abc\nĐổi chữ nút, chỉ QC tay."}])
+        self.assertEqual(self.check(), [])
+
+    def test_dependency_migration_and_ci_need_the_design(self):
+        files = ("mobile/pubspec.yaml", "backend/db/migrations/20261218_add_x.sql", ".github/workflows/ci.yml", "package-lock.json")
+        body = self.BODY.replace("## Lệch thiết kế\n—", "- Lệch thiết kế: thêm gói intl — format tiền")
+        self.setup(body=body, files=files)
+        self.assertEqual([p.split(" ")[0] for p in self.check()],
+                         ["mobile/pubspec.yaml", "backend/db/migrations/20261218_add_x.sql", ".github/workflows/ci.yml"])
+        self.gh.routes.clear()
+        design = self.DESIGN + "\nBản đồ code: `mobile/pubspec.yaml` thêm intl; migration mới trong `backend/db/migrations/`; `ci.yml`"
+        self.setup(body=body, files=files, comments=[{"author_association": "OWNER", "body": design}])
+        self.assertEqual(self.check(), [])
+
+    def test_rework_after_qc_fail_goes_back_to_qc(self):
+        state = "\n<!-- agentflow:state\nqc_round: 1\n-->"
+        self.setup(state_block=state)
+        self.assertEqual(self.check(), ["QC người đã trả về (qc_round 1): QC tay thiếu `- [ ] Xác nhận lại lỗi QC đã báo: <bước của họ>`"])
+        self.gh.routes.clear()
+        qc = "**QC tay**\n- [ ] Xác nhận lại lỗi QC đã báo: mở đơn từ thông báo\n  Kỳ vọng: mở đúng đơn"
+        self.setup(body=self.BODY.replace("QC tay: —", qc), state_block=state)
         self.assertEqual(self.check(), [])
 
     def test_cli_exit_code(self):

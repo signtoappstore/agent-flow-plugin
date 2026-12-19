@@ -210,6 +210,9 @@ ROLES = [  # role, want, tool, input
     (None, "ALLOW", "Bash", {"command": "agentflow-board sys o/r --issue 42 qc-manual-pass"}),
     ("sa", "BLOCK", "Bash", {"command": "agentflow-board finalize o/r --issue 42"}),
     (None, "ALLOW", "Bash", {"command": "agentflow-board finalize o/r --issue 42"}),
+    # 3.26: the orchestrator asks `next` for the step; an agent ends with RESULT instead of moving the ticket on itself
+    ("dev", "BLOCK", "Bash", {"command": "agentflow-board next . --issue 42"}), ("sa", "BLOCK", "Bash", {"command": "agentflow-board next o/r --issue 42 --prev k"}),
+    (None, "ALLOW", "Bash", {"command": "agentflow-board next . --issue 42 --tick"}),
     (None, "ALLOW", "Bash", {"command": "agentflow-improve plan o/r --map /tmp/af-improve/map.json"}),
     (None, "ALLOW", "Bash", {"command": "agentflow-improve record o/r --feature auth --kind audit --sha abc"}),
     (None, "ALLOW", "Bash", {"command": "agentflow-improve schedule uninstall"}),
@@ -228,7 +231,7 @@ ROLES = [  # role, want, tool, input
     ("dev", "BLOCK", "Bash", {"command": "agentflow-improve pause o/r"}),
     ("dev", "BLOCK", "Bash", {"command": "agentflow-board transition o/r --issue 42 --expect in_review --draft false --status ready_to_merge"}),
     ("dev", "ALLOW", "Bash", {"command": "agentflow-board transition o/r --issue 42 --expect in_progress --set stage=in_review --comment-file - --status in_review <<'EOF'\n[AF:DEV] pr #57 @abc\nEOF"}),
-    ("sa", "ALLOW", "Bash", {"command": "agentflow-board transition o/r --issue 42 --expect in_review --draft false --status ready_to_merge"}),
+    ("sa", "BLOCK", "Bash", {"command": "agentflow-board transition o/r --issue 42 --expect in_review --draft false --status ready_to_merge"}),  # 3.26: finalize undrafts
     ("dev", "ALLOW", "Bash", {"command": "agentflow-board context o/r --issue 42"}),
     ("audit", "BLOCK", "Bash", {"command": "agentflow-board transition o/r --issue 42 --status done"}),
     ("dev", "BLOCK", "Bash", {"command": "agentflow-e2e stop --issue 43"}),
@@ -303,12 +306,13 @@ ROLES = [  # role, want, tool, input
     ("dev", "BLOCK", "Write", {"file_path": ".claude/worktrees/af-7/a.py", "content": "T = '%s'" % FAKE_PAT}),
     (None, "ALLOW", "Edit", {"file_path": ".claude/settings.json", "new_string": '"model": "opus"'}),
     (None, "BLOCK", "Edit", {"file_path": ".claude/settings.json", "new_string": '"disableAllHooks": true'}),
-    # SA reads and reviews: no file, no push, no merge; it may undraft after ✅
+    # SA reads and designs: no file, no push, no merge, no undraft (3.26: the code close undrafts, `agentflow-board finalize`)
     ("sa", "BLOCK", "Bash", {"command": "git -C %s push origin HEAD:staging" % STAGING_WT}), ("sa", "BLOCK", "Bash", {"command": "git -C %s merge --no-ff --no-edit origin/feat/1" % STAGING_WT}),
     ("sa", "BLOCK", "Bash", {"command": "git worktree add -q --detach %s origin/staging" % STAGING_WT}), ("sa", "BLOCK", "Edit", {"file_path": STAGING_WT + "/src/a.ts"}),
     ("sa", "BLOCK", "Bash", {"command": "sed -i s/a/b/ %s/README.md" % STAGING_WT}), ("sa", "ALLOW", "Write", {"file_path": "/tmp/af-7-review.md"}),
     ("sa", "ALLOW", "Bash", {"command": "git fetch -q origin master feat/7-x && git diff --stat origin/master...origin/feat/7-x"}), ("sa", "ALLOW", "Bash", {"command": "git show origin/feat/7-x:web/src/app.ts"}),
-    ("sa", "ALLOW", "mcp__plugin_agentflow_github__update_pull_request", {"draft": False}), ("sa", "ALLOW", "Bash", {"command": "gh pr ready 12"}),
+    ("sa", "BLOCK", "mcp__plugin_agentflow_github__update_pull_request", {"draft": False}), ("sa", "BLOCK", "Bash", {"command": "gh pr ready 12"}),
+    ("sa", "ALLOW", "Bash", {"command": "gh pr ready 12 --undo"}),
     ("reviewer", "BLOCK", "Bash", {"command": "git -C %s push origin HEAD:staging" % STAGING_WT}),
     # DEV deploys: staging worktree detached at origin/staging, merge the PR branch in, push it to staging only
     ("dev", "ALLOW", "Bash", {"command": "git worktree add -q --detach %s origin/staging" % STAGING_WT}), ("dev", "BLOCK", "Bash", {"command": "git worktree add -q -b s %s origin/staging" % STAGING_WT}),
@@ -644,8 +648,9 @@ class GuardCase(unittest.TestCase):
         human = {"origin": {"kind": "human"}}
         typed = user("<command-message>agentflow:do</command-message>\n<command-name>/agentflow:do</command-name>\n<command-args>#12</command-args>", **human)
         skill_body = user([{"type": "text", "text": "Base directory for this skill: …"}], isMeta=True)
-        looped = user("<command-message>loop</command-message>\n<command-name>/loop</command-name>\n<command-args>30m /agentflow:run</command-args>")
-        fired = user("/agentflow:run")  # a /loop firing hands the prompt back
+        looped = user("<command-message>loop</command-message>\n<command-name>/loop</command-name>\n<command-args>30m /agentflow:do #12</command-args>")
+        fired = user("/agentflow:do #12")  # a /loop firing hands the prompt back
+        headless = user("/agentflow:do #12 --tick")  # the session agentflow-autorun opens: claude -p "/agentflow:do #12 --tick"
         plain = user("làm giúp tôi task #12 trên Jira", **human)
         goal = {"type": "system", "subtype": "local_command",
                 "content": "<command-name>/goal</command-name>\n<command-message>goal</command-message>\n<command-args>xử lý hết ticket Ready</command-args>"}
@@ -660,8 +665,13 @@ class GuardCase(unittest.TestCase):
 
         self.assertEqual(self.spawn([plain, typed, skill_body]), 0)
         self.assertEqual(self.spawn([typed, skill_body, notified, summary, notified_old, queued, echoed]), 0)  # the run goes on
-        self.assertEqual(self.spawn([looped]), 0)
-        self.assertEqual(self.spawn([looped, fired]), 0)
+        self.assertEqual(self.spawn([headless]), 0)
+        self.assertEqual(self.spawn([looped]), 2)  # 3.25: agentflow-autorun is the loop, /loop would keep every round in one session
+        self.assertEqual(self.spawn([looped, fired]), 2)
+        self.assertEqual(self.spawn([typed, looped, fired]), 2)
+        self.assertEqual(self.spawn([looped, fired, typed]), 0)  # the person typed the command itself
+        self.assertEqual(self.spawn([looped, typed, fired]), 2)  # the loop still fires: still closed
+        self.assertEqual(self.spawn([looped, headless]), 0)  # another prompt than the looped one
         self.assertEqual(self.spawn([plain]), 2)
         self.assertEqual(self.spawn([typed, plain]), 0)  # "tiếp tục nhé", "đã kết nối lại mạng": still the same run
         self.assertEqual(self.spawn([typed, plain, goal, plain]), 2)  # /goal closes the run, a prompt after it stays closed
@@ -678,7 +688,7 @@ class GuardCase(unittest.TestCase):
         self.assertEqual(res.returncode, 0)  # cannot tell → let it through
 
     def test_flow_scripts_run_only_inside_an_agentflow_command(self):
-        typed = self.user("<command-name>/agentflow:run</command-name>", origin={"kind": "human"})
+        typed = self.user("<command-name>/agentflow:do</command-name>", origin={"kind": "human"})
         plain = self.user("làm task #12", origin={"kind": "human"})
         goal = {"type": "system", "subtype": "local_command", "content": "<command-name>/goal</command-name><command-args>x</command-args>"}
         self.assertEqual(self.flow_tool([plain], "agentflow-board event 12 --sys started"), 2)
@@ -708,14 +718,16 @@ class GuardCase(unittest.TestCase):
     def test_a_spawn_writes_only_after_reading_the_procedure_of_its_mode(self):
         refs = "/p/agentflow/references/"
         transition = ("Bash", {"command": "agentflow-board transition o/r --issue 7 --expect in_review --body-sha x"})
-        review = ("mcp__plugin_agentflow_github__pull_request_review_write", {"method": "create", "event": "COMMENT", "body": "x"})
+        comment = ("mcp__plugin_agentflow_github__add_issue_comment", {"body": "x"})
         commit = ("Bash", {"command": "git -C .claude/worktrees/af-7 commit -m x"})
-        sa_review, dev_new, dev_verify = "REPO: o/r\nISSUE: #7\nMODE: review", "ISSUE: #7\nMODE: new", "ISSUE: #7\nMODE=verify"
+        sa_design, dev_new, dev_verify = "REPO: o/r\nISSUE: #7\nMODE: design", "ISSUE: #7\nMODE: new", "ISSUE: #7\nMODE=verify"
         cases = [
-            ("BLOCK", "sa", sa_review, [], transition), ("BLOCK", "sa", sa_review, [], review),
-            ("BLOCK", "sa", sa_review, [("Read", refs + "sa-design.md")], review),  # another mode's file
-            ("ALLOW", "sa", sa_review, [("Read", refs + "protocol.md"), ("Read", refs + "sa-review.md")], review),
-            ("ALLOW", "sa", sa_review, [("Bash", "cat %sprotocol.md; cat %ssa-review.md" % (refs, refs))], transition),
+            ("BLOCK", "sa", sa_design, [], transition), ("BLOCK", "sa", sa_design, [], comment),
+            ("BLOCK", "sa", sa_design, [("Read", refs + "sa-assist.md")], comment),  # another mode's file
+            ("ALLOW", "sa", sa_design, [("Read", refs + "protocol.md"), ("Read", refs + "sa-design.md")], comment),
+            ("ALLOW", "sa", sa_design, [("Bash", "cat %sprotocol.md; cat %ssa-design.md" % (refs, refs))], transition),
+            ("BLOCK", "sa", "ISSUE: #7\nMODE: assist", [("Read", refs + "sa-design.md")], transition),  # assist reads its own file
+            ("ALLOW", "sa", "ISSUE: #7\nMODE: assist", [("Read", refs + "sa-assist.md")], transition),
             ("BLOCK", "dev", dev_new, [("Read", refs + "protocol.md")], ("mcp__plugin_agentflow_github__add_issue_comment", {"body": "x"})),
             ("BLOCK", "dev", dev_new, [("Read", refs + "dev-code.md")], commit),  # a commit needs engineering.md too
             ("ALLOW", "dev", dev_new, [("Read", refs + "dev-code.md"), ("Read", refs + "engineering.md")], commit),
@@ -760,6 +772,7 @@ class GuardCase(unittest.TestCase):
             self.assertEqual(board("typed", "agentflow-board finalize o/r --issue=42"), 2)
             self.assertEqual(board("typed", "agentflow-board sys o/r --issue 42 feedback"), 2)  # a SYS transition of another session
             self.assertEqual(board("tick", "agentflow-board sys o/r --issue 42 feedback"), 0)
+            self.assertEqual(board("typed", "agentflow-board next . --issue 42"), 2)  # another session's ticket: no step from here
             self.assertEqual(board("tick", "agentflow-board transition o/r --issue 42 --expect in_review --status in_progress"), 0)
             self.assertEqual(board("typed", "agentflow-board context o/r --issue 42"), 0)  # reading is free
             self.assertEqual(board("typed", "agentflow-board transition o/r --issue 43 --status ready"), 0)
