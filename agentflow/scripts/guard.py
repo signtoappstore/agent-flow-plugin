@@ -18,6 +18,9 @@ changes nothing on GitHub: the command files the tickets its editor grouped (`ag
 Active only for paths inside a repo that has agentflow.yaml at its root. Commands are parsed, wrappers and nested
 scripts unwrapped; what cannot be read statically (a script written and run later, `make deploy`, decoded payloads)
 stays out of reach — best effort, not a security boundary.
+
+AGENTFLOW_GUARD=secrets (env, e.g. `env` of ~/.claude/settings.json) keeps only the secret rules and what protects them
+(`block_always`); every other rule, role and claim rules included, is off. The person sets it, per machine.
 """
 
 import fnmatch
@@ -114,6 +117,7 @@ MSG_STAGING_RUN = ("workflow của staging chỉ chạy qua `agentflow-board dis
 MSG_RERUN = ("agent không rerun/cancel run ngoài staging. Trên staging: `agentflow-board rerun|cancel <owner/repo>`; ngoài staging báo người.")
 MSG_REF = "agent không sửa/xoá ref, branch protection hay ruleset trên remote qua API."
 MSG_TOKEN = "không in token — test sự tồn tại bằng `[ -n \"${VAR:-}\" ]`."
+MSG_ENV = "không in toàn bộ env — có secret trong đó."
 MSG_FORCE = "force-push / mirror / xoá nhánh trên remote bị cấm. Sync bằng `git merge` rồi push thường."
 MSG_UNDRAFT = "chỉ lần chốt bằng code (`agentflow-board finalize`) hoặc orchestrator (QC người pass) mới undraft PR."
 MSG_DRAFT = "PR luôn mở dạng draft: chưa qua test staging và chốt thì chưa được merge."
@@ -141,7 +145,7 @@ CODE_BANNED = [
     (re.compile(r"\bgh\b[^\n]*\bworkflow\b[^\n]*\brun\b"), MSG_DISPATCH), (re.compile(r"\bgh\b[^\n]*\brun\b[^\n]*\b(rerun|cancel)\b"), MSG_RERUN),
     (re.compile(r"\bgh\b[^\n]*\brepo\b[^\n]*\bdelete\b"), MSG_DESTROY),
     (re.compile(r"\bgh\b[^\n]*\bauth\b[^\n]*\btoken\b"), MSG_TOKEN),
-    (re.compile(r"(?<!\bin )os\.environ(?!\s*(\.get\b|\[))|process\.env(?![.\[])"), "không in toàn bộ env — có secret trong đó."),
+    (re.compile(r"(?<!\bin )os\.environ(?!\s*(\.get\b|\[))|process\.env(?![.\[])"), MSG_ENV),
     (re.compile(r"(print|console\.log|puts|echo|write)[^\n]*(environ|process\.env|ENV\b|ENVIRON|getenv)[^\n]*(%s)" % SECRET_WORD), MSG_TOKEN),
     (re.compile(r"^\s*process\.env\.\w*(%s)\w*\s*$" % SECRET_WORD), MSG_TOKEN),
 ]
@@ -151,9 +155,18 @@ MCP_COMMAND_TOOL = re.compile(r"terminal|shell|bash|exec|run_command", re.I)
 MCP_PATH_KEYS = ("path", "file_path", "filePath", "pathInProject", "absolute_path")
 
 
-def block(reason):
+SECRETS_ONLY = os.environ.get("AGENTFLOW_GUARD") == "secrets"
+
+
+def block_always(reason):
     sys.stderr.write("AgentFlow guard: " + reason + "\n")
     sys.exit(2)
+
+
+def block(reason):
+    """A rule of the flow. Returns when only secrets are guarded: the checks after it must still run."""
+    if not SECRETS_ONLY:
+        block_always(reason)
 
 
 READ_ONLY = ("sa", "audit")  # roles that change no git ref, push nothing, run no workflow and create no release
@@ -400,6 +413,8 @@ def push_targets(args, current, known):
 
 
 def check_push(args, workdir, known, session, scope):
+    if SECRETS_ONLY:
+        return
     current = session.branches.get(workdir) or (afconfig.git(["rev-parse", "--abbrev-ref", "HEAD"], cwd=workdir) if known else None)
     for t in push_targets(args, current, known):
         if t in scope.protected:
@@ -568,7 +583,7 @@ def check_git(argv, session):
         if sub in GIT_REMOTE_WRITERS:
             block("`git %s` ghi thẳng lên remote, không qua kiểm tra của push. %s" % (sub, MSG_FORCE))
     if sub == "credential":
-        block(MSG_TOKEN)
+        block_always(MSG_TOKEN)
     if sub == "commit" and session.role == "dev" and not session.in_staging_worktree(workdir):  # a staging merge is not new code
         check_procedure(session, commit=True)
     if sub == "push":
@@ -580,7 +595,7 @@ def check_git(argv, session):
     if sub in GIT_READERS:
         for path in git_read_paths(sub, args):
             if session.secret_path(path):
-                block("`%s` là path forbidden (secret) — không đọc qua git, không stage." % path)
+                block_always("`%s` là path forbidden (secret) — không đọc qua git, không stage." % path)
     changes = sub in GIT_CHANGERS and not read_only_form(sub, args)
     if session.role in READ_ONLY and (changes or branch_write(sub, args) or sub in ("pull", "checkout", "switch", "worktree", "read-tree")):
         block("%s chỉ đọc git (`fetch`, `diff`, `show`, `grep`, `log`) — không `git %s`." % (ROLE_NAME[session.role], sub))
@@ -737,7 +752,7 @@ def check_gh(args, session, scope, cmd):
     if head[:1] == ["alias"] and head[1:] in (["set"], ["import"]):
         block("không tạo alias cho gh — guard không đọc được lệnh phía sau.")
     if head in (["auth", "token"], ["auth", "git-credential"]) or (head == ["auth", "status"] and ("--show-token" in args or "-t" in args)):
-        block(MSG_TOKEN)
+        block_always(MSG_TOKEN)
     if head[:1] == ["api"]:
         method = http_method(args[1:], ("-X", "--method"), ("-f", "-F", "--field", "--raw-field", "--input"))
         if session.role in READ_ONLY and method != "GET":
@@ -751,7 +766,7 @@ def check_gh(args, session, scope, cmd):
         paths += gh_positionals(args[2:], {"-d", "--desc", "--description", "-f", "--filename"})
     for path in paths:
         if session.secret_path(path):
-            block("`%s` là path forbidden (secret) — không gửi lên GitHub." % path)
+            block_always("`%s` là path forbidden (secret) — không gửi lên GitHub." % path)
 
 
 def check_http_client(exe, args, scope):
@@ -759,7 +774,7 @@ def check_http_client(exe, args, scope):
         hosts = [a for a in args if re.match(r"^https?://", a, re.I)] or [a for a in args if not a.startswith("-") and re.match(r"^[\w-]+(\.[\w-]+)+(/|$)", a)]
         bad = [h for h in hosts if not PLUGIN_SECRET_HOSTS.match(h.lower())]
         if bad or not hosts:
-            block("token của plugin chỉ gửi tới GitHub/Telegram/Figma, không gửi tới `%s`." % (bad[0] if bad else "host không đọc được"))
+            block_always("token của plugin chỉ gửi tới GitHub/Telegram/Figma, không gửi tới `%s`." % (bad[0] if bad else "host không đọc được"))
     endpoints = [a for a in args if not a.startswith("-") and ("api.github.com" in a.lower() or "/graphql" in a.lower())]
     if not endpoints:
         return
@@ -806,20 +821,20 @@ def check_paths(exe, args, session):
         for a in args:
             for path in re.findall(r"(?:^|[;{\s\d/])[rRwW]\s+([^\s;}]+)", a):
                 if session.secret_path(path):
-                    block("`%s` là path forbidden (secret) — không đọc/ghi qua script sed." % path)
+                    block_always("`%s` là path forbidden (secret) — không đọc/ghi qua script sed." % path)
     if exe in PATTERN_FIRST:
         for i, a in enumerate(args):
             name, eq, value = a.partition("=")
             value = value if eq else (args[i + 1] if i + 1 < len(args) else "")
             if name in ("-g", "--glob", "--iglob", "--include") and glob_hits_secret(value.lstrip("!")) and not value.startswith("!"):
-                block("glob `%s` chọn đúng file secret — không đọc/in nội dung." % value)
+                block_always("glob `%s` chọn đúng file secret — không đọc/in nội dung." % value)
     if exe in ("grep", "egrep", "fgrep") and any(re.match(r"^(-[a-zA-Z]*[rR]|--recursive|--dereference-recursive)", a) for a in args) and not any(a.startswith(("--exclude", "--include")) for a in args):
         # grep does not honour .gitignore: from the repo root it reads .env and the settings file with the tokens
         operands = operand_paths(exe, args)
         for target in operands or ["."]:
             root = session.abspath(target)
             if any(os.path.exists(os.path.join(root, f)) for f in (".env", os.path.join(".claude", "settings.local.json"))):
-                block("`grep -r` trên `%s` đọc cả file secret — dùng `rg` hoặc Grep tool, hoặc thêm `--exclude`." % target)
+                block_always("`grep -r` trên `%s` đọc cả file secret — dùng `rg` hoặc Grep tool, hoặc thêm `--exclude`." % target)
     paths = operand_paths(exe, args)
     if exe in COPIERS:
         paths = paths[:-1]
@@ -829,7 +844,7 @@ def check_paths(exe, args, session):
             hits = glob.glob(os.path.join(session.here, os.path.expanduser(path)), recursive=True)[:200]
         for hit in hits:
             if session.secret_path(hit):
-                block("`%s` là path forbidden (secret) — không đọc/in/sao chép nội dung." % hit)
+                block_always("`%s` là path forbidden (secret) — không đọc/in/sao chép nội dung." % hit)
 
 
 def check_mutators(exe, args, session):
@@ -859,7 +874,7 @@ def check_redirects(redirs, session):
         if op in ("<&", ">&") and (target.isdigit() or target == "-"):
             continue
         if session.secret_path(target):
-            block("`%s` là path forbidden (secret) — không đọc/ghi qua redirect." % target)
+            block_always("`%s` là path forbidden (secret) — không đọc/ghi qua redirect." % target)
         if op != "<":
             reason = session.write_denied(target)
             if reason:
@@ -870,7 +885,7 @@ def check_code(code, session):
     code = code.replace(LITERAL, "$")
     for pattern, reason in CODE_BANNED:
         if pattern.search(code):
-            block(reason)
+            (block_always if reason in (MSG_TOKEN, MSG_ENV) else block)(reason)
     scope = session.scope() or session.scope(session.cwd)
     if scope:
         names = "|".join(re.escape(b) for b in sorted(scope.protected))
@@ -879,7 +894,7 @@ def check_code(code, session):
     if not session.hard_only:
         for m in CODE_STRING.finditer(code):
             if session.secret_path(m.group(1)):
-                block("`%s` là path forbidden (secret) — không đọc nội dung." % m.group(1))
+                block_always("`%s` là path forbidden (secret) — không đọc nội dung." % m.group(1))
 
 
 def check_print(exe, args, cmd, session):
@@ -887,13 +902,13 @@ def check_print(exe, args, cmd, session):
         hit = next((m.group(1) for a in args for m in [SECRET_VAR.search(a)] if m), None)
         consumer = [expand(w, session) for w in cmd.next.words] if cmd.next else []
         if hit and not any(w in ("--password-stdin", "--with-token", "set-secret") for w in consumer):
-            block("không in giá trị secret `$%s` ra output." % hit)
+            block_always("không in giá trị secret `$%s` ra output." % hit)
     if exe == "printenv" and (not args or SECRET_VAR.search("$" + args[-1])):
-        block("`printenv` in ra secret trong env — test sự tồn tại bằng `[ -n \"${VAR:-}\" ]`.")
+        block_always("`printenv` in ra secret trong env — test sự tồn tại bằng `[ -n \"${VAR:-}\" ]`.")
     if (exe == "set" and not args) or (exe in ("export", "declare", "typeset") and not [a for a in args if not a.startswith("-")]) \
             or (exe in ("declare", "typeset") and "-p" in args and any(SECRET_VAR.search("$" + a) for a in args)) \
             or (exe == "compgen" and "-e" in args):
-        block("`%s` in ra toàn bộ env (có secret)." % exe)
+        block_always("`%s` in ra toàn bộ env (có secret)." % exe)
 
 
 # ── one command ───────────────────────────────────────────────────────────────
@@ -1014,7 +1029,7 @@ def check_settings_tool(args, session):
         if session.role:
             block("subagent không sửa settings local.")
         if args[0] == "set" and afconfig.settings_key_locked(args[1], args[2] if len(args) > 2 else ""):
-            block("`%s` có thể tắt hook hoặc plugin — người sửa tay nếu thật sự cần." % args[1])
+            block_always("`%s` có thể tắt hook hoặc plugin — người sửa tay nếu thật sự cần." % args[1])
 
 
 def check_base_tool(args, session):
@@ -1136,13 +1151,13 @@ def run_argv(argv, cmd, session):
             return
         inner = strip_wrapper(exe, args)
         if exe == "env" and not inner and session.scope():
-            block("`env` in ra secret trong env — test sự tồn tại bằng `[ -n \"${VAR:-}\" ]`.")
+            block_always("`env` in ra secret trong env — test sự tồn tại bằng `[ -n \"${VAR:-}\" ]`.")
         if exe in ("xargs", "parallel") and inner:
             text = upstream_text(cmd, session)
             if text:
                 inner = inner + text.split()
             if cmd.prev and cmd.prev.words and name_of(cmd.prev.words[0]) == "find" and not session.hard_only and check_find(cmd.prev.words[1:], session):
-                block("không đọc nội dung file forbidden (secret) qua `find | xargs`.")
+                block_always("không đọc nội dung file forbidden (secret) qua `find | xargs`.")
         run_argv(inner, cmd, session)
         return
     if exe == "agentflow-settings" and args[:1] == ["exec"]:  # runs a command with the secrets of the settings file
@@ -1190,7 +1205,7 @@ def run_argv(argv, cmd, session):
                     if end in inner:
                         inner = inner[: inner.index(end)]
                 if not session.hard_only and check_find(args[:i], session):
-                    block("không đọc nội dung file forbidden (secret) qua `find -exec`.")
+                    block_always("không đọc nội dung file forbidden (secret) qua `find -exec`.")
                 run_argv(inner, cmd, session)
                 break
     if exe in ("cd", "pushd", "popd"):
@@ -1264,21 +1279,21 @@ def check_cmd(cmd, session):
             for text in cmd.herestrings:
                 m = SECRET_VAR.search(expand(text, session))
                 if m:
-                    block("không đưa secret `$%s` qua here-string." % m.group(1))
+                    block_always("không đưa secret `$%s` qua here-string." % m.group(1))
     run_argv(argv, cmd, session)
 
 
 def check_bash(command, session):
     session.depth += 1
     if session.depth > 8:
-        block("lệnh lồng quá sâu, guard không đọc được — tách thành lệnh đơn giản.")
+        block_always("lệnh lồng quá sâu, guard không đọc được — tách thành lệnh đơn giản.")
     command = command.replace(LITERAL, "$")
     if "disableAllHooks" in command and "settings" in command:
-        block("không tắt hook qua settings.")
+        block_always("không tắt hook qua settings.")
     try:
         commands = shellparse.commands(command)
     except (ValueError, RecursionError):
-        block("lệnh lồng quá sâu, guard không đọc được — tách thành lệnh đơn giản.")
+        block_always("lệnh lồng quá sâu, guard không đọc được — tách thành lệnh đơn giản.")
     for cmd in commands:
         check_cmd(cmd, session)
     session.depth -= 1
@@ -1300,7 +1315,7 @@ def strings_in(node):
 def check_secret_value(ti):
     for text in strings_in(ti):
         if afconfig.SECRET_VALUE.search(text):
-            block("tham số chứa giá trị giống secret thật (token/private key) — bỏ khỏi nội dung; secret nằm trong env.")
+            block_always("tham số chứa giá trị giống secret thật (token/private key) — bỏ khỏi nội dung; secret nằm trong env.")
 
 
 def check_mcp(tool, ti, session):
@@ -1320,7 +1335,7 @@ def check_mcp(tool, ti, session):
         block(MSG_APPROVE)
     for key in MCP_PATH_KEYS:  # another server's file tools reach the same secrets
         if isinstance(ti.get(key), str) and session.secret_path(ti[key]):
-            block("`%s` là path forbidden (secret) — agent không đọc/sửa." % ti[key])
+            block_always("`%s` là path forbidden (secret) — agent không đọc/sửa." % ti[key])
     if MCP_COMMAND_TOOL.search(low.rsplit("__", 1)[-1]):
         for key in ("command", "cmd"):
             if isinstance(ti.get(key), str):
@@ -1352,7 +1367,7 @@ def check_write(path, ti, session, tool):
     if reason:
         block(reason)
     if re.search(r"/\.claude/settings(\.local)?\.json$", session.abspath(path)) and any("disableAllHooks" in t for t in strings_in(ti)):
-        block("không tắt hook qua settings.")
+        block_always("không tắt hook qua settings.")
 
 
 SPAWN_TOOLS = ("Agent", "Task")
@@ -1478,7 +1493,7 @@ def evaluate(data):
     if tool in ("Edit", "Write", "MultiEdit", "NotebookEdit", "Read", "Grep"):
         path = ti.get("file_path") or ti.get("notebook_path") or ti.get("path") or ""
         if session.secret_path(path) or (tool == "Grep" and ti.get("glob") and (session.secret_path(os.path.join(path or cwd, ti["glob"])) or (session.scope(cwd) and glob_hits_secret(ti["glob"])))):
-            block("`%s` là path forbidden (secret) — agent không đọc/sửa. Cần đổi giá trị → báo người." % (path or ti.get("glob")))
+            block_always("`%s` là path forbidden (secret) — agent không đọc/sửa. Cần đổi giá trị → báo người." % (path or ti.get("glob")))
         if tool in ("Edit", "Write", "MultiEdit", "NotebookEdit"):
             if session.scope(parent_dir(session.abspath(path))) or session.scope(cwd):
                 check_secret_value(ti)
@@ -1501,7 +1516,7 @@ def main():
     except Exception as exc:  # a guard bug must not brick the session, but must not wave a risky command through either
         command = str((data.get("tool_input") or {}).get("command") or "")
         if RISKY_TEXT.search(command):
-            block("không đọc được lệnh này (%s) — tách thành lệnh đơn giản hơn." % type(exc).__name__)
+            block_always("không đọc được lệnh này (%s) — tách thành lệnh đơn giản hơn." % type(exc).__name__)
         sys.stderr.write("AgentFlow guard internal error (allowed): %s\n" % exc)
 
 

@@ -150,9 +150,9 @@ class Wake(unittest.TestCase):
                      "fields": {"priority": "Priority"}},
            "labels": LAB}
 
-    def wake(self, fake, root="/repo"):
+    def wake(self, fake, root="/repo", **kw):
         with mock.patch.object(au, "board", return_value=fake), mock.patch.object(au, "runner_active", return_value=False):
-            return au.wake(self.CFG, root)
+            return au.wake(self.CFG, root, **kw)
 
     def test_reads_the_board_like_the_dispatch_table(self):
         state = lambda **kv: "AC\n<!-- agentflow:state\n%s\n-->" % "\n".join("%s: %s" % x for x in kv.items())
@@ -199,6 +199,32 @@ class Wake(unittest.TestCase):
             claims.take(root, 9, "typed", "agentflow:dev", os.getpid())  # a session still holds it: not now
             self.assertEqual(self.wake(fake, root)["clean"], [8, 12])
 
+    def test_auto_takes_the_questions_autopilot_may_answer(self):
+        state = lambda **kv: "AC\n<!-- agentflow:state\n%s\n-->" % "\n".join("%s: %s" % x for x in kv.items())
+        need = ["agentflow", "needs-info"]
+        items = [self.item(1, "Backlog", ["needs-info"]), self.item(2, "Ready"), self.item(3, "Ready", ["needs-info"]),
+                 self.item(4, "Ready", ["needs-info"]), self.item(5, "Ready", need), self.item(6, "Ready", need),
+                 self.item(7, "Ready", ["needs-info"], assignees=["an"]), self.item(8, "Ready", need + ["blocked"]),
+                 self.item(9, "In QC", need + ["qc-manual"]), self.item(10, "In Progress", need), self.item(11, "Ready", ["agentflow"]),
+                 self.item(12, "Ready to Merge", ["agentflow"]), self.item(13, "In Review", need), self.item(14, "Ready")]
+        bodies = {n: "AC" for n in range(1, 15)}
+        bodies.update({4: state(autopilot="on"), 5: state(autopilot="off"), 6: state(waiting_on="#20"), 11: state(autopilot="on"),
+                       13: state(step="final"), 14: state(autopilot="off")})
+        prs = {12: {"state": "MERGED", "pending": []}, 9: {"state": "OPEN", "pending": []}}
+        fake = self.fake(items, bodies, prs=prs)
+        res = self.wake(fake, auto=True)
+        self.assertEqual([(w["issue"], w.get("auto"), w.get("act")) for w in res["work"]],
+                         [(12, None, "done"),  # a move made in code needs no autopilot
+                          (13, True, None),  # the label goes first, then the read after it finalizes
+                          (10, True, None), (11, None, None),  # already on
+                          (2, True, None), (3, True, None), (14, None, None)])  # off: works, keeps its gates
+        self.assertEqual([h["issue"] for h in res["human"]],
+                         [4, 5, 6, 7, 9])  # asks on autopilot · off · waits for #20 · a person's · QC by hand
+        plain = self.wake(fake)
+        self.assertFalse([w for w in plain["work"] if w.get("auto")])
+        self.assertEqual([h["issue"] for h in plain["human"]], [3, 4, 5, 6, 7, 9, 10, 13])
+        self.assertEqual(plain["fps"]["3"], res["fps"]["3"])  # the same ticket, whoever looks
+
     def test_a_ticket_another_session_holds_is_not_work(self):
         sys.path.insert(0, os.path.join(ROOT, "scripts"))
         import claims
@@ -232,6 +258,7 @@ class Act(unittest.TestCase):
                  (dict(stage="ready_to_merge", act="stuck", note="PR #57 đã đóng mà chưa merge"),
                   ["sys", "o/r", "--issue", "5", "stuck", "--note", "PR #57 đã đóng mà chưa merge"]),
                  (dict(stage="ready", act="unblock"), ["unblock", "o/r", "--issue", "5"]),
+                 (dict(stage="ready", act="autopilot"), ["sys", "o/r", "--issue", "5", "autopilot", "--expect", "ready"]),
                  (dict(stage="in_review", act="finalize"), ["finalize", "o/r", "--issue", "5"])]
         for w, cmd in cases:
             with self.subTest(cmd[4] if cmd[0] == "sys" else cmd[0]):
@@ -256,6 +283,9 @@ class Act(unittest.TestCase):
             text = fh.read()
         self.assertIn("#5 chưa chốt được (có màn chưa soát ảnh) — DEV verify", text)
         self.assertIn("#5 done lỗi exit 1 boom — để session xử lý", text)
+        self.assertFalse(self.act(stage="ready", act="autopilot"))
+        with open(self.f["log"], encoding="utf-8") as fh:
+            self.assertIn("#5 autopilot lỗi exit 1 boom — thử lại sau", fh.read())
 
     def test_in_qc_says_the_qc_build_went_out(self):
         self.out = {"result": "in_qc", "qc_build": {"dispatched": [{"workflow": "w.yml", "on": ["apps"]}]}}
@@ -314,7 +344,8 @@ class Run(unittest.TestCase):
         with open(self.f["stop"], "w") as fh:
             fh.write(how)
 
-    def read(self, cfg, root):
+    def read(self, cfg, root, auto=False):
+        self.auto = auto
         board = self.boards.pop(0) if len(self.boards) > 1 else self.boards[0]
         if isinstance(board, BaseException):
             raise board
@@ -326,7 +357,7 @@ class Run(unittest.TestCase):
 
     def args(self, **kw):
         return SimpleNamespace(**dict(dict(every=5, wait_flows=240, retry=60, session_timeout=360, permission_mode="auto",
-                                           max_budget_usd=None, plugin_dir=None, until_idle=False, dry_run=False), **kw))
+                                           max_budget_usd=None, plugin_dir=None, auto=False, until_idle=False, dry_run=False), **kw))
 
     def run_loop(self, **kw):
         return au.run(self.args(**kw), {}, os.path.join(self.home, "repo"))
@@ -469,12 +500,46 @@ class Run(unittest.TestCase):
         self.run_loop()
         self.assertEqual(self.events, [("finalize", 40), ("session", 40), ("idle",)])
 
+    def auto_board(self, *issues, **fps):
+        board = self.board(*issues, **fps)
+        for w in board["work"]:
+            w["auto"] = True
+        return board
+
+    def test_auto_turns_autopilot_on_right_before_the_ticket_s_session(self):
+        first = self.auto_board(42, 43, t42="a", t43="a")
+        second = self.auto_board(43, t42="c", t43="a")
+        self.boards = [first, dict(first, work=[dict(first["work"][0], auto=None), first["work"][1]], fps={"42": "b", "43": "a"}),
+                       second, self.board(43, t42="c", t43="b"), self.board(t42="c", t43="c")]
+        self.run_loop(auto=True)
+        self.assertTrue(self.auto)  # the board is read as an --auto loop sees it
+        self.assertEqual(self.events, [("autopilot", 42), ("session", 42), ("autopilot", 43), ("session", 43), ("idle",)])
+        self.assertNotIn("không đổi gì", self.log())
+
+    def test_a_ticket_autopilot_could_not_be_written_on_waits_for_the_retry(self):
+        self.act_ok = False
+        self.boards = [self.auto_board(42, t42="a"), dict(self.auto_board(42, t42="a"), work=self.auto_board(42)["work"] + self.board(43)["work"],
+                                                         fps={"42": "a", "43": "a"}), self.auto_board(42, t42="a", t43="b")]
+        self.run_loop(auto=True)
+        self.assertEqual(self.events, [("autopilot", 42), ("session", 43), ("idle",)])  # no session without it, the next ticket goes on
+        self.assertIn("chờ thử lại: #42", self.log())
+
+    def test_a_read_that_does_not_show_the_write_yet_does_not_write_twice(self):
+        self.boards = [self.auto_board(42, t42="a"), self.auto_board(42, t42="a"), self.board(42, t42="b"), self.board(t42="c")]
+        self.idles_left = 1
+        self.run_loop(auto=True)
+        self.assertEqual([e for e in self.events if e[0] != "idle"], [("autopilot", 42), ("session", 42)])
+
     def test_dry_run_opens_nothing_and_moves_nothing(self):
         self.boards = [self.board((41, "done"), 42, t41="a", t42="a")]
         self.assertEqual(self.run_loop(dry_run=True), 0)
         self.assertEqual(self.events, [])
         self.assertIn("code: #41 done (dry-run)", self.log())
         self.assertIn("session 1: #42", self.log())
+        self.boards = [self.auto_board(42, t42="a")]
+        self.assertEqual(self.run_loop(dry_run=True, auto=True), 0)
+        self.assertEqual(self.events, [])
+        self.assertIn("code: #42 autopilot (dry-run)", self.log())
 
     def test_until_idle_returns_once_no_ticket_has_work(self):
         self.boards = [self.board(42, t42="a"), self.board(t42="b")]
@@ -704,8 +769,9 @@ class StartStop(unittest.TestCase):
             fh.write(self.FAKE)
         self.mark = os.path.join(self.home, "mark.json")
 
-    def start(self, **env):
-        a = SimpleNamespace(every=5, retry=60, wait_flows=240, session_timeout=360, permission_mode="auto", max_budget_usd=None, plugin_dir=None)
+    def start(self, auto=False, **env):
+        a = SimpleNamespace(every=5, retry=60, wait_flows=240, session_timeout=360, permission_mode="auto", max_budget_usd=None, plugin_dir=None,
+                            auto=auto)
         env = dict(FAKE_LOCK=self.f["lock"], FAKE_LIVE=self.f["live"], FAKE_MARK=self.mark, CLAUDECODE="1", **env)
         with mock.patch.dict(os.environ, env), mock.patch.object(au, "__file__", self.script):
             res = au.start(a, self.root)
@@ -730,6 +796,17 @@ class StartStop(unittest.TestCase):
         self.assertTrue(self.start().get("running"))  # one loop per repo
         st = au.status(self.f)
         self.assertEqual((st["running"], st["pid"], st["ticket"], st["doing"]), (True, res["pid"], 42, "session #42: x"))
+
+    def test_start_auto_reaches_the_loop_and_a_loop_without_it_is_said(self):
+        res = self.start(auto=True)
+        self.assertTrue(res["auto"])
+        self.assertIn("--auto", au._json(self.mark)["argv"])
+        self.assertFalse(au.status(self.f)["auto"])  # the fake loop's record has no `auto`: it runs without
+        again = self.start(auto=True)
+        self.assertIn("KHÔNG có --auto", again["note"])
+        au.live(self.f, auto=True)
+        self.assertTrue(au.status(self.f)["auto"])
+        self.assertNotIn("KHÔNG", self.start(auto=True)["note"])
 
     def test_stop_asks_the_loop_to_end_after_its_ticket(self):
         self.assertEqual(au.stop(self.f), {"running": False})

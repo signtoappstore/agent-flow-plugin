@@ -11,13 +11,18 @@ qc-manual-pass, an awaited issue closed → unblock, green flows → finalize, I
 here in code, with no session. State stays where it is (GitHub, the runners' files); this script keeps its log, the tickets
 waiting for a retry, and what the running loop does now.
 
-  wake                                      what the loop would act on now, read from GitHub in code, one JSON line:
+--auto: the person who starts the loop puts every ticket it takes on autopilot (references/autopilot.md), in code right before
+the ticket's next session, so tickets it never reaches keep their gates. A ticket waiting on `needs-info` is taken once this
+way; one that asks again on autopilot asks for what only a person has, and stays theirs. `autopilot: off` (/agentflow:do
+--ask), `blocked` and a person's own ticket are left alone.
+
+  wake [--auto]                             what the loop would act on now, read from GitHub in code, one JSON line:
                                             `work` (#n · stage · why, ranked; `act` = done in code), `flows` (staging
                                             flows still running here), `busy` (another Claude session holds it,
                                             scripts/claims.py), `human` (waiting on a person), `clean` (closed/Done tickets
                                             whose worktree is still on disk), `fps` (fingerprint of each ticket). Exit 0 =
-                                            work, 3 = none
-  start [--every MIN] [--retry MIN] [--wait-flows MIN] [--session-timeout MIN] [--permission-mode MODE]
+                                            work, 3 = none. --auto: as that loop sees it (`auto` = goes on autopilot first)
+  start [--auto] [--every MIN] [--retry MIN] [--wait-flows MIN] [--session-timeout MIN] [--permission-mode MODE]
         [--max-budget-usd N] [--plugin-dir DIR]
                                             the loop in the background, one per repo, detached from the terminal and from
                                             the Claude Code session that typed it; one JSON line (pid, log)
@@ -183,7 +188,7 @@ def priority_order(bd, cfg):
     return {o["name"]: i for i, o in enumerate(fld.get("options") or [])}
 
 
-def wake(cfg, root):
+def wake(cfg, root, auto=False):
     bd = board()
     slug = bd._origin_slug(root)
     if not slug:
@@ -225,7 +230,10 @@ def wake(cfg, root):
         n = r["number"]
         r["unblock"] = bool(waits.get(n)) and all(states.get(m) == "CLOSED" for m in waits[n])
         pr = None
-        have = set(r["labels"])
+        gated = auto and r["state"].get("autopilot") not in ("on", "off")  # --auto turns it on before the next session
+        asked = gated and lab["needs_info"] in r["labels"] and not waits.get(n)  # a question autopilot may answer
+        seen = dict(r, labels=[x for x in r["labels"] if x != lab["needs_info"]]) if asked else r
+        have = set(seen["labels"])
         if lab["agent"] in have and lab["blocked"] not in have and lab["needs_info"] not in have and (
                 r["stage"] == "ready_to_merge" or (r["stage"] == "in_qc" and lab["qc_failed"] not in have)):
             try:
@@ -235,7 +243,10 @@ def wake(cfg, root):
                 out["errors"].append("#%d: %s" % (n, str(err)[:200]))
         r["pr"] = pr
         running = r["stage"] == "in_review" and runner_active(n)
-        bucket, why, act, rank, note = classify(r, lab, me, running, pr)
+        bucket, why, act, rank, note = classify(seen, lab, me, running, pr)
+        if asked and bucket not in ("work", "flows"):  # nothing for an agent behind the question: it stays a person's
+            bucket, why, act, rank, note = classify(r, lab, me, running, pr)
+        to_auto = gated and bucket == "work" and (asked or not act)
         held = claims.holder(root, n, None) if bucket in ("work", "flows") else None
         if held:
             bucket, why, act = "busy", claims.describe(held), None
@@ -246,7 +257,9 @@ def wake(cfg, root):
             if prio is None:
                 prio = priority_order(bd, cfg)
             entry.update(rank=rank, prio=prio.get(r["fields"].get(prio_field), len(prio)))  # no Priority = last
-            if act:
+            if to_auto:
+                entry["auto"] = True
+            elif act:
                 entry["act"] = act
                 if note:
                     entry["note"] = note
@@ -278,7 +291,7 @@ def wake(cfg, root):
 
 def cmd_wake(a):
     cfg, root = repo()
-    res = wake(cfg, root)
+    res = wake(cfg, root, a.auto)
     emit(res, 0 if res["work"] else 3)
 
 
@@ -444,7 +457,7 @@ def act(root, slug, w, f):
         args = ["finalize", slug, "--issue", n]
     elif kind == "stuck":
         args = ["sys", slug, "--issue", n, "stuck", "--note", w.get("note") or "stuck"]
-    else:  # done · qc-manual-pass: Status must still be where the board read it
+    else:  # done · qc-manual-pass · autopilot: Status must still be where the board read it
         args = ["sys", slug, "--issue", n, kind] + (["--expect", w["stage"]] if w["stage"] in ACTIVE else [])
     code, out, err = board_cmd(root, args)
     if code == 0 and w.get("group"):
@@ -455,7 +468,8 @@ def act(root, slug, w, f):
     elif kind == "finalize" and code == 4:
         log(f, "code: #%d chưa chốt được (%s) — DEV verify" % (n, "; ".join(out.get("needs") or [])[:200]))
     else:
-        log(f, "code: #%d %s lỗi exit %s %s — để session xử lý" % (n, kind, code, (err or json.dumps(out, ensure_ascii=False))[:200]))
+        log(f, "code: #%d %s lỗi exit %s %s — %s" % (n, kind, code, (err or json.dumps(out, ensure_ascii=False))[:200],
+                                                    "thử lại sau" if kind == "autopilot" else "để session xử lý"))
     return code == 0
 
 
@@ -478,10 +492,10 @@ def idle(f, minutes):
         time.sleep(max(0.1, min(STOP_POLL, end - time.time())))
 
 
-def safe_wake(cfg, root, f):
+def safe_wake(cfg, root, f, auto=False):
     """wake, or None after logging why (GitHub down, token gone: agentflow-board exits) — the loop reads again later."""
     try:
-        return wake(cfg, root)
+        return wake(cfg, root, auto)
     except (Exception, SystemExit) as err:
         log(f, "wake lỗi: %s" % (err or type(err).__name__))
         return None
@@ -591,10 +605,10 @@ def run(a, cfg, root):
     before = _json(f["live"])
     since = before.get("since") if before.get("pid") == os.getpid() else None  # the same loop after a plugin update
     _json(f["live"], {"pid": os.getpid(), "since": since or time.time(), "doing": "đọc board",
-                      "plugin_dir": os.path.realpath(a.plugin_dir) if a.plugin_dir else None})
+                      "plugin_dir": os.path.realpath(a.plugin_dir) if a.plugin_dir else None, "auto": a.auto})
     previous = signal.signal(signal.SIGTERM, _stopped)
     if since is None:
-        log(f, "loop bắt đầu (pid %d)" % os.getpid())
+        log(f, "loop bắt đầu (pid %d)%s" % (os.getpid(), " · --auto" if a.auto else ""))
     try:
         return loop(a, cfg, root, f, lock)
     except (Stopped, KeyboardInterrupt):
@@ -633,6 +647,11 @@ def loop(a, cfg, root, f, lock=None):
         h = held.get(str(n)) or {}
         return h.get("fp") == fps.get(str(n)) and float(h.get("until") or 0) > time.time()
 
+    def park(n, fp):
+        until = time.time() + a.retry * 60
+        held[str(n)] = {"fp": fp, "until": until}
+        return dt.datetime.fromtimestamp(until).strftime("%H:%M")
+
     def save():
         mem["held"] = {k: v for k, v in held.items() if float(v.get("until") or 0) > time.time()}
         memo(f, mem)
@@ -644,7 +663,7 @@ def loop(a, cfg, root, f, lock=None):
             said = text
 
     def read():
-        found = safe_wake(cfg, root, f)
+        found = safe_wake(cfg, root, f, a.auto)
         if found and found["errors"]:
             log(f, "wake: %s" % "; ".join(found["errors"]))
         return found
@@ -751,6 +770,16 @@ def loop(a, cfg, root, f, lock=None):
             continue
         if mem.pop("notified", None):
             save()
+        if w.get("auto") and a.dry_run:
+            log(f, "code: #%s autopilot (dry-run)" % n)
+        elif w.get("auto"):  # then read again: the session is judged against the ticket as this write left it
+            fp = fps.get(str(n))
+            if tried.get((n, "autopilot")) == fp or not act(root, state["repo"], dict(w, act="autopilot"), f):
+                park(n, fp)
+                save()
+            tried[(n, "autopilot")] = fp
+            said, state = None, None
+            continue
         rest = [x for x in todo if x is not w]
         log(f, "session %d: #%s %s · %s%s" % (sessions + 1, n, w["stage"], w["why"], " · sau đó: " + brief(rest) if rest else ""))
         if a.dry_run:
@@ -770,10 +799,7 @@ def loop(a, cfg, root, f, lock=None):
             state = read()
         by_session.discard(n)
         if (state.get("fps") or {}).get(str(n)) == fp:
-            until = time.time() + a.retry * 60
-            held[str(n)] = {"fp": fp, "until": until}
-            log(f, "#%s: session không đổi gì (exit %s) — ticket chờ tới %s hoặc tới khi nó đổi, loop làm ticket kế" % (
-                n, code, dt.datetime.fromtimestamp(until).strftime("%H:%M")))
+            log(f, "#%s: session không đổi gì (exit %s) — ticket chờ tới %s hoặc tới khi nó đổi, loop làm ticket kế" % (n, code, park(n, fp)))
             if code != 0:
                 notify(root, "agentflow-autorun %s: session #%s exit %s, ticket không đổi — xem %s" % (state.get("repo"), n, code, f["log"]))
             current = None
@@ -795,6 +821,8 @@ def run_args(a):
         out += ["--max-budget-usd", str(a.max_budget_usd)]
     if a.plugin_dir:
         out += ["--plugin-dir", os.path.realpath(a.plugin_dir)]
+    if a.auto:
+        out.append("--auto")
     return out
 
 
@@ -804,7 +832,10 @@ def start(a, root, wait=15):
     f = files(root)
     info = running(f)
     if info is not None:
-        return {"running": True, "pid": info.get("pid"), "log": f["log"], "note": "loop đã chạy — dừng: agentflow-autorun stop"}
+        note = "loop đã chạy — dừng: agentflow-autorun stop"
+        if a.auto and not info.get("auto"):
+            note = "loop đang chạy KHÔNG có --auto — agentflow-autorun stop, chờ status báo đã dừng, rồi start --auto"
+        return {"running": True, "auto": bool(info.get("auto")), "pid": info.get("pid"), "log": f["log"], "note": note}
     os.makedirs(HOME, exist_ok=True)
     remove(f["stop"])
     env = {k: v for k, v in os.environ.items() if k not in LAUNCHER_ENV}
@@ -816,7 +847,7 @@ def start(a, root, wait=15):
         time.sleep(0.2)
     if proc.poll() is not None:
         return {"error": "loop dừng ngay khi chạy (exit %s) — xem %s" % (proc.returncode, f["log"])}
-    return {"started": True, "pid": proc.pid, "log": f["log"], "stop": "agentflow-autorun stop"}
+    return {"started": True, "auto": a.auto, "pid": proc.pid, "log": f["log"], "stop": "agentflow-autorun stop"}
 
 
 def cmd_start(a):
@@ -879,7 +910,7 @@ def status(f):
     out = {"running": info is not None, "log": f["log"], "held": held, "tail": tail}
     if info is not None:
         since = info.get("since")
-        out.update(pid=info.get("pid"), ticket=info.get("issue"), doing=info.get("doing"),
+        out.update(auto=bool(info.get("auto")), pid=info.get("pid"), ticket=info.get("issue"), doing=info.get("doing"),
                    since=dt.datetime.fromtimestamp(float(since)).strftime("%Y-%m-%d %H:%M") if since else None)
         asked = stop_requested(f)
         if asked:
@@ -969,7 +1000,11 @@ def cmd_claims(a):
                      for c in claims.listing(root)]})
 
 
+AUTO_HELP = "bật autopilot cho từng ticket ngay trước khi loop làm nó, nhận lại ticket đang chờ needs-info"
+
+
 def loop_flags(s):
+    s.add_argument("--auto", action="store_true", help=AUTO_HELP)
     s.add_argument("--every", type=float, default=5, help="phút giữa hai lần đọc board khi không có việc cho agent")
     s.add_argument("--retry", type=float, default=60, help="phút trước khi mở lại session cho ticket mà session trước không đổi gì")
     s.add_argument("--wait-flows", type=float, default=240, help="phút một flow staging chạy trước khi ping người (loop vẫn chờ)")
@@ -982,7 +1017,9 @@ def loop_flags(s):
 def main(argv=None):
     p = argparse.ArgumentParser(prog="agentflow-autorun", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("wake", help="việc agent làm được trên board, đọc bằng code").set_defaults(fn=cmd_wake)
+    s = sub.add_parser("wake", help="việc agent làm được trên board, đọc bằng code")
+    s.add_argument("--auto", action="store_true", help="như loop start --auto thấy")
+    s.set_defaults(fn=cmd_wake)
     s = sub.add_parser("start", help="chạy loop nền: lần lượt từng ticket tới cổng người, mỗi bước một session claude -p mới")
     loop_flags(s)
     s.set_defaults(fn=cmd_start)

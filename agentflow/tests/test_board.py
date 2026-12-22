@@ -1404,6 +1404,27 @@ class SysTransitions(TicketIO):
         self.assertEqual(self.notified[0][0], "blocked")
         self.assertEqual(self.status(), [])
 
+    def test_autopilot_takes_the_question_and_leaves_the_person_s_part(self):
+        spec = "Spec\n\n<!-- agentflow:state\nstage: ready\n%s-->"
+        self.ticket(nodes=[self.node("Ready", spec % "", labels=("agentflow", "needs-info"))] * 3)
+        code, out = self.run_cmd("sys", "acme/app", "--issue", "42", "autopilot", "--expect", "ready")
+        self.assertEqual(code, 0, out)
+        # the label first: when a later write fails the loop still finds a ticket without autopilot and takes it again
+        self.assertEqual(self.writes(), [("PUT", "/issues/42/labels"), ("PATCH", "/issues/42"), ("POST", "/issues/42/comments")])
+        sent = self.sent()
+        self.assertEqual(sent["/issues/42/labelsPUT"]["labels"], ["agentflow"])
+        self.assertIn("autopilot: on", sent["/issues/42PATCH"]["body"])
+        text = sent["/issues/42/commentsPOST"]["body"]
+        self.assertTrue(text.startswith("[AF:SYS] decision — AUTO"))
+        self.assertIn("không phải câu trả lời cho điểm chỉ người biết", text)
+        self.assertIn("/agentflow:do #42 --ask", text)
+        self.gh.routes.clear()
+        self.gh.calls.clear()
+        self.ticket(nodes=[self.node("Ready", spec % "waiting_on: #9\n", labels=("agentflow", "needs-info"))] * 3)
+        code, out = self.run_cmd("sys", "acme/app", "--issue", "42", "autopilot")
+        self.assertEqual(code, 0, out)
+        self.assertNotIn(("PUT", "/issues/42/labels"), self.writes())  # it waits for #9, not for an answer
+
 
 
 DESIGN_OK = """[AF:SA] design @abc

@@ -12,6 +12,7 @@ import unittest
 from unittest import mock
 
 GUARD = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts", "guard.py")
+os.environ.pop("AGENTFLOW_GUARD", None)  # the person may run these from a session that has it
 CONFIG = ("schema: 5\ngit:\n  base: master\n  protected: [staging, production]\nstaging:\n  branch: staging\n  workflows: [staging.yml]\nforbidden: [\"secret/**\"]\n"
           "surfaces:\n  web:\n    path: web/\n    e2e_dir: e2e\n")
 FAKE_PAT = "gh" + "p_" + "a1B2" * 9
@@ -443,6 +444,20 @@ ROLES = [  # role, want, tool, input
     ("sa", "ALLOW", "mcp__plugin_agentflow_github__add_issue_comment", {"issue_number": 1, "body": "[AF:SA] design @abc"}),
 ]
 
+# AGENTFLOW_GUARD=secrets: the flow rules are off, the secret rules are not, also when a flow rule matched first.
+SECRETS_ONLY_ALLOW = [
+    "git push", "git push origin HEAD:master", "git push --force origin feat/1-x", "git push origin --delete staging", "git push --mirror origin", "git push origin $B",
+    "gh pr merge 12 --squash", "gh pr review 12 --approve", "gh api -X PUT repos/o/r/pulls/12/merge", "gh repo delete o/r --yes", "gh release create v1",
+    "gh workflow run staging.yml --ref staging", "gh workflow run release.yml", "gh workflow run $W", "gh run rerun 123", "gh run cancel 123", "gh $X list",
+    "gh api graphql -f query='mutation{mergePullRequest(input:{}){x}}'", "python3 -c \"import os;os.system('git push --force')\"", "git -c alias.x='push --force' x origin a",
+    "git send-pack origin x", "$G push --force origin feat/1", "agentflow-board next --issue 3", "agentflow-autorun start", "cat .env.example",
+]
+SECRETS_ONLY_BLOCK = [
+    "git push --force origin x && cat .env", "gh pr merge 1; echo $GITHUB_TOKEN", "git push origin HEAD:master; git show HEAD:.env", "gh auth token", "git credential fill",
+    "python3 -c \"import os;os.system('gh pr merge 1');print(open('.env').read())\"", "python3 -c \"import os;os.system('gh pr merge 1');print(os.environ)\"",
+    "gh pr merge 1 --body-file .env", "gh $X; cat secret/app.env", "$G push --force; cat .env",
+]
+
 
 def run(tool, tool_input, cwd, agent_type=None):
     payload = {"tool_name": tool, "tool_input": tool_input, "cwd": cwd}
@@ -848,6 +863,50 @@ class GuardCase(unittest.TestCase):
             self.assertEqual([c["issue"] for c in claims.listing(self.repo)], [7])
             self.assertTrue(claims.clear(self.repo, 7))
             self.assertEqual(claims.listing(self.repo), [])
+
+    def secrets_only(self, want, tool, ti, agent_type=None):
+        sys.path.insert(0, os.path.dirname(GUARD))
+        import guard
+        payload = {"tool_name": tool, "tool_input": ti, "cwd": self.repo}
+        if agent_type:
+            payload["agent_type"] = agent_type
+        code = 0
+        with mock.patch.object(guard, "SECRETS_ONLY", True), mock.patch.object(sys, "stdin", io.StringIO(json.dumps(payload))), \
+                mock.patch.object(sys, "stderr", io.StringIO()) as err:
+            try:
+                guard.main()
+            except SystemExit as exc:
+                code = exc.code
+        self.assertEqual(code, 2 if want == "BLOCK" else 0, "%s %s %s: %s" % (want, tool, json.dumps(ti, ensure_ascii=False), err.getvalue()))
+        self.assertNotIn("internal error", err.getvalue(), json.dumps(ti, ensure_ascii=False))
+
+    def test_secrets_only_mode(self):
+        for want, rows in (("ALLOW", SECRETS_ONLY_ALLOW), ("BLOCK", SECRETS_ONLY_BLOCK), ("BLOCK", SECRETS)):
+            for cmd in rows:
+                with self.subTest(cmd):
+                    self.secrets_only(want, "Bash", {"command": cmd})
+        for want, tool, ti in MCP:
+            with self.subTest("%s %s" % (tool, ti)):
+                is_secret = any(self.is_secret_path(v) for v in ti.values()) or ".env" in json.dumps(ti) or FAKE_PAT in json.dumps(ti)
+                self.secrets_only("BLOCK" if want == "BLOCK" and is_secret else "ALLOW", tool, ti)
+        for want, tool, path in FILES:
+            key = "path" if tool == "Grep" else "file_path"
+            with self.subTest("%s %s" % (tool, path)):
+                self.secrets_only(want, tool, {key: os.path.join(self.repo, path)})
+        self.secrets_only("BLOCK", "Write", {"file_path": "src/a.ts", "content": "const t = '%s'" % FAKE_PAT})
+        self.secrets_only("BLOCK", "Write", {"file_path": ".claude/settings.json", "content": '{"disableAllHooks": true}'})
+        self.secrets_only("ALLOW", "Edit", {"file_path": os.path.join(self.repo, "web/src/app.ts"), "new_string": "x"}, "agentflow:sa")
+
+    @staticmethod
+    def is_secret_path(value):
+        return isinstance(value, str) and ("secret/" in value or "settings.local" in value)
+
+    def test_secrets_only_mode_comes_from_the_environment(self):
+        payload = json.dumps({"tool_name": "Bash", "tool_input": {"command": "gh pr merge 1"}, "cwd": self.repo})
+        for value, code in (("secrets", 0), ("", 2), ("off", 2)):
+            with self.subTest(value):
+                res = subprocess.run([sys.executable, "-I", GUARD], input=payload, capture_output=True, text=True, timeout=15, env=dict(os.environ, AGENTFLOW_GUARD=value))
+                self.assertEqual(res.returncode, code, res.stderr)
 
     def test_block_message_reaches_claude(self):
         res = run("Bash", {"command": "gh pr merge 1"}, self.repo)

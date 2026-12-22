@@ -271,8 +271,9 @@ Một process nền mỗi repo (`start`, giữ `flock` suốt đời nó), khôn
 3. **Flow staging đang chạy** (ticket nào cũng vậy) ⇒ không mở session: chờ bằng file của runner, đọc lại board mỗi `--every` phút. Quá `--wait-flows` phút ⇒ ping người một lần, vẫn chờ.
 4. **Preflight** (push được không); hỏng ⇒ không mở session, ping một lần, thử lại sau `--every` phút.
 5. **Ticket của loop** (`current`): ticket đầu hàng, được giữ tới khi rời hàng việc của agent (cổng của người, chờ thử lại, session khác giữ); ticket khác, kể cả xếp hạng cao hơn, phải chờ. Mỗi bước là một session `claude -p "/agentflow:do #n --tick"` mới. Session dừng khi DEV giao flow (`deploying`): ngồi chờ flow 30–80 phút trong session là poll đọc lại cả context.
-6. Session không đổi dấu vân tay của ticket (Status + label + state block) ⇒ ticket đó chờ `--retry` phút hoặc tới khi nó đổi; loop sang ticket khác.
-7. **Hết việc** ⇒ dọn worktree của ticket đã đóng hay Done (worktree còn sửa dở hay commit chưa push được giữ và ghi log một lần), rồi đọc lại board mỗi `--every` phút.
+6. **`start --auto`**: ticket sắp mở session mà state chưa có `autopilot` ⇒ code ghi `sys autopilot` (gỡ `needs_info`, `[AF:SYS] decision — AUTO`, `autopilot: on`) rồi đọc lại board. `wake` xếp ticket `needs_info` chưa autopilot như thể không có nhãn, trừ ticket có `waiting_on`; đã `on` mà còn `needs_info` ⇒ việc của người. `autopilot: off` (`/agentflow:do --ask`) ⇒ không bật.
+7. Session không đổi dấu vân tay của ticket (Status + label + state block) ⇒ ticket đó chờ `--retry` phút hoặc tới khi nó đổi; loop sang ticket khác.
+8. **Hết việc** ⇒ dọn worktree của ticket đã đóng hay Done (worktree còn sửa dở hay commit chưa push được giữ và ghi log một lần), rồi đọc lại board mỗi `--every` phút.
 
 **Dừng**: `stop` ghi file yêu cầu; loop đọc nó giữa hai bước và thoát khi không còn ticket của loop. `stop --now` gửi SIGTERM: loop dừng session đang chạy (cả process group), nhả file của mình rồi thoát; không thoát trong 60 giây ⇒ SIGKILL. Claim chết theo session; runner của flow tách riêng nên chạy tiếp.
 

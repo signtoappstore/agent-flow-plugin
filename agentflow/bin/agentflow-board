@@ -2157,8 +2157,12 @@ def cmd_transition(a):
 
 # SYS transitions of the orchestrator (dispatch §3) as one call each: the writes and their order live here, not in a prompt
 # the orchestrator keeps for hours. qc-failed past run.max_qc_rounds exits 3 without writing: protocol §7 needs a summary.
-SYS_EVENTS = ("done", "feedback", "sync", "confirmed", "qc-failed", "qc-manual-pass", "reopened", "grouped", "stuck")
+SYS_EVENTS = ("done", "feedback", "sync", "confirmed", "qc-failed", "qc-manual-pass", "reopened", "grouped", "autopilot", "stuck")
 SYS_KEEP_ON_REOPEN = ("design", "group")
+# Read as the person's own words: it accepts what an agent may decide, and says that it answers nothing only a person knows.
+AUTOPILOT_TEXT = ("[AF:SYS] decision — AUTO: người chạy `agentflow-autorun` với `--auto`, ticket này sang autopilot. Agent lấy đề xuất ở mọi "
+                  "điểm tự quyết được. Đây không phải câu trả lời cho điểm chỉ người biết (pháp lý, đối tác, tài khoản, secret, billing, "
+                  "thiết bị thật): các điểm đó vẫn chờ người. Tắt cho ticket này: `/agentflow:do #%d --ask`.")
 
 
 def _sys_write(a, comment=None, **kw):
@@ -2222,6 +2226,10 @@ def cmd_sys(a):
             print(json.dumps({"then": "agentflow-board group-sync %s --issue %d" % (a.slug, a.issue)}))
         else:
             cmd_group_sync(argparse.Namespace(slug=a.slug, issue=a.issue))
+    elif ev == "autopilot":  # the loop runs with --auto. Label first: a failure in between leaves a ticket the loop takes again
+        if _label_name("needs_info", cfg) in [x["name"] for x in node["labels"]["nodes"]] and not state.get("waiting_on"):
+            _sys_write(a, remove=["needs_info"])
+        _sys_write(a, AUTOPILOT_TEXT % a.issue, set=["autopilot=on"])
     elif ev == "stuck":
         _sys_write(a, "%s %s" % (head, po), add=["blocked"],
                    notify=("blocked", "%s #%d %s — %s" % (a.slug, a.issue, node.get("title") or "", a.note or "stuck")))

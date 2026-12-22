@@ -183,13 +183,22 @@ Hai cổng, mỗi cổng một chế độ; thiếu key thì **ask**:
 | `clarify.task` (`/agentflow:task`) | Agent tự chọn phương án hợp tài liệu và hành vi đang chạy nhất, ghi căn cứ vào section **Giả định (agent tự chọn)**. Vẫn hỏi bạn trước khi chuyển Ready | Hỏi bạn từng điểm mở kèm được/mất, rồi in **Sẽ thực hiện** để bạn xác nhận trước khi ghi lên GitHub |
 | `clarify.implement` (trước khi DEV code) | SA tự chọn giải pháp và quyết điểm mơ hồ, ghi `mơ hồ → đã chọn → căn cứ` trong `[AF:SA] design` | Khi bạn chạy `/agentflow:do`: SA đưa ≤ 4 điểm cần chọn. Chọn mọi đề xuất là xác nhận luôn; chọn khác thì bạn xác nhận **Sẽ thực hiện** trước khi DEV bắt đầu |
 
-Loop `agentflow-autorun` luôn tự quyết như auto. Ticket chưa đạt chuẩn (thiếu AC, AC mơ hồ hay mâu thuẫn…) bị chặn ở cả hai chế độ.
+Loop `agentflow-autorun` luôn tự quyết như auto. Ticket chưa đạt chuẩn (thiếu AC, AC mơ hồ hay mâu thuẫn…) bị chặn ở cả hai chế độ; ticket [autopilot](#autopilot-theo-ticket) thì agent tự sửa AC rồi làm.
 
 #### Autopilot theo ticket
 
 Chọn **"Tự quyết theo đề xuất"** ở bất kỳ câu hỏi nào về ticket, trả lời `AUTO` dưới `[AF:SA] options`, hoặc gõ `/agentflow:do #n --auto`: từ đó agent tự quyết mọi cổng còn lại **của riêng ticket đó** như thể bạn luôn chọn đề xuất — chọn phương án, bỏ bước xác nhận, viết lại AC chưa đạt (kèm mục Giả định), tự chuyển Ready rồi chạy, tự chạy tiếp khi issue chặn nó đóng. Mỗi quyết định ghi một dòng `điểm → chọn — căn cứ` để bạn soát sau. Tắt: `/agentflow:do #n --ask`.
 
 Autopilot vẫn dừng hỏi khi thiếu thứ không suy ra được (secret, OTP, billing, tài khoản, thiết bị thật, sự thật pháp lý/đối tác); QC tay và merge vẫn là của bạn.
+
+#### Autopilot cho cả hàng đợi
+
+`! agentflow-autorun start --auto`: loop bật autopilot cho từng ticket **ngay trước khi làm ticket đó** (ghi `[AF:SYS] decision — AUTO`), nên ticket chưa tới lượt vẫn giữ nguyên cổng.
+
+- Ticket đang chờ `needs-info` được nhận lại **một lần**. Bật rồi mà agent vẫn hỏi thì đó là thứ chỉ bạn có: ticket chờ bạn, loop làm ticket kế.
+- Ticket chờ issue khác đóng (bạn chưa merge PR của issue đó) vẫn mang `needs-info`; loop tự gỡ khi issue kia đóng.
+- Loop không động vào ticket ở Backlog, ticket `blocked`, ticket assign cho người khác mà agent chưa nhận, và ticket bạn đã tắt bằng `/agentflow:do #n --ask`.
+- Xem trước ticket nào sẽ được bật (`"auto": true`): `agentflow-autorun wake --auto`. Loop đang chạy không có `--auto` thì `stop`, chờ dừng rồi `start --auto`.
 
 ### Flow regression
 
@@ -254,6 +263,7 @@ Chạy cả hàng đợi: **từng ticket một, tới cổng của bạn rồi 
 
 ```bash
 ! agentflow-autorun start              # chạy nền tới khi bạn dừng; đóng terminal hay Claude Code vẫn chạy
+! agentflow-autorun start --auto       # như trên, ticket nào tới lượt cũng tự quyết, không dừng ở needs-info vì AC hay phương án
 ! agentflow-autorun status             # đang chạy không, ticket và bước hiện tại, ticket chờ thử lại, 12 dòng log cuối
 ! agentflow-autorun stop               # dừng khi ticket đang chạy tới cổng của bạn (không có ticket dở: dừng ngay)
 ! agentflow-autorun stop --now         # dừng ngay, kể cả session đang chạy; lần start sau ticket đó được nhận lại
@@ -262,6 +272,7 @@ agentflow-autorun wake                 # xem thử: việc loop sẽ làm, theo 
 
 | Cờ của `start` | Mặc định | Ý nghĩa |
 |---|---|---|
+| `--auto` | tắt | Bật [autopilot](#autopilot-cho-cả-hàng-đợi) cho từng ticket ngay trước khi loop làm nó |
 | `--every` | 5 phút | Nhịp đọc lại board khi hết việc |
 | `--retry` | 60 phút | Chờ trước khi mở lại ticket mà session trước không đổi gì (ticket đổi thì mở ngay) |
 | `--wait-flows` | 240 phút | Flow staging chạy quá mức này thì ping bạn một lần, loop vẫn chờ |

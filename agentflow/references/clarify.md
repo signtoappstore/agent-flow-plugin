@@ -28,7 +28,7 @@ Hai cổng: `task` (trước khi ghi ticket) và `implement` (trước khi DEV c
 
 ## Autopilot
 
-Theo **từng ticket**: state `autopilot: on`. Bật khi người chọn **"Tự quyết theo đề xuất"** ở một câu hỏi về ticket, trả lời `AUTO` trên GitHub hay gõ `/agentflow:do #n --auto`; cha bật ⇒ cả nhóm. Tắt: `/agentflow:do #n --ask`. Bật = người xác nhận trước mọi cổng quyết định của ticket đó, kể cả cổng Ready.
+Theo **từng ticket**: state `autopilot: on`. Bật khi người chọn **"Tự quyết theo đề xuất"** ở một câu hỏi về ticket, trả lời `AUTO` trên GitHub, gõ `/agentflow:do #n --auto` hay loop `--auto`; cha bật ⇒ cả nhóm. Tắt (`off`): `/agentflow:do #n --ask`. Bật = người xác nhận trước mọi cổng của ticket, kể cả Ready.
 
 **Câu hỏi** — mọi AskUserQuestion về một ticket (`/task`, `/do`, §Điều phối) có option cuối "Tự quyết theo đề xuất" (mô tả: "lấy đề xuất ở câu này và mọi câu sau, agent tự quyết tới khi xong"); phương án thật ≤ 3, đề xuất đứng đầu. Chọn ⇒ câu đó và các câu còn lại lấy đề xuất, không hỏi nữa; lần ghi kế của ticket thêm state `autopilot: on` + `[AF:SYS] decision` nêu lựa chọn.
 

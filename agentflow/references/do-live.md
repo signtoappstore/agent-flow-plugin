@@ -18,7 +18,7 @@ Người dùng đang ngồi trước terminal: được hỏi **tối đa một 
    - `free` rỗng ⇒ điểm 4, kèm `taken`.
 6. **`blocked` / `needs_info`** (`next` dừng, `next` đã gỡ chờ theo `waiting_on` nếu issue chờ đã đóng) → đọc comment chặn mới nhất, trình cho người: đã trả lời chưa? Người xác nhận đã gỡ → bỏ label rồi `next`; không thì dừng.
 7. **`ready_to_merge`** → `next` tự xử (PR đã merge → *done*, QC người đã pass → *qc-manual-pass*, góp ý → DEV `rework`). Dừng "chờ người merge" → báo, in link PR. Không bao giờ merge.
-8. `--model` → `next --model <m>` (DEV của ticket này). `--auto` / `--ask` → bật / tắt autopilot của ticket (clarify.md §Autopilot): `transition --set autopilot=on` / `--unset autopilot` kèm `[AF:SYS] decision`, trước chain.
+8. `--model` → `next --model <m>` (DEV của ticket này). `--auto` / `--ask` → bật / tắt autopilot của ticket (clarify.md §Autopilot): `transition --set autopilot=on|off` kèm `[AF:SYS] decision`, trước chain.
 9. **Chế độ ask** (`clarify.implement`, mặc định): `next` giao SA design `CLARIFY: ask-live`. RESULT `decide`, hay ticket `needs_info` có state `plan: options|confirm` → cổng trong terminal theo clarify.md §Điều phối: người chọn phương án (chọn mọi đề xuất = xác nhận; khác đề xuất ⇒ xác nhận Sẽ thực hiện), DEV mới bắt đầu.
 
 ## Nhận lại ticket đã làm
