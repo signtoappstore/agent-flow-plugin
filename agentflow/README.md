@@ -306,7 +306,13 @@ agentflow-settings allow --user Bash Read Edit Write WebFetch WebSearch Skill mc
 
 `permissions.defaultMode: "bypassPermissions"` trong settings của project **không có tác dụng**: Claude Code (đo trên 2.1.317) bỏ qua nó và chạy ở `default`, nên mọi tool chưa có trong allow list đều dừng hỏi. Muốn bypass hẳn thì mở bằng `claude --permission-mode bypassPermissions`. `/agentflow:doctor` báo ⚠ khi allow list thiếu rule.
 
-Khi đó lớp chặn là **hook guard** của plugin: luôn chạy, kể cả bypass, chặn merge/approve PR, force-push, xoá nhánh remote, xoá repo/package, push nhánh protected, đọc/in secret… Guard là best-effort, không phải ranh giới bảo mật tuyệt đối: bật branch protection cho base nếu gói GitHub của bạn có. Chi tiết: [`ARCHITECTURE.md` §12](ARCHITECTURE.md#12-lớp-an-toàn).
+**Chạy workflow và tạo release**: agent làm khi bạn, AC của ticket hay `CLAUDE.md` yêu cầu, kể cả workflow deploy production; loop không tự phát hành sau khi bạn merge. Session của loop chạy ở permission mode `auto`: Claude Code bỏ qua rule rộng như `Bash` và cho bộ phân loại xét từng lệnh, mặc định chặn deploy production và release trên repo public. Muốn loop làm được thì thêm rule hẹp:
+
+```bash
+agentflow-settings allow --user 'Bash(gh workflow run *)' 'Bash(gh release create *)'
+```
+
+Lớp chặn riêng của plugin là **hook guard**: luôn chạy, kể cả bypass, chặn merge/approve PR, force-push, xoá nhánh remote, xoá repo/package, push nhánh protected, đọc/in secret… Guard là best-effort, không phải ranh giới bảo mật tuyệt đối: bật branch protection cho base nếu gói GitHub của bạn có. Chi tiết: [`ARCHITECTURE.md` §12](ARCHITECTURE.md#12-lớp-an-toàn).
 
 ## Tự học
 

@@ -338,7 +338,8 @@ Thêm loại file mới ⇒ thêm một dòng ở bảng này: để làm gì, a
 Mọi session có plugin:
 
 - Chặn merge/approve PR, force-push, xoá nhánh remote, xoá repo/package, push nhánh protected/base, đọc/sửa/in path `forbidden` (kể cả `.claude/settings.local.json`), token trong tham số.
-- Chặn dispatch/rerun/cancel workflow ngoài `agentflow-board` (`gh workflow run`, `gh run rerun|cancel`, REST, MCP).
+- Cho chạy workflow (`gh workflow run <file>.yml`, MCP `run_workflow`) và tạo release. Workflow khai trong `staging.workflows` hay ref staging chỉ qua `agentflow-board dispatch`. Tên file và ref phải viết thẳng: tên hiển thị, id, biến, REST, `repository_dispatch`, code Python/Node thì chặn vì guard không biết đó có phải staging không.
+- Chặn rerun/cancel run ngoài `agentflow-board`.
 - Spawn `agentflow:sa/dev/audit` và script đẩy flow chỉ chạy trong một lệnh `/agentflow:*` người đã gõ (sau `/goal`, `/loop` hay lệnh khác thì chặn). Đọc board và `agentflow-board workflows|dispatch|rerun|cancel` mở cho mọi session: board tự giữ nhánh staging, `staging.workflows`, wipe cần `--issue`.
 
 Theo role (`agent_type` của hook):
@@ -346,7 +347,7 @@ Theo role (`agent_type` của hook):
 | Role | Luật |
 |---|---|
 | SA, DEV | Không ghi gì lên GitHub, board trước khi đã đọc quy trình của `MODE` mình; DEV commit cần đã đọc `dev-code.md` + `engineering.md` (trừ merge trong worktree staging). Guard đọc transcript của chính spawn; không đọc được thì cho qua. Không undraft PR |
-| SA | Chỉ đọc: không sửa file, không push, không đổi git, không workflow, không `ops` |
+| SA | Chỉ đọc: không sửa file, không push, không đổi git, không workflow, không release, không `ops` |
 | Audit | Như SA, thêm: không ghi gì lên GitHub (MCP GitHub, Figma chỉ `get_*`/`list_*`/`search_*`/`*_read`, `gh` chỉ list/view, board chỉ đọc), ghi nháp chỉ trong `af-audit` hoặc ngoài repo |
 | DEV | Chỉ ghi trong worktree `af-<n>`, `af-<n>-fix`, `af-<n>-staging`. Không tạo/gắn nhánh local, không `update-ref`/`read-tree`/`git branch` ghi, không `pull` ngoài worktree. Push staging chỉ từ worktree staging và worktree đó chỉ push vào staging; không đưa staging vào nhánh ticket (merge, reset, restore, push `origin/staging:<nhánh>`). Không `--qc` |
 

@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """AgentFlow PreToolUse guard. Exit 2 blocks the tool call; stderr is shown to Claude.
 
-Hard rules (DESIGN-NOTES.md §Non-goals): no PR merge, no PR approve, no direct workflow dispatch/rerun/cancel (on the
-staging branch only through `agentflow-board dispatch|rerun|cancel`, which checks the branch, the declared workflows
-and the re-run cap; never by the SA), no force-push or remote
+Hard rules (DESIGN-NOTES.md §Non-goals): no PR merge, no PR approve, no workflow run on staging outside
+`agentflow-board dispatch|rerun|cancel` (it checks the branch, the declared workflows, who a wipe would hit and the re-run
+cap), no other rerun/cancel, no force-push or remote
 branch delete, no repo or package delete (the token has full scope), no push to protected branches (the staging
 branch is not one; force-push stays blocked there too), no direct file write to staging via MCP, no edit/read/print
 of forbidden (secret) paths, no secret value in a tool call.
+The main session and DEV may run any other workflow (`gh workflow run <file>.yml`, the MCP `run_workflow`) and create
+releases; the workflow is named by its file and the ref written out, so that a staging run is recognised.
 Role rules apply inside an agentflow subagent, read from `agent_type` of the hook payload: SA reads and designs, changes
 no file and pushes nothing; DEV writes only in its worktrees `af-<n>`, `af-<n>-fix` and `af-<n>-staging`, pushes
 staging only from that staging worktree and nothing else from it, never merges staging into its branch, never undrafts.
@@ -101,11 +103,15 @@ PATTERN_VALUE_FLAGS = {"-t", "-T", "-g", "--type", "--type-not", "--glob", "--ig
 CODE_ATTACHED = re.compile(r"^-[a-zA-Z]*[ce](.+)$|^--(?:eval|print|command)=(.+)$", re.S)
 GH_API_VALUE_FLAGS = {"-X", "--method", "-H", "--header", "-f", "--raw-field", "-F", "--field", "-q", "--jq", "-t", "--template",
                       "--input", "--hostname", "--cache", "-p", "--preview"}
+GH_RUN_VALUE_FLAGS = {"-f", "--raw-field", "-F", "--field", "-r", "--ref"}
 
 MSG_MERGE = "agent không bao giờ merge PR — người approve + merge ở cột ready_to_merge."
 MSG_APPROVE = "agent không approve PR — post review với event=COMMENT."
-MSG_DISPATCH = ("agent không chạy/rerun/cancel workflow trực tiếp — ở nhiều repo chạy workflow là deploy. Trên staging: "
-                "`agentflow-board dispatch|rerun|cancel <owner/repo>` (chỉ workflow khai trong staging.workflows); ngoài staging báo người.")
+MSG_DISPATCH = ("chạy workflow bằng lệnh `gh workflow run <file>.yml --ref <nhánh>` viết thẳng (không qua REST, repository_dispatch, code) để "
+                "guard đọc được. Workflow của staging: `agentflow-board dispatch <owner/repo>`.")
+MSG_STAGING_RUN = ("workflow của staging chỉ chạy qua `agentflow-board dispatch <owner/repo>`: lệnh đó giữ luật xoá dữ liệu, bản build QC và "
+                   "run đang chạy.")
+MSG_RERUN = ("agent không rerun/cancel run ngoài staging. Trên staging: `agentflow-board rerun|cancel <owner/repo>`; ngoài staging báo người.")
 MSG_REF = "agent không sửa/xoá ref, branch protection hay ruleset trên remote qua API."
 MSG_TOKEN = "không in token — test sự tồn tại bằng `[ -n \"${VAR:-}\" ]`."
 MSG_FORCE = "force-push / mirror / xoá nhánh trên remote bị cấm. Sync bằng `git merge` rồi push thường."
@@ -117,7 +123,7 @@ PACKAGES = re.compile(r"(^|/)(user|users/[^/\s]+|orgs/[^/\s]+)/packages/")
 
 API_WRITES = [  # REST endpoints that must not receive a write
     (re.compile(r"/pulls/[^/\s]+/merge\b"), MSG_MERGE), (re.compile(r"/merges\b"), MSG_MERGE), (re.compile(r"/auto-merge\b"), MSG_MERGE),
-    (re.compile(r"/dispatches\b"), MSG_DISPATCH), (re.compile(r"/actions/(runs|jobs)/[^/\s]+/(rerun|cancel|force-cancel)"), MSG_DISPATCH),
+    (re.compile(r"/dispatches\b"), MSG_DISPATCH), (re.compile(r"/actions/(runs|jobs)/[^/\s]+/(rerun|cancel|force-cancel)"), MSG_RERUN),
     (re.compile(r"/git/refs\b"), MSG_REF), (re.compile(r"/branches/[^/\s]+/protection\b"), MSG_REF), (re.compile(r"/rulesets\b"), MSG_REF),
 ]
 GRAPHQL_BANNED = [
@@ -132,7 +138,7 @@ CODE_BANNED = [
     (re.compile(r"\bgit\b[^\n]*\bpush\b[^\n]*(--force|--mirror|--prune|--delete|[\s\"',]-[a-zA-Z]*[fd]\b|[\s\"',]\+\S)"), MSG_FORCE),
     (re.compile(r"\bgh\b[^\n]*\bpr\b[^\n]*\bmerge\b"), MSG_MERGE),
     (re.compile(r"\bgh\b[^\n]*\bpr\b[^\n]*\breview\b[^\n]*(--approve|[\s\"',]-a\b)"), MSG_APPROVE),
-    (re.compile(r"\bgh\b[^\n]*\b(workflow\b[^\n]*\brun|run\b[^\n]*\b(rerun|cancel))\b"), MSG_DISPATCH),
+    (re.compile(r"\bgh\b[^\n]*\bworkflow\b[^\n]*\brun\b"), MSG_DISPATCH), (re.compile(r"\bgh\b[^\n]*\brun\b[^\n]*\b(rerun|cancel)\b"), MSG_RERUN),
     (re.compile(r"\bgh\b[^\n]*\brepo\b[^\n]*\bdelete\b"), MSG_DESTROY),
     (re.compile(r"\bgh\b[^\n]*\bauth\b[^\n]*\btoken\b"), MSG_TOKEN),
     (re.compile(r"(?<!\bin )os\.environ(?!\s*(\.get\b|\[))|process\.env(?![.\[])"), "không in toàn bộ env — có secret trong đó."),
@@ -150,7 +156,7 @@ def block(reason):
     sys.exit(2)
 
 
-READ_ONLY = ("sa", "audit")  # roles that change no git ref, push nothing and run no workflow
+READ_ONLY = ("sa", "audit")  # roles that change no git ref, push nothing, run no workflow and create no release
 ROLE_NAME = {"sa": "SA", "audit": "Audit", "dev": "DEV"}
 # What the auditor may call: reads only. A list of reads, not of writes, so a tool the server adds later stays closed.
 AUDIT_MCP_SERVERS = re.compile(r"^mcp__\w*(github|figma)")  # what the audit only reads; other servers are open to it
@@ -676,6 +682,17 @@ def gh_stdin_text(args, cmd, session):
     return text
 
 
+def check_dispatch(workflow, refs, session, scope):
+    """One workflow run asked for directly. A name, an id or a ref known only at run time could be the staging one."""
+    if session.role in READ_ONLY:
+        block("%s chỉ đọc — không chạy workflow." % ROLE_NAME[session.role])
+    if not re.search(r"\.ya?ml$", workflow) or any(DYNAMIC.search(x) for x in [workflow] + refs):
+        block("ghi thẳng tên file workflow (`<file>.yml`) và ref để guard biết có phải workflow của staging không.")
+    declared = {os.path.basename(w["file"]).lower() for w in afconfig.staging_workflows(scope.cfg)}
+    if os.path.basename(workflow).lower() in declared or scope.staging in [re.sub(r"^refs/heads/", "", r) for r in refs if r]:
+        block(MSG_STAGING_RUN)
+
+
 def check_gh(args, session, scope, cmd):
     words, i = [], 0
     while i < len(args):  # `-R o/r` may stand anywhere, also before the subcommand
@@ -704,8 +721,15 @@ def check_gh(args, session, scope, cmd):
         block(MSG_UNDRAFT)
     if head == ["pr", "create"] and session.role == "dev" and "--draft" not in args and "-d" not in args:
         block(MSG_DRAFT)
-    if head in (["workflow", "run"], ["run", "rerun"], ["run", "cancel"]):
-        block(MSG_DISPATCH)
+    if head == ["workflow", "run"]:
+        flags = args[2:]
+        refs = [flags[i + 1] for i, a in enumerate(flags[:-1]) if a in ("-r", "--ref")]
+        refs += [re.sub(r"^(--ref=|-r=?)", "", a) for a in flags if re.match(r"^(--ref=|-r.)", a)]
+        check_dispatch(" ".join(gh_positionals(flags, GH_RUN_VALUE_FLAGS)), refs, session, scope)
+    if head in (["run", "rerun"], ["run", "cancel"]):
+        block(MSG_RERUN)
+    if head[:1] == ["release"] and session.role in READ_ONLY and head[1:] not in (["list"], ["view"], ["download"]):
+        block("%s chỉ đọc — không tạo hay sửa release." % ROLE_NAME[session.role])
     if head == ["repo", "delete"]:
         block(MSG_DESTROY)
     if head == ["repo", "sync"]:
@@ -1282,7 +1306,10 @@ def check_secret_value(ti):
 def check_mcp(tool, ti, session):
     low = tool.lower()
     if "actions_run_trigger" in low or "run_workflow" in low or "rerun_" in low:
-        block(MSG_DISPATCH)
+        scope = session.scope(session.cwd)
+        if "rerun_" in low or str(ti.get("method") or "run_workflow") != "run_workflow" or not scope:
+            block(MSG_RERUN)
+        check_dispatch(str(ti.get("workflow_id") or ""), [str(ti.get("ref") or "")], session, scope)
     if "merge_pull_request" in low or "auto_merge" in low:
         block(MSG_MERGE)
     if "delete_branch" in low or "delete_ref" in low or "update_ref" in low:
