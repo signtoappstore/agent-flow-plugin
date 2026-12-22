@@ -99,7 +99,11 @@ class Validate(unittest.TestCase):
             (lambda c: c.update(surfaces={"web": {"path": "web/", "e2e_dir": "/abs/e2e"}}), "surfaces.web.e2e_dir"),
             (lambda c: c.update(surfaces={"ci": {"path": "./", "e2e_dir": ".github/e2e"}}), "surfaces.ci.e2e_dir"),
             (lambda c: c.update(surfaces={"app": {"path": "mobile/", "install": ["flutter", "install"]}}), "surfaces.app.install"),
+            (lambda c: c.update(surfaces={"web": {"path": "web/", "e2e_lanes": "2"}}), "surfaces.web.e2e_lanes"),
+            (lambda c: c.update(surfaces={"web": {"path": "web/", "e2e_lanes": 0}}), "surfaces.web.e2e_lanes"),
+            (lambda c: c.update(surfaces={"app": {"path": "mobile/", "e2e_lanes": 2, "install": "adb install x.apk"}}), "$AF_DEVICE"),
             (lambda c: c["run"].update(max_test_rounds=0), "run.max_test_rounds"),
+            (lambda c: c["staging"].update(lanes=0), "staging.lanes"),
             (lambda c: c["staging"].update(ops=["curl health"]), "staging.ops"),
             (lambda c: c["staging"].update(ops={"Restart Stack": "x"}), "staging.ops"),
             (lambda c: c["staging"].update(ops={"seed": ["pnpm", "seed"]}), "staging.ops"),
@@ -241,6 +245,14 @@ jobs:
         cfg = filled_config()
         cfg["surfaces"] = {"app": {"path": "mobile/", "e2e_dir": ".maestro", "install": "flutter install --flavor staging"}}
         self.assertEqual(self.problems(cfg), [])
+
+    def test_lanes_are_valid_with_an_install_for_the_named_device(self):
+        cfg = filled_config()
+        cfg["surfaces"] = {"web": {"path": "web/", "e2e_lanes": 3},
+                           "app": {"path": "mobile/", "e2e_lanes": 2, "install": 'xcrun simctl install "$AF_DEVICE" build/Runner.app'}}
+        cfg["staging"]["lanes"] = 3
+        self.assertEqual(self.problems(cfg), [])
+        self.assertFalse(any("lanes" in m for _, m in afconfig.validate_config(cfg)))
 
     def test_e2e_without_folder_warns(self):
         cfg = filled_config()

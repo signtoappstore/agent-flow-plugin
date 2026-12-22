@@ -8,6 +8,7 @@ AgentFlow chạy trên máy của bạn, bằng token của bạn. Plugin không
 | Nội dung file thiết kế | Figma MCP (`mcp.figma.com`) | Chỉ khi `design.figma: true` và bạn đã OAuth |
 | Tên repo, số issue, tiêu đề ticket, link | Telegram Bot API (`api.telegram.org`) | Chỉ khi `notify.telegram: true` |
 | Code và nội dung agent đọc | Anthropic, theo điều khoản tài khoản Claude Code của bạn | Như mọi session Claude Code |
+| Nội dung, ảnh chụp, console, network của tab agent mở trong Chrome của bạn | Anthropic, qua Claude in Chrome | Chỉ khi bạn đã cài extension và session bật Chrome |
 | Từ khoá lĩnh vực sản phẩm (không tên khách hàng, code, dữ liệu nội bộ) | Công cụ WebSearch của Claude Code | `/agentflow:audit-improve` lăng kính `product`, khi tìm kỳ vọng phổ biến của người dùng; `ux`, khi tìm app cùng lĩnh vực làm mốc production mà `audit.benchmarks` trống |
 
 **Lưu trên máy**

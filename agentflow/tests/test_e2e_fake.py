@@ -118,7 +118,7 @@ class TheLoopReadsTheFake(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         out = json.loads(res.stdout.strip().splitlines()[-1])
         self.assertEqual([(w["issue"], w["stage"], w.get("act")) for w in out["work"]], [(42, "ready", None), (43, "ready", None), (44, "ready", None)])
-        res = subprocess.run([sys.executable, "-I", tool, "tick", "--dry-run"], cwd=repo, env=env, capture_output=True, text=True, timeout=120)
+        res = subprocess.run([sys.executable, "-I", tool, "run", "--dry-run"], cwd=repo, env=env, capture_output=True, text=True, timeout=120)
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         with open(os.path.join(base, "autorun", "autorun-app.log"), encoding="utf-8") as fh:
             self.assertIn("session 1: #42 ready · Ready — SA thiết kế · sau đó: #43", fh.read())

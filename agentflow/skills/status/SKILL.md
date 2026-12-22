@@ -3,7 +3,7 @@ name: status
 description: Tổng quan AgentFlow của repo này — số ticket theo stage, loop agentflow-autorun, việc chờ người (merge, QC tay, cần thông tin, bị chặn), bất thường (issue đóng mà chưa Done, cột ngoài mapping). --metrics thêm cycle time, first-pass yield, số lần review/QC fail, token + thời gian agent mỗi ticket/bước, thống kê journal. Chỉ đọc.
 argument-hint: "[--metrics] [--days N]"
 disable-model-invocation: true
-allowed-tools: Bash(agentflow-board inspect*) Bash(agentflow-board items*) Bash(agentflow-board metrics*) Bash(agentflow-journal stats*) Bash(agentflow-metrics*) Bash(agentflow-autorun schedule status*)
+allowed-tools: Bash(agentflow-board inspect*) Bash(agentflow-board items*) Bash(agentflow-board metrics*) Bash(agentflow-journal stats*) Bash(agentflow-metrics*) Bash(agentflow-autorun status*)
 ---
 
 **Chỉ đọc — không ghi gì lên GitHub.** Dùng `agentflow-board` (một lệnh trả kết quả đã gom, rẻ token hơn đọc từng issue qua MCP).
@@ -15,7 +15,7 @@ allowed-tools: Bash(agentflow-board inspect*) Bash(agentflow-board items*) Bash(
 ```bash
 agentflow-board inspect "<board.url>" --done "<board.status.done>" --repo <owner/repo>
 agentflow-board items "<board.url>" --open --fields "Status,<fields.priority>" --repo <owner/repo>
-agentflow-autorun schedule status
+agentflow-autorun status
 ```
 
 In bảng theo **stage** (`board.status`: tên cột → stage), không in từng card trừ dòng chờ người:
@@ -30,7 +30,7 @@ in_qc           <n>    (chờ QC tay: <k>)
 ready_to_merge  <n>    ← chờ merge: #a, #b
 done            <n>
 Chờ người: needs-info #… · blocked #… · qc-manual #…
-Loop: <log cuối · chờ thử lại #… | chưa cài: `! agentflow-autorun schedule install`>
+Loop: <đang chạy: #ticket · doing | dừng: `! agentflow-autorun start`> · chờ thử lại #… · log cuối
 ```
 
 ## 2. Bất thường (mỗi cái một dòng `⚠`, kèm cách sửa)

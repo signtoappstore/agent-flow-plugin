@@ -22,7 +22,8 @@ BUDGETS = {
     "agents/dev.md": 8150, "references/dev-code.md": 7800, "references/dev-verify.md": 2200, "references/ux.md": 5050,
     "references/protocol.md": 14800, "references/dispatch.md": 3200, "references/do-live.md": 4600, "references/design.md": 2600, "references/automation.md": 8200,
     "references/engineering.md": 3250, "references/clarify.md": 6150, "references/sa-ask.md": 2500, "references/autopilot.md": 1900, "references/staging.md": 1800,
-    "skills/init/SKILL.md": 11100, "skills/learn/SKILL.md": 5100, "skills/do/SKILL.md": 1150, "skills/doctor/SKILL.md": 2000,
+    "references/browser.md": 2750,  # tool names to load, how to prove the browser is on this machine, when to use it, its rules
+    "skills/init/SKILL.md": 11100, "skills/learn/SKILL.md": 5100, "skills/do/SKILL.md": 1150, "skills/doctor/SKILL.md": 2120,
     "skills/status/SKILL.md": 3000, "skills/task/SKILL.md": 11700, "skills/init/references/board-setup.md": 5550,
     "agents/audit.md": 6100, "references/audit-qa.md": 6750, "references/audit-arch.md": 4800, "references/audit-product.md": 3850,
     "references/audit-ux.md": 5400, "references/audit-ticket.md": 5300, "skills/audit-improve/SKILL.md": 6500,
@@ -139,20 +140,17 @@ class Frontmatter(unittest.TestCase):
 
     def test_agents_can_reach_what_their_prompt_uses(self):
         for name in AGENTS:
-            tools = [t.strip() for t in frontmatter("agents/%s.md" % name)["tools"].split(",")]
-            with self.subTest(name):
-                self.assertIn("ToolSearch", tools)  # MCP tools are deferred
-                self.assertIn("mcp__plugin_agentflow_github__*", tools)
-                self.assertIn("Bash", tools)
-                self.assertNotIn("Agent", tools)
+            meta = frontmatter("agents/%s.md" % name)
+            with self.subTest(name):  # no list: every tool of the session, the browser included; the guard holds the roles apart
+                self.assertNotIn("tools", meta)
+                self.assertNotIn("disallowedTools", meta)
+                self.assertIn("${CLAUDE_PLUGIN_ROOT}/references/browser.md", read("agents/%s.md" % name))
 
-    def test_least_privilege(self):
-        tools = {n: frontmatter("agents/%s.md" % n)["tools"] for n in AGENTS}
-        self.assertNotRegex(tools["sa"], r"\b(Write|Edit)\b")  # SA reads and reviews; DEV deploys and resolves staging conflicts
-        self.assertRegex(tools["dev"], r"\bEdit\b")
-        self.assertNotRegex(tools["audit"], r"\bEdit\b")  # writes its findings file and scratch flows whole; the guard keeps it out of the repo
-        for name in AGENTS:
-            self.assertNotIn("mcp__claude-in-chrome__*", tools[name])
+    def test_browser_is_proved_to_be_on_this_machine(self):
+        text = read("references/browser.md")
+        for part in ("onThisComputer", "select_browser", "agentflow-e2e here", "máy khác"):
+            self.assertIn(part, text)
+        self.assertIn("mcp__claude-in-chrome", afconfig.AGENT_ALLOW)
 
     def test_mcp_prefix_matches_the_manifest(self):
         servers = json.loads(read(".mcp.json"))["mcpServers"]
@@ -223,7 +221,7 @@ class Manifest(unittest.TestCase):
                 names = [a.name for a in node.names] if isinstance(node, ast.Import) else [node.module] if isinstance(node, ast.ImportFrom) else []
                 for name in names:
                     root = name.split(".")[0]
-                    if allowed is not None and root not in ("afconfig", "shellparse", "claims", "outline"):
+                    if allowed is not None and root not in ("afconfig", "shellparse", "claims", "outline", "flowsessions"):
                         self.assertIn(root, allowed, path)
 
 
@@ -459,6 +457,9 @@ class StateMachine(unittest.TestCase):
         ("references/dev-code.md", r"agentflow-style origin/<base>`", "DEV soát biểu thức bị bẻ dòng"),
         ("references/automation.md", r"\*\*Maestro trước\*\*", "Maestro là lựa chọn đầu cho mobile và web"),
         ("references/automation.md", r"Không dùng lệnh `\*WithAI`", "không gửi ảnh staging ra AI ngoài"),
+        ("references/automation.md", r"khác email mới `clearState` \+ gõ", "subflow đăng nhập dùng lại phiên đang mở"),
+        ("references/automation.md", r"Không đăng xuất cuối flow, không `clearState` trước subflow", "không đăng nhập/xuất thừa giữa các flow"),
+        ("references/automation.md", r"tag `serial-<tên>`.*tag `exclusive`", "flow đụng thứ dùng chung không chạy song song"),
         ("references/dev-code.md", r"\*\*Tự review trước khi push\*\*", "DEV tự review, tìm nơi gọi"),
         ("references/dev-code.md", r"bảng AC \(AC → file chính → TC → flow\)", "PR có bảng AC cho SA"),
         ("references/dispatch.md", r"`spawn` → `agentflow-board preflight` trước: `push: false` ⇒ dừng, không spawn", "mạng chặn push thì dừng trước khi tốn token"),
@@ -803,9 +804,7 @@ class SharedFacts(unittest.TestCase):
                         self.assertIn((role, event), known)
 
     def test_audit_never_writes_github(self):
-        tools = frontmatter("agents/audit.md")["tools"]
-        self.assertIn("mcp__plugin_agentflow_github__*", tools)  # reads issues for the product lens
-        self.assertIn('"audit"', read("scripts/guard.py"))  # … and the guard keeps it to reads
+        self.assertIn("AUDIT_MCP_SERVERS", read("scripts/guard.py"))  # it reads issues, the guard keeps it to reads
         self.assertNotRegex(read("agents/audit.md"), r"\b(issue_write|add_issue_comment|projects_write)\b")
 
     def test_every_role_prefix_used_by_its_agent(self):

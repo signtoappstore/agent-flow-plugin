@@ -150,10 +150,10 @@ def block(reason):
     sys.exit(2)
 
 
-ROLE_ALIASES = {"reviewer": "sa"}  # 2.x name of the SA
 READ_ONLY = ("sa", "audit")  # roles that change no git ref, push nothing and run no workflow
 ROLE_NAME = {"sa": "SA", "audit": "Audit", "dev": "DEV"}
 # What the auditor may call: reads only. A list of reads, not of writes, so a tool the server adds later stays closed.
+AUDIT_MCP_SERVERS = re.compile(r"^mcp__\w*(github|figma)")  # what the audit only reads; other servers are open to it
 AUDIT_MCP_READ = re.compile(r"^(get|list|search)_|_(read|get|list)$|^(get_me|whoami|create_session)$")
 AUDIT_BOARD_READ = {"whoami", "inspect", "items", "milestones", "metrics", "checks", "repo", "group"}
 AUDIT_GH_READ = {"list", "view", "status", "diff", "checks"}
@@ -208,8 +208,7 @@ def check_procedure(session, commit=False):
 
 def role_of(data):
     kind = str(data.get("agent_type") or "")
-    role = kind.split(":", 1)[1] if kind.startswith("agentflow:") else None
-    return ROLE_ALIASES.get(role, role)
+    return kind.split(":", 1)[1] if kind.startswith("agentflow:") else None
 
 
 def parent_dir(path):
@@ -1044,7 +1043,7 @@ def issue_flag(args):
 
 
 def check_claim(issue, scope, session, doing):
-    """A ticket another Claude session works on now (a scheduled tick, /agentflow:do typed elsewhere) is off limits."""
+    """A ticket another Claude session works on now (a tick of the loop, /agentflow:do typed elsewhere) is off limits."""
     held = claims.holder(scope.main, issue, session.session_id) if issue and scope and session.session_id else None
     if held:
         block("[AF:claim] #%d đang chạy ở session khác (%s) — bỏ ticket này khỏi lượt, %s (dispatch §5)." % (issue, claims.describe(held), doing))
@@ -1053,10 +1052,10 @@ def check_claim(issue, scope, session, doing):
 def check_autorun_tool(args, session):
     sub = next((a for a in args if not a.startswith("-")), "")
     if session.role:
-        block("agentflow-autorun là việc của người và của nhịp nền — subagent không gọi.")
-    if sub in ("tick", "watch") or (sub == "schedule" and "install" in args) or (sub == "claims" and any(a.startswith("--clear") for a in args)):
-        block("chạy nền do người bật/tắt (một nhịp mở session `claude -p` mới, xoá claim có thể làm hai agent chung một ticket): "
-              "gõ `! agentflow-autorun %s` trong prompt." % " ".join(args))
+        block("agentflow-autorun là việc của người và của loop — subagent không gọi.")
+    if sub in ("start", "stop", "run") or (sub == "claims" and any(a.startswith("--clear") for a in args)):
+        block("loop do người bật/tắt (loop mở session `claude -p` mới cho từng ticket, xoá claim có thể làm hai agent chung một "
+              "ticket): gõ `! agentflow-autorun %s` trong prompt." % " ".join(args))
 
 
 def check_e2e_tool(args, session):
@@ -1300,7 +1299,7 @@ def check_mcp(tool, ti, session):
             if isinstance(ti.get(key), str):
                 check_bash(ti[key], session)
     role = session.role
-    if role == "audit" and low.startswith("mcp__") and not AUDIT_MCP_READ.search(low.rsplit("__", 1)[-1]):
+    if role == "audit" and AUDIT_MCP_SERVERS.search(low) and not AUDIT_MCP_READ.search(low.rsplit("__", 1)[-1]):
         block("Audit chỉ đọc (`get_*`, `list_*`, `search_*`, `*_read`) — /agentflow:audit-improve tạo ticket.")
     if any(k in low for k in ("create_or_update_file", "push_files", "delete_file")):
         if role in READ_ONLY:
@@ -1337,8 +1336,8 @@ FLOW_COMMAND = re.compile(r"<command-name>/agentflow:[\w-]+</command-name>")
 FLOW_PROMPT = re.compile(r"\A\s*/agentflow:[\w-]+")
 LOOPED = re.compile(r"<command-name>/loop</command-name>\s*<command-args>[^<]*?(/agentflow:[^<]*)")
 ANY_COMMAND = re.compile(r"<command-name>/[^<]+</command-name>")
-# Turn text Claude Code writes itself, in transcripts from before `origin` was recorded.
-NOT_A_TURN = ("<task-notification>", "<local-command-stdout>", "<local-command-stderr>", "<local-command-caveat>", "[Request interrupted")
+# Turn text Claude Code writes itself without an `origin`.
+NOT_A_TURN = ("<local-command-stdout>", "<local-command-stderr>", "<local-command-caveat>", "[Request interrupted")
 # Scripts that move the flow on (board events, ticket worktrees, audit); reads of the board stay open.
 FLOW_TOOLS = ("agentflow-board", "agentflow-base", "agentflow-audit", "agentflow-improve")
 # run.sh of the evals drops this file into its temporary copy of the plugin: an eval spawns an agent straight away.
@@ -1401,12 +1400,15 @@ def flow_allowed(session):
 
 
 NOT_IN_COMMAND = ("chỉ chạy trong lệnh `/agentflow:*` người gõ (`/agentflow:do #n`, `/agentflow:audit-improve`…) hay session của "
-                  "`agentflow-autorun` — `/goal`, `/loop` hay prompt ngoài lệnh không chạy AgentFlow (chạy liên tục: "
-                  "`! agentflow-autorun schedule install`). Tự làm việc được giao, hoặc báo người lệnh phù hợp.")
+                  "`agentflow-autorun` — `/goal`, `/loop` hay prompt ngoài lệnh không chạy AgentFlow (chạy cả hàng đợi: "
+                  "`! agentflow-autorun start`; workflow staging: `agentflow-board workflows|dispatch|rerun|cancel <owner/repo>` "
+                  "chạy được mọi lúc). Tự làm việc được giao, hoặc báo người lệnh phù hợp.")
 
 
 def check_spawn(ti, session):
     kind = str(ti.get("subagent_type") or "")
+    if kind.startswith("agentflow:") and session.role:  # a nested end would release the ticket's claim under the orchestrator
+        block("`%s` do orchestrator spawn — trả `RESULT`, bước kế tự chạy." % kind)
     if kind.startswith("agentflow:") and not flow_allowed(session):
         block("`%s` %s" % (kind, NOT_IN_COMMAND))
     issue, scope = claims.issue_of(ti.get("prompt")), session.scope(session.cwd)
@@ -1418,10 +1420,17 @@ def check_spawn(ti, session):
             pass
 
 
+# Open to any session of the repo: the board itself keeps them to the staging branch and staging.workflows (wipe needs a ticket).
+STAGING_RUN = {"workflows", "dispatch", "rerun", "cancel"}
+HELP = {"-h", "--help"}
+
+
 def check_flow_tool(exe, args, session):
-    is_read = exe == "agentflow-board" and bool(args) and args[0] in AUDIT_BOARD_READ
-    if not is_read and not flow_allowed(session):
-        block("`%s %s` %s" % (exe, " ".join(args[:1]), NOT_IN_COMMAND))
+    sub = next((a for a in args if not a.startswith("-")), "")
+    is_board_open = exe == "agentflow-board" and (sub in AUDIT_BOARD_READ or sub in STAGING_RUN)
+    is_help = not sub and bool(args) and set(args) <= HELP
+    if not is_board_open and not is_help and not flow_allowed(session):
+        block("`%s %s` %s" % (exe, sub or " ".join(args[:1]), NOT_IN_COMMAND))
 
 
 def evaluate(data):

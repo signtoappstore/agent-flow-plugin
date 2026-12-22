@@ -216,12 +216,12 @@ ROLES = [  # role, want, tool, input
     (None, "ALLOW", "Bash", {"command": "agentflow-improve next o/r --map /tmp/af-audit-r/map.json --out /tmp/af-audit-r --sha abc"}),
     (None, "ALLOW", "Bash", {"command": "agentflow-improve file o/r --dir /tmp/af-audit-r/auth"}),
     (None, "ALLOW", "Bash", {"command": "agentflow-autorun wake"}),
-    (None, "ALLOW", "Bash", {"command": "agentflow-autorun schedule status"}),
-    (None, "ALLOW", "Bash", {"command": "agentflow-autorun schedule uninstall"}),
+    (None, "ALLOW", "Bash", {"command": "agentflow-autorun status"}),
+    (None, "ALLOW", "Bash", {"command": "agentflow-autorun check"}),
     (None, "ALLOW", "Bash", {"command": "agentflow-autorun claims"}),
-    (None, "BLOCK", "Bash", {"command": "agentflow-autorun schedule install --every 15"}),
-    (None, "BLOCK", "Bash", {"command": "agentflow-autorun tick"}),
-    (None, "BLOCK", "Bash", {"command": "agentflow-autorun watch --every 15"}),
+    (None, "BLOCK", "Bash", {"command": "agentflow-autorun start"}),
+    (None, "BLOCK", "Bash", {"command": "agentflow-autorun stop --now"}),
+    (None, "BLOCK", "Bash", {"command": "agentflow-autorun run --until-idle"}),
     (None, "BLOCK", "Bash", {"command": "agentflow-autorun claims --clear 42"}),
     ("dev", "BLOCK", "Bash", {"command": "agentflow-autorun wake"}),
     ("audit", "ALLOW", "Bash", {"command": "agentflow-improve features --map /tmp/af-improve/map.json"}),
@@ -298,7 +298,7 @@ ROLES = [  # role, want, tool, input
     ("dev", "ALLOW", "Bash", {"command": "cd .claude/worktrees/af-7 && agentflow-style origin/master"}),
     ("dev", "ALLOW", "Bash", {"command": "agentflow-board feedback acme/app --issue 7"}),
     ("sa", "ALLOW", "Bash", {"command": "agentflow-style origin/master origin/feat/7-x"}),
-    ("reviewer", "BLOCK", "Bash", {"command": "git push origin feat/1"}),
+    ("sa", "BLOCK", "Bash", {"command": "git push origin feat/1"}),
     (None, "ALLOW", "Bash", {"command": "agentflow-board feedback acme/app --summary --issue 7 --issue 8"}),
     ("dev", "BLOCK", "Edit", {"file_path": os.path.realpath(GUARD)}),
     ("dev", "BLOCK", "Write", {"file_path": ".claude/worktrees/af-7/a.py", "content": "T = '%s'" % FAKE_PAT}),
@@ -311,7 +311,7 @@ ROLES = [  # role, want, tool, input
     ("sa", "ALLOW", "Bash", {"command": "git fetch -q origin master feat/7-x && git diff --stat origin/master...origin/feat/7-x"}), ("sa", "ALLOW", "Bash", {"command": "git show origin/feat/7-x:web/src/app.ts"}),
     ("sa", "BLOCK", "mcp__plugin_agentflow_github__update_pull_request", {"draft": False}), ("sa", "BLOCK", "Bash", {"command": "gh pr ready 12"}),
     ("sa", "ALLOW", "Bash", {"command": "gh pr ready 12 --undo"}),
-    ("reviewer", "BLOCK", "Bash", {"command": "git -C %s push origin HEAD:staging" % STAGING_WT}),
+    ("sa", "BLOCK", "Bash", {"command": "git -C %s push origin HEAD:staging" % STAGING_WT}),
     # DEV deploys: staging worktree detached at origin/staging, merge the PR branch in, push it to staging only
     ("dev", "ALLOW", "Bash", {"command": "git worktree add -q --detach %s origin/staging" % STAGING_WT}), ("dev", "BLOCK", "Bash", {"command": "git worktree add -q -b s %s origin/staging" % STAGING_WT}),
     ("dev", "BLOCK", "Bash", {"command": "git worktree add -q --detach .claude/worktrees/af-9 origin/staging"}), ("dev", "ALLOW", "Bash", {"command": "git worktree remove --force %s" % STAGING_WT}),
@@ -401,6 +401,14 @@ ROLES = [  # role, want, tool, input
     ("audit", "BLOCK", "mcp__plugin_agentflow_github__projects_write", {"method": "add_project_item"}),
     ("audit", "BLOCK", "mcp__plugin_agentflow_github__sub_issue_write", {"method": "add"}),
     ("audit", "BLOCK", "mcp__plugin_agentflow_figma__use_figma", {}),
+    ("audit", "ALLOW", "mcp__claude-in-chrome__navigate", {"url": "http://localhost:3000"}),
+    ("audit", "ALLOW", "mcp__claude-in-chrome__computer", {"action": "screenshot"}),
+    ("dev", "ALLOW", "mcp__claude-in-chrome__javascript_tool", {"text": "document.title"}),
+    ("sa", "ALLOW", "mcp__claude-in-chrome__read_console_messages", {"pattern": "error"}),
+    ("dev", "ALLOW", "Bash", {"command": "agentflow-e2e here"}),
+    ("dev", "BLOCK", "Agent", {"subagent_type": "agentflow:sa", "prompt": "ISSUE: #42"}),
+    ("dev", "ALLOW", "Agent", {"subagent_type": "Explore", "prompt": "tìm nơi gọi"}),
+    ("sa", "BLOCK", "Edit", {"file_path": "web/a.ts", "old_string": "a", "new_string": "b"}),
     ("audit", "ALLOW", "mcp__plugin_agentflow_github__issue_read", {"method": "get", "issue_number": 1}),
     ("audit", "ALLOW", "mcp__plugin_agentflow_github__search_issues", {"query": "repo:o/r is:issue"}),
     ("audit", "ALLOW", "mcp__plugin_agentflow_github__projects_list", {"method": "list_project_items"}),
@@ -654,9 +662,7 @@ class GuardCase(unittest.TestCase):
         plain = user("làm giúp tôi task #12 trên Jira", **human)
         goal = {"type": "system", "subtype": "local_command",
                 "content": "<command-name>/goal</command-name>\n<command-message>goal</command-message>\n<command-args>xử lý hết ticket Ready</command-args>"}
-        goal_old = user("<command-name>/goal</command-name>\n<command-message>goal</command-message>\n<command-args>sửa lỗi</command-args>")
         notified = user("<task-notification>\n<task-id>a1</task-id>\n</task-notification>", origin={"kind": "task-notification", "producer": "session-task"})
-        notified_old = user("<task-notification>\n<task-id>a1</task-id>\n</task-notification>")
         summary = user("This session is being continued from a previous conversation…", isCompactSummary=True)
         mention = user("chạy /agentflow:do #12 giúp tôi", **human)  # words, not a command: the person has not run it
         echoed = user([{"type": "tool_result", "tool_use_id": "t1", "content": "<command-name>/agentflow:do</command-name>"}])
@@ -664,7 +670,7 @@ class GuardCase(unittest.TestCase):
         queued = {"type": "attachment", "attachment": {"type": "queued_command", "prompt": "nhớ dùng nhánh mới", "origin": {"kind": "human"}}}
 
         self.assertEqual(self.spawn([plain, typed, skill_body]), 0)
-        self.assertEqual(self.spawn([typed, skill_body, notified, summary, notified_old, queued, echoed]), 0)  # the run goes on
+        self.assertEqual(self.spawn([typed, skill_body, notified, summary, queued, echoed]), 0)  # the run goes on
         self.assertEqual(self.spawn([headless]), 0)
         self.assertEqual(self.spawn([looped]), 2)  # agentflow-autorun is the loop, /loop would keep every round in one session
         self.assertEqual(self.spawn([looped, fired]), 2)
@@ -679,7 +685,6 @@ class GuardCase(unittest.TestCase):
         self.assertEqual(self.spawn([typed, goal, typed]), 0)
         self.assertEqual(self.spawn([goal]), 2)
         self.assertEqual(self.spawn([typed, goal, notified]), 2)
-        self.assertEqual(self.spawn([typed, goal_old]), 2)
         self.assertEqual(self.spawn([mention, echoed, other]), 2)
         self.assertEqual(self.spawn([plain], kind="Explore"), 0)  # other agents are not ours to gate
         self.assertEqual(self.spawn([plain], kind="agentflow:dev"), 2)
@@ -696,6 +701,13 @@ class GuardCase(unittest.TestCase):
         self.assertEqual(self.flow_tool([plain], "agentflow-audit scan"), 2)
         self.assertEqual(self.flow_tool([plain], "agentflow-board whoami"), 0)  # reads stay open
         self.assertEqual(self.flow_tool([plain], "agentflow-style master"), 0)
+        self.assertEqual(self.flow_tool([plain], "agentflow-board dispatch o/r --on deploy_backend"), 0)  # staging runs stay open
+        self.assertEqual(self.flow_tool([goal], "agentflow-board workflows o/r"), 0)
+        self.assertEqual(self.flow_tool([plain], "agentflow-board rerun o/r"), 0)
+        self.assertEqual(self.flow_tool([plain], "agentflow-board cancel o/r"), 0)
+        self.assertEqual(self.flow_tool([plain], "agentflow-board --help"), 0)
+        self.assertEqual(self.flow_tool([plain], "agentflow-board ops o/r restart"), 2)
+        self.assertEqual(self.flow_tool([plain], "agentflow-board transition o/r --issue 7"), 2)
         self.assertEqual(self.flow_tool([typed], "agentflow-audit scan"), 0)
         self.assertEqual(self.flow_tool([typed, plain], "agentflow-base worktree 12 --branch b"), 0)
         self.assertEqual(self.flow_tool([typed, goal], "agentflow-base worktree 12 --branch b"), 2)
@@ -760,7 +772,7 @@ class GuardCase(unittest.TestCase):
         return subprocess.run([sys.executable, "-I", GUARD], input=json.dumps(payload), capture_output=True, text=True, timeout=15, env=env)
 
     def test_one_session_per_ticket(self):
-        # A scheduled tick (agentflow-autorun) and /agentflow:do typed by a person read the same board: without a claim
+        # A tick of the loop (agentflow-autorun) and /agentflow:do typed by a person read the same board: without a claim
         # both spawn a DEV on #42 — one branch, one worktree, one staging run.
         with tempfile.TemporaryDirectory() as claims_dir:
             def spawn(session, issue, kind="agentflow:dev"):

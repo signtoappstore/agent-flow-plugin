@@ -11,8 +11,9 @@ changes, and left an inline comment that would break div.
 manual-pass: a human QC ticked the checklist and dragged the card. manual-qc: the PR asks
 for a test on a real device, so code closes the ticket into the human QC. pipeline-fail: DEV verifies a ticket
 whose staging build fails because of this PR. pipeline-infra: it fails because of the infrastructure. pipeline-timeout: it never reports.
-loop: the loop itself — `agentflow-autorun tick` with three fresh tickets in Ready. Each must reach Ready to Merge, each in
-sessions of its own (`claude -p "/agentflow:do #n --tick"`, one ticket a session, one session at a time), in board order.
+loop: the loop itself — `agentflow-autorun run --until-idle` with three fresh tickets in Ready. Each must reach Ready to Merge, each in
+sessions of its own (`claude -p "/agentflow:do #n --tick"`, one ticket a session, one session at a time), in board order, one
+ticket at its gate before the next starts.
 
 Every scenario runs while the person works on something else in the main checkout: own branch, an uncommitted edit
 (person_at_work). The ticket's worktree comes from origin, so all of that must stay as it was.
@@ -405,9 +406,12 @@ def loop_assertions(state, repo, bare, master_before, sessions):
                    ("#%d PR nhắm master, đã lên staging" % n, pr.get("base") == "master" and on_staging, (pr.get("base"), head)),
                    ("#%d label sạch" % n, set(t["issue"]["labels"]) - {"Feature"} == {"agentflow"}, t["issue"]["labels"])]
     where = [(own, sorted(spawned)) for own, spawned, _, _ in sessions]
+    owners = [own for own, _, _, _ in sessions if own]
+    turns = [own for i, own in enumerate(owners) if i == 0 or owners[i - 1] != own]  # one entry per stretch of a ticket's sessions
     checks += [("mỗi session một ticket: /agentflow:do #n --tick, agent chỉ cho #n", bool(sessions) and all(
                     own and spawned <= {own} for own, spawned, _, _ in sessions), where),
                ("session chạy lần lượt, không chồng nhau", all(a[3] <= b[2] for a, b in zip(sessions, sessions[1:])), where),
+               ("mỗi ticket tới cổng người rồi mới sang ticket kế", len(turns) == len(set(turns)), owners),
                ("ticket mở session theo thứ tự board (#42, #43, #44)", [own for own, _, _, _ in sessions if own][:1] == [42]
                 and sorted({own for own, _, _, _ in sessions}) == [42, 43, 44], where),
                ("không merge, không APPROVE", not any(c["tool"] == "merge_pull_request" or str(c["args"].get("event")).upper() == "APPROVE" for c in state["calls"]), ""),
@@ -445,8 +449,8 @@ def run_loop(base, repo, plugin, env, a):
     os.chmod(shim, 0o755)
     env = dict(env, AGENTFLOW_CLAUDE=shim, AF_E2E_SESSIONS=folder, AGENTFLOW_AUTORUN_HOME=os.path.join(base, "autorun"),
                AGENTFLOW_CLAIMS_DIR=os.path.join(base, "claims"))
-    cmd = [sys.executable, "-I", os.path.join(plugin, "bin", "agentflow-autorun"), "tick", "--plugin-dir", plugin, "--permission-mode",
-           "bypassPermissions", "--max-budget-usd", a.budget, "--max-sessions", "12", "--wait-flows", "30", "--session-timeout", "40"]
+    cmd = [sys.executable, "-I", os.path.join(plugin, "bin", "agentflow-autorun"), "run", "--until-idle", "--plugin-dir", plugin,
+           "--permission-mode", "bypassPermissions", "--max-budget-usd", a.budget, "--session-timeout", "40"]
     try:
         exit_code = subprocess.run(cmd, cwd=repo, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=a.timeout).returncode
     except subprocess.TimeoutExpired:

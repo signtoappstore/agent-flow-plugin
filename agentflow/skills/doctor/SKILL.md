@@ -1,11 +1,11 @@
 ---
 name: doctor
-description: Kiểm tra nhanh AgentFlow trên repo này — config, token + scope, board + mapping cột, field, label, issue type, base branch + branch protection, nhánh staging + pipeline, surfaces, workflow board, GitHub MCP, Figma MCP, hook guard, Telegram — và nói đúng cách sửa từng lỗi. Chỉ đọc; gọn hơn chạy lại /agentflow:init.
+description: Kiểm tra nhanh AgentFlow trên repo này — config, token + scope, board + mapping cột, field, label, issue type, base branch + branch protection, nhánh staging + pipeline, surfaces, workflow board, GitHub MCP, Figma MCP, hook guard, Telegram, loop — và nói đúng cách sửa từng lỗi. Chỉ đọc; gọn hơn chạy lại /agentflow:init.
 disable-model-invocation: true
 allowed-tools: Bash(agentflow-board doctor*) Bash(agentflow-journal stats*) Bash(agentflow-settings show*) Bash(git check-ignore*)
 ---
 
-Chỉ đọc. Chạy lần lượt, gom kết quả thành **một** bảng ✓ / ⚠ / ✗ (≤ 25 dòng), mỗi ✗ kèm đúng một cách sửa.
+Chạy lần lượt, gom kết quả thành **một** bảng ✓ / ⚠ / ✗ (≤ 25 dòng), mỗi ✗ kèm đúng một cách sửa.
 
 1. **Config + GitHub** (script làm hết phần nặng):
 
@@ -15,6 +15,7 @@ Chỉ đọc. Chạy lần lượt, gom kết quả thành **một** bảng ✓ 
 
 2. **GitHub MCP**: nạp `get_me` bằng ToolSearch rồi gọi. Fail mà bước 1 qua → `/mcp` → `plugin:agentflow:github` → Reconnect (không phải lỗi token). Thiếu tool `projects_*` → token của `gh` thiếu scope `project` (lệnh `gh auth refresh` bước 1 in, rồi Reconnect), hoặc `X-MCP-Toolsets` trong `scripts/mcp-headers.py` bị sửa.
 3. **Figma** (chỉ khi `design.figma: true`): tool MCP `figma` có trong session? Không có / lỗi auth → `/mcp` → figma → Authenticate.
+   **Chrome**: thiếu tool `mcp__claude-in-chrome__*` → ⚠ `/chrome` bật mặc định, mở lại session.
 4. **Hook guard**:
 
    ```bash

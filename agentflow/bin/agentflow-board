@@ -2848,6 +2848,17 @@ def _long_claude_md(root, cfg):
     return out
 
 
+def _loop_checks(root):
+    """agentflow-autorun check: what the loop needs on this machine (claude CLI, the plugin installed for the repo), whether it runs."""
+    try:
+        res = subprocess.run([sys.executable, "-I", os.path.join(os.path.dirname(os.path.realpath(__file__)), "agentflow-autorun"), "check"],
+                             capture_output=True, text=True, timeout=90, cwd=root)
+        checks = json.loads(res.stdout.strip().splitlines()[-1])["checks"]
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError, KeyError) as err:
+        return [("warn", "loop: không kiểm được (%s) — agentflow-autorun check" % err)]
+    return [(level, msg) for level, msg in checks if level in ("ok", "warn", "fail")]
+
+
 def cmd_doctor(a):
     root = a.root or afconfig.repo_root() or "."
     ok = lambda m: print("✓ " + m)  # noqa: E731
@@ -2899,6 +2910,8 @@ def cmd_doctor(a):
              "trong settings của project): agentflow-settings allow --user %s (mọi repo; bỏ --user = chỉ repo này)" % (", ".join(gaps), " ".join(gaps)))
     else:
         ok("permissions.allow đủ cho agent")
+    for level, msg in _loop_checks(root):
+        {"ok": ok, "warn": warn, "fail": fail}[level](msg)
     override = _effort_overrides(root)
     if override:
         warn("%s đặt ở %s: đè effort của mọi agent (SA xhigh ở ticket rủi ro, DEV verify medium…) — bỏ để plugin chọn theo rủi ro"

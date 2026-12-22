@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import urllib.request
 
 ROOT = os.path.realpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 FAKE_PAT = "gh" + "p_" + "a1B2" * 9
@@ -390,12 +391,17 @@ run:
   max_regression: 3
 """
 FAKE_MAESTRO = """#!/usr/bin/env python3
-# Maestro as the runner sees it: `maestro [--device D] test [flags] --format junit --output X --test-output-dir O -e K=V… FLOW…`.
+# Maestro as the runner sees it: `maestro [--driver-host-port P] [--device D] test [flags] --format junit --output X --test-output-dir O -e K=V… FLOW…`.
 # A flow named *bad* fails its assert; *syntax* aborts the whole call before any flow (no report), like a YAML error;
+# *crash* kills the call when its turn comes, once: the flows before it are only in the output;
 # *slow* takes 5 s; *lost* fails its first run with the simulator dropping the driver, as measured on two simulators.
-# Every call is appended to $FAKE_MAESTRO_LOG as one JSON line.
+# FAKE_MAESTRO_OLD: a version without --driver-host-port. Every call is appended to $FAKE_MAESTRO_LOG as one JSON line.
 import json, os, sys, time
 args = sys.argv[1:]
+began = time.time()
+port = args[args.index("--driver-host-port") + 1] if "--driver-host-port" in args else None
+if port and os.environ.get("FAKE_MAESTRO_OLD"):
+    sys.exit("Unknown option: '--driver-host-port'")
 device = args[args.index("--device") + 1] if "--device" in args else None
 args = args[args.index("test") + 1:]
 flows, env, out, i = [], {}, None, 0
@@ -416,31 +422,63 @@ while i < len(args):
     if not a.startswith("-"):
         flows.append(a)
     i += 1
-if os.environ.get("FAKE_MAESTRO_LOG"):
-    with open(os.environ["FAKE_MAESTRO_LOG"], "a") as fh:
-        fh.write(json.dumps({"device": device, "flows": flows, "account": env.get("ACCOUNT"),
-                             "no_reinstall": "--no-reinstall-driver" in sys.argv}) + "\\n")
+def log():
+    if os.environ.get("FAKE_MAESTRO_LOG"):
+        with open(os.environ["FAKE_MAESTRO_LOG"], "a") as fh:
+            fh.write(json.dumps({"device": device, "flows": flows, "account": env.get("ACCOUNT"), "port": port, "span": [began, time.time()],
+                                 "env": sorted(env), "secret": os.environ.get("MAESTRO_PASSWORD"),
+                                 "no_reinstall": "--no-reinstall-driver" in sys.argv}) + "\\n")
 if any("syntax" in f for f in flows):
+    log()
     print("Unknown Property: timeout at " + next(f for f in flows if "syntax" in f))
     sys.exit(1)
 cases, failed = [], 0
 for f in flows:
     time.sleep(5 if "slow" in f else 0.3)
     marker = os.environ.get("FAKE_MAESTRO_LOG", "/nonexistent") + "." + os.path.basename(f)
+    if "crash" in f and not os.path.exists(marker):
+        open(marker, "w").close()
+        log()
+        sys.exit("java.nio.file.FileSystemException")
     lost = "lost" in f and not os.path.exists(marker)
     if lost:
         open(marker, "w").close()
     bad = "bad" in f or lost
     failed += bad
     why = "Device became unreachable while processing terminateApp" if lost else 'Assert that "Done" is visible... FAILED'
-    print(why if bad else "ok")
+    print("[%s] %s (1m 3s)%s" % ("Failed" if bad else "Passed", os.path.basename(f)[:-5], " (%s)" % why if bad else ""), flush=True)
     cases.append('<testcase id="%s" name="%s" file="%s" time="1.5" status="%s">%s</testcase>' % (
         f, f, f, "ERROR" if bad else "SUCCESS", "<failure>%s</failure>" % why if bad else ""))
 if out:
     with open(out, "w") as fh:
         fh.write('<testsuites><testsuite name="Test Suite">%s</testsuite></testsuites>' % "".join(cases))
+log()
 sys.exit(1 if failed else 0)
 """
+# `xcrun simctl` with one iPhone 18 Pro type; the simulators it was asked to create and boot live in $FAKE_SIMS.
+FAKE_XCRUN = """#!/usr/bin/env python3
+import json, os, plistlib, sys
+path, args = os.environ["FAKE_SIMS"], sys.argv[2:]
+sims = json.load(open(path)) if os.path.exists(path) else {}
+kind, ios = "com.apple.CoreSimulator.SimDeviceType.iPhone-18-Pro", "com.apple.CoreSimulator.SimRuntime.iOS-27-2"
+if args[0] == "list":
+    devs = [{"udid": u, "name": n, "state": "Shutdown", "isAvailable": True, "deviceTypeIdentifier": kind} for n, u in sims.items()]
+    print(json.dumps({"devices": {ios: devs}, "runtimes": [{"identifier": ios, "version": "27.2", "isAvailable": True, "platform": "iOS",
+          "supportedDeviceTypes": [{"identifier": kind + "-Max"}, {"identifier": kind}]}]}))
+elif args[0] == "create":
+    assert args[2:] == [kind, ios], args
+    sims[args[1]] = "UDID-" + args[1]
+    json.dump(sims, open(path, "w"))
+    print(sims[args[1]])
+elif args[0] == "listapps":  # the app of this simulator, with the link it declares
+    app = path + ".app"
+    os.makedirs(app, exist_ok=True)
+    plistlib.dump({"CFBundleURLTypes": [{"CFBundleURLSchemes": ["shop"]}]}, open(os.path.join(app, "Info.plist"), "wb"))
+    print(json.dumps({"x.shop": {"ApplicationType": "User", "Path": app}, "com.apple.Maps": {"ApplicationType": "System", "Path": app}}))
+with open(path + ".log", "a") as fh:
+    fh.write(" ".join(args) + "\\n")
+"""
+SIGN_IN = "- runFlow:\n    file: shared/form.yaml\n    env:\n      EMAIL: ${%s}\n- tapOn: Orders\n"
 
 
 class E2E(RepoCase):
@@ -530,8 +568,14 @@ class E2E(RepoCase):
         os.makedirs(fake, exist_ok=True)
         with open(os.path.join(fake, "maestro"), "w") as fh:
             fh.write(FAKE_MAESTRO)
-        os.chmod(os.path.join(fake, "maestro"), 0o755)
-        return dict(self.env, PATH=fake + ":/usr/bin:/bin", FAKE_MAESTRO_LOG=os.path.join(self.out.name, "calls.jsonl"))
+        with open(os.path.join(fake, "xcrun"), "w") as fh:
+            fh.write(FAKE_XCRUN)
+        with open(os.path.join(fake, "plutil"), "w", encoding="utf-8") as fh:
+            fh.write("#!/bin/sh\ncat\n")
+        for name in ("maestro", "xcrun", "plutil"):
+            os.chmod(os.path.join(fake, name), 0o755)
+        return dict(self.env, PATH=fake + ":/usr/bin:/bin", FAKE_MAESTRO_LOG=os.path.join(self.out.name, "calls.jsonl"),
+                    FAKE_SIMS=os.path.join(self.out.name, "sims.json"))
 
     def run_flows(self, *flows, extra=(), name="web"):
         env = self.maestro_env()
@@ -542,6 +586,15 @@ class E2E(RepoCase):
     def wait(self, env, *args):
         res = tool("agentflow-e2e", "wait", *args, cwd=self.repo, env=env)
         return res.returncode, json.loads(res.stdout)
+
+    def test_here_serves_a_code_only_this_machine_can_show(self):
+        res = tool("agentflow-e2e", "here", cwd=self.repo, env=self.env)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        out = json.loads(res.stdout)
+        self.assertRegex(out["url"], r"^http://127\.0\.0\.1:\d+/$")
+        self.assertNotIn(out["code"], out["url"])  # an error page shows the url, never the code
+        with urllib.request.urlopen(out["url"], timeout=10) as page:
+            self.assertIn("<title>AgentFlow %s</title>" % out["code"], page.read().decode())
 
     def test_run_is_detached_and_wait_reports_failures_without_secrets(self):
         self.write("web/.maestro/af-42-tc2-bad.yaml", "url: x\n---\n")
@@ -717,6 +770,25 @@ class E2E(RepoCase):
         self.assertEqual((code, run["done"], [f["flow"] for f in run["failed"]]), (1, 3, [".maestro/af-42-tc3-syntax.yaml"]))
         self.assertIn("Unknown Property", run["failed"][0]["step"])
 
+    def test_a_call_that_dies_keeps_its_results_and_goes_on_in_one_call(self):
+        flows = self.account_flows("web", SHOP=5)
+        order = [".maestro/a-ok.yaml", ".maestro/b-bad.yaml", ".maestro/c-crash.yaml", ".maestro/d-ok.yaml", ".maestro/e-ok.yaml"]
+        for old, new in zip(flows, order):
+            os.rename(os.path.join(self.repo, "web", old), os.path.join(self.repo, "web", new))
+        res, env = self.run_flows(*order)
+        code, out = self.wait(env, "--issue", "42", "--max", "30")
+        run = out["runs"][0]
+        self.assertEqual((code, run["done"], [f["flow"] for f in run["failed"]]), (1, 5, [order[1]]), res.stdout)
+        self.assertIn('Assert that "Done" is visible', run["failed"][0]["step"])
+        first, second = [c["flows"] for c in self.calls()]
+        done = first[:first.index(order[2])]
+        self.assertEqual(sorted(second), sorted(set(order) - set(done)))  # not one call per flow, nothing twice
+
+    def test_a_flow_name_no_folder_can_hold_is_refused(self):
+        self.write("web/.maestro/long.yaml", "url: x\nname: %s\n---\n- tapOn: A\n" % ("một tên dài " * 20))
+        res, _ = self.run_flows(".maestro/long.yaml", ".maestro/pay.yaml")
+        self.assertEqual((res.returncode, json.loads(res.stdout)["flows"]), (3, [".maestro/long.yaml"]))
+
     def test_a_simulator_that_drops_its_driver_is_not_a_failed_flow(self):
         self.write("mobile/.maestro/lost.yaml", "appId: x\n---\n- launchApp\n")
         flows = [".maestro/lost.yaml", ".maestro/settings.yaml"]
@@ -744,10 +816,181 @@ class E2E(RepoCase):
         own = [c["device"] for c in calls for f in c["flows"] if "af-42" in f]
         self.assertEqual(sorted(own), ["A", "B"])  # the repeat ran on the other device
         self.assertEqual(sorted(f for c in calls for f in c["flows"] if "af-42" not in f), sorted(flows[1:]))  # others once
-        self.assertFalse(any(c["no_reinstall"] for c in calls))  # two simulators share the host's ports: always a fresh driver
+        ports = {c["device"]: c["port"] for c in calls}
+        self.assertTrue(ports["A"] and ports["B"] and ports["A"] != ports["B"], ports)  # each device its own driver port
         res = tool("agentflow-e2e", "run", "--issue", "42", "--dir", os.path.join(self.repo, "mobile"), "--name", "mobile",
                    "--device", "A", "--device", "B", "--shard-env", envs[1], ".maestro/pay.yaml", cwd=self.repo, env=env)
         self.assertEqual(res.returncode, 3)  # one account file per device
+
+    def account_flows(self, surface, **accounts):
+        """Flows signing in as each account: account_flows("web", SHOP=2) → two flows with SHOP_EMAIL."""
+        self.write("%s/.maestro/shared/form.yaml" % surface, "url: x\n---\n- inputText: ${EMAIL}\n- inputText: ${PASSWORD}\n")
+        flows = []
+        for name, count in accounts.items():
+            for n in range(count):
+                flows.append(".maestro/%s-%d.yaml" % (name.lower(), n))
+                self.write("%s/%s" % (surface, flows[-1]), "url: x\n---\n" + SIGN_IN % (name + "_EMAIL"))
+        return flows
+
+    def overlap(self, a, b):
+        return a["span"][0] < b["span"][1] and b["span"][0] < a["span"][1]
+
+    def test_web_lanes_run_at_once_and_an_account_signs_in_once(self):
+        flows = self.account_flows("web", SHOP=3, STAFF=2, FREE=2)
+        res, env = self.run_flows(*flows, ".maestro/pay.yaml", extra=("--lanes", "4", "-e", "SHOP_EMAIL=s@x", "-e", "STAFF_EMAIL=t@x"))
+        self.assertGreater(json.loads(res.stdout)["lanes"], 1)
+        code, out = self.wait(env, "--issue", "42", "--max", "30")
+        self.assertEqual((code, out["runs"][0]["done"]), (0, 8), out)
+        calls = self.calls()
+        self.assertEqual(sorted(sorted(c["flows"]) for c in calls), sorted([flows[:3], flows[3:5], flows[5:], [".maestro/pay.yaml"]]))
+        self.assertTrue(any(self.overlap(a, b) for a in calls for b in calls if a is not b), calls)  # browsers side by side
+        self.assertEqual({c["port"] for c in calls}, {None})  # a browser has no device driver
+
+    def test_staging_lanes_cap_every_run_of_this_machine_together(self):
+        self.write("agentflow.yaml", E2E_CONFIG + "staging:\n  branch: staging\n  lanes: 2\n")
+        web, mobile = self.account_flows("web", SHOP=1, STAFF=1, FREE=1), self.account_flows("mobile", DRIVER=1)
+        res, env = self.run_flows(*web, extra=("--lanes", "4"))
+        self.assertLessEqual(json.loads(res.stdout)["lanes"], 2)
+        tool("agentflow-e2e", "run", "--issue", "43", "--dir", os.path.join(self.repo, "mobile"), "--name", "mobile", *mobile,
+             cwd=self.repo, env=env)
+        for issue in ("42", "43"):
+            code, out = self.wait(env, "--issue", issue, "--max", "40")
+            self.assertEqual(code, 0, out)
+        calls = self.calls()
+        self.assertEqual(len(calls), 4)
+        for call in calls:
+            self.assertLessEqual(sum(o["span"][0] <= call["span"][0] < o["span"][1] for o in calls), 2, calls)
+
+    def test_account_sets_share_the_flows_of_one_role_among_lanes(self):
+        flows, sets = self.account_flows("web", SHOP=4), []
+        for n in (1, 2):
+            path = os.path.join(self.tmp.name, "set%d.env" % n)
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write("ACCOUNT=set%d\nSHOP_EMAIL=shop%d@x\n" % (n, n))
+            sets += ["--shard-env", path]
+        res, env = self.run_flows(*flows, extra=("--lanes", "4", *sets))
+        self.assertEqual(json.loads(res.stdout)["lanes"], 2)  # never more lanes than sets
+        code, out = self.wait(env, "--issue", "42", "--max", "30")
+        self.assertEqual((code, out["runs"][0]["done"]), (0, 4), out)
+        calls = self.calls()
+        self.assertEqual(sorted(f for c in calls for f in c["flows"]), sorted(flows))
+        self.assertEqual({c["account"] for c in calls}, {"set1", "set2"})
+        self.assertTrue(any(self.overlap(a, b) for a in calls for b in calls if a["account"] != b["account"]), calls)
+
+    def test_account_sets_without_machines_for_them_never_take_the_booted_device(self):
+        flows, sets = self.account_flows("mobile", SHOP=2), []
+        for n in (1, 2):
+            path = os.path.join(self.tmp.name, "set%d.env" % n)
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write("SHOP_EMAIL=shop%d@x\n" % n)
+            sets += ["--shard-env", path]
+        res = tool("agentflow-e2e", "run", "--issue", "42", "--dir", os.path.join(self.repo, "mobile"), "--name", "mobile",
+                   *sets, *flows, cwd=self.repo, env=self.maestro_env())
+        self.assertEqual(res.returncode, 3)
+        self.assertIn("e2e_lanes", json.loads(res.stdout)["error"])
+        self.assertEqual(self.calls(), [])
+
+    def test_one_account_is_never_used_by_two_runs_at_once(self):
+        web, mobile = self.account_flows("web", SHOP=2), self.account_flows("mobile", SHOP=2)
+        env = self.maestro_env()
+        for issue, surface, flows in ((42, "web", web), (43, "mobile", mobile)):
+            tool("agentflow-e2e", "run", "--issue", str(issue), "--dir", os.path.join(self.repo, surface), "--name", surface,
+                 "-e", "SHOP_EMAIL=Shop@x" if issue == 42 else "SHOP_EMAIL=shop@x", "--repeat", "2", *flows, cwd=self.repo, env=env)
+        for issue in ("42", "43"):
+            self.assertEqual(self.wait(env, "--issue", issue, "--max", "40")[0], 0)
+        calls = self.calls()
+        self.assertEqual(len(calls), 4)  # two flows of the account a call, twice, on each surface
+        self.assertFalse(any(self.overlap(a, b) for i, a in enumerate(calls) for b in calls[i + 1:]), calls)
+
+    def test_an_exclusive_flow_runs_alone(self):
+        flows = self.account_flows("web", SHOP=2, STAFF=2)
+        self.write("web/.maestro/ops-switch.yaml", "url: x\ntags: [exclusive]\n---\n- tapOn: Pause\n")
+        _, env = self.run_flows(".maestro/ops-switch.yaml", *flows, extra=("--lanes", "3"))
+        self.assertEqual(self.wait(env, "--issue", "42", "--max", "30")[0], 0)
+        calls = self.calls()
+        alone = [c for c in calls if ".maestro/ops-switch.yaml" in c["flows"]]
+        self.assertEqual([c["flows"] for c in alone], [[".maestro/ops-switch.yaml"]])
+        self.assertFalse(any(self.overlap(alone[0], c) for c in calls if c is not alone[0]), calls)
+
+    def test_flows_of_one_serial_tag_wait_for_each_other_only(self):
+        flows = self.account_flows("web", SHOP=2, STAFF=2)
+        for flow in (flows[0], flows[2]):  # two accounts, one catalogue release
+            self.write("web/" + flow, "url: x\ntags: [serial-release]\n---\n" + SIGN_IN % ("SHOP_EMAIL" if "shop" in flow else "STAFF_EMAIL"))
+        _, env = self.run_flows(*flows, extra=("--lanes", "4"))
+        self.assertEqual(self.wait(env, "--issue", "42", "--max", "30")[0], 0)
+        calls = self.calls()
+        self.assertEqual(sorted(c["flows"] for c in calls), sorted([f] for f in flows))  # the tagged flow leaves its account's call
+        release = [c for c in calls if c["flows"][0] in (flows[0], flows[2])]
+        self.assertFalse(self.overlap(*release), calls)
+        self.assertTrue(any(self.overlap(a, b) for a in calls for b in calls if a is not b), calls)
+
+    def test_run_names_what_signs_in_more_than_once(self):
+        self.write("web/.maestro/shared/sign-out.yaml", "url: x\n---\n- tapOn: Sign out\n")
+        flow = self.account_flows("web", SHOP=1)[0]
+        self.write("web/" + flow, "url: x\n---\n- launchApp:\n    clearState: true\n" + SIGN_IN % "SHOP_EMAIL" + "- runFlow: shared/sign-out.yaml\n")
+        res, env = self.run_flows(flow)
+        notes = json.loads(res.stdout)["sessions"]
+        self.assertEqual(len(notes), 3, notes)
+        self.assertIn(".maestro/shared/form.yaml gõ lại tài khoản", notes[0])
+        self.assertIn("clearState trước khi đăng nhập: shop-0.yaml", notes[1])
+        self.assertIn("đăng xuất ở cuối flow: shop-0.yaml", notes[2])
+        self.assertEqual(self.wait(env, "--issue", "42", "--max", "30")[0], 0)
+        res, env = self.run_flows(".maestro/pay.yaml")
+        self.assertNotIn("sessions", json.loads(res.stdout))
+        self.assertEqual(self.wait(env, "--issue", "42", "--max", "30")[0], 0)
+
+    def test_maestro_variables_stay_off_the_command_line(self):
+        secret = os.path.join(self.out.name, "e2e.env")
+        with open(secret, "w") as fh:
+            fh.write("MAESTRO_PASSWORD=s3cret\nAPP_ID=app.x\n")
+        _, env = self.run_flows(".maestro/pay.yaml", extra=("--env-file", secret))
+        self.assertEqual(self.wait(env, "--issue", "42", "--max", "30")[0], 0)
+        self.assertEqual([(c["secret"], c["env"]) for c in self.calls()], [("s3cret", ["APP_ID"])])
+
+    def test_an_older_maestro_without_the_port_flag(self):
+        env = dict(self.maestro_env(), FAKE_MAESTRO_OLD="1")
+        for flows in ([".maestro/pay.yaml"], [".maestro/pay.yaml", ".maestro/settings.yaml"]):
+            res = tool("agentflow-e2e", "run", "--issue", "42", "--dir", os.path.join(self.repo, "mobile"), "--name", "mobile", *flows,
+                       cwd=self.repo, env=env)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            code, out = self.wait(env, "--issue", "42", "--max", "30")
+            self.assertEqual((code, out["runs"][0]["done"]), (0, len(flows)), out)
+
+    def sims(self):
+        with open(os.path.join(self.out.name, "sims.json.log")) as fh:
+            return [l.strip() for l in fh if not l.startswith("list ")]
+
+    def test_a_surface_with_lanes_boots_its_own_simulators_and_builds_once(self):
+        built = os.path.join(self.out.name, "builds")
+        command = "install: '[ -n \"$AF_BUILT\" ] || echo built >> %s; echo \"$AF_DEVICE\" >> %s.on'" % (built, built)
+        self.write("agentflow.yaml", E2E_CONFIG.replace('install: "flutter build apk"', command + "\n    e2e_lanes: 2"))
+        self.write("mobile/lib/app.dart", "void main() {}\n")
+        flows = self.account_flows("mobile", SHOP=2, STAFF=2)
+        self.git("add", ".")
+        self.git("commit", "-q", "-m", "app")
+        env = self.start(42, "mobile", *flows, extra=("--install", "--repeat", "2"))
+        code, out = self.wait(env, "--issue", "42", "--max", "40")
+        self.assertEqual((code, out["runs"][0]["done"], out["runs"][0]["install"]), (0, 8, "ok"), out)
+        pool = ["UDID-agentflow-1", "UDID-agentflow-2"]
+        self.assertEqual({c["device"] for c in self.calls()}, set(pool))
+        with open(built) as fh, open(built + ".on") as on:
+            self.assertEqual((fh.read().split(), sorted(on.read().split())), (["built"], pool))
+        log = self.sims()
+        self.assertEqual([l.split()[1] for l in log if l.startswith("create")], ["agentflow-1", "agentflow-2"])
+        for udid in pool:  # booted for the run, off after it
+            self.assertEqual([l.split()[0] for l in log if udid in l], ["boot", "bootstatus", "listapps", "spawn", "shutdown"])
+        links = [l.split("-->")[1] for l in log if l.startswith("spawn")]  # no `Open in "Shop"?` over the flows
+        self.assertEqual(links, ["shop -string x.shop"] * 2)
+        env = self.start(43, "mobile", flows[0], extra=("--install",))  # one short flow: one simulator, already holding the build
+        code, out = self.wait(env, "--issue", "43", "--max", "30")
+        self.assertEqual((code, out["runs"][0]["install"], len([l for l in self.sims() if l.startswith("create")])), (0, "skipped", 2))
+
+    def test_lanes_need_an_install_command_that_knows_its_device(self):
+        self.write("agentflow.yaml", E2E_CONFIG.replace('install: "flutter build apk"', 'install: "flutter build apk"\n    e2e_lanes: 2'))
+        res = tool("agentflow-e2e", "run", "--issue", "42", "--dir", os.path.join(self.repo, "mobile"), "--name", "mobile", "--install",
+                   ".maestro/pay.yaml", cwd=self.repo, env=self.maestro_env())
+        self.assertEqual(res.returncode, 3)
+        self.assertIn("$AF_DEVICE", json.loads(res.stdout)["error"])
 
     def fake_board(self, *answers):
         """agentflow-board checks answering each call with the next JSON line (the last one repeats)."""
@@ -950,6 +1193,7 @@ class Audit(RepoCase):
         self.assertEqual([s["id"] for s in web["stale_ids"]], ["pay_done"])
         self.assertEqual(web["issues"]["no_assert"], ["web/.maestro/profile.yaml"])
         self.assertEqual(web["issues"]["credential_literal"], ["web/.maestro/shared/login.yaml"])
+        self.assertEqual(web["issues"]["relogin"], ["web/.maestro/shared/login.yaml"])  # types the account whatever session is open
         by_file = {f["file"]: f for f in out["flows"]}
         self.assertEqual(sorted(by_file["web/.maestro/profile.yaml"]["issues"]), ["no_assert", "no_tags", "optional", "point", "text_selectors"])
         self.assertEqual(by_file["web/.maestro/checkout.yaml"]["issues"], [])
@@ -2091,7 +2335,7 @@ class ResultCheck(unittest.TestCase):
 
     def test_a_stop_frees_the_ticket_for_other_sessions(self):
         # scripts/claims.py: the guard claimed #42 when this session spawned the DEV; once the DEV ends with its RESULT, a
-        # scheduled tick or a /agentflow:do in another terminal may take the ticket.
+        # tick of the loop or a /agentflow:do in another terminal may take the ticket.
         with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as claims_dir:
             repo = os.path.join(os.path.realpath(tmp), "repo")
             os.makedirs(repo)

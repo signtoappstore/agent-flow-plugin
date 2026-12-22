@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """AgentFlow ticket claims: a ticket is worked by one Claude session at a time, across every session on this machine — a
-scheduled tick of `agentflow-autorun`, `/agentflow:do #n` a person typed, `/agentflow:audit-improve` promoting a ticket.
+session `agentflow-autorun` opens, `/agentflow:do #n` a person typed, `/agentflow:audit-improve` promoting a ticket.
 Without it, two sessions reading the same board spawn two agents on one ticket (one branch, one worktree, one staging run).
 
 The PreToolUse guard claims the ticket when an orchestrator spawns `agentflow:sa|dev` for it (`ISSUE: #n` of the prompt), and

@@ -281,21 +281,6 @@ class WorkFiles(unittest.TestCase):
         self.assertEqual(sel[0]["level"], "Beta")
         self.assertEqual(work["known"], ["qa/pt/booking-list → #12 closed", "qa/pt/slots → ghi nhận"])  # pay is another feature
 
-    def test_the_run_knows_whether_the_loop_is_installed(self):
-        import tempfile
-        with tempfile.TemporaryDirectory() as home:
-            old = os.environ.get("HOME")
-            os.environ["HOME"] = home
-            try:
-                repo = os.path.join(home, "My Repo")
-                os.makedirs(repo)
-                self.assertFalse(imp.autorun_installed(repo))
-                os.makedirs(os.path.join(home, "Library", "LaunchAgents"))
-                open(os.path.join(home, "Library", "LaunchAgents", "com.agentflow.autorun.my-repo.plist"), "w").close()
-                self.assertTrue(imp.autorun_installed(repo))
-            finally:
-                os.environ["HOME"] = old
-
 
 QA = """# audit qa · o/r @abc1234 · 2026-12-19
 Phạm vi: pt

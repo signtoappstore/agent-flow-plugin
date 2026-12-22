@@ -51,7 +51,7 @@ Chờ thông báo xong của từng agent, không poll. Agent không có `RESULT
 audit-improve <repo> — <yyyy-mm-dd HH:MM> · #<chiến dịch>
 Lượt này: <n> tính năng (<v> xác minh · <a> audit · <r> đổi code) → ticket #a (#b #c) · #d · <c> mục cao · tự Ready #e
 Còn lại: <why của action done> | dừng ở <tính năng>: <lý do>
-Loop: <đã cài | chưa cài — `! agentflow-autorun schedule install`>   (NEXT.autorun)
+Loop: ticket ở Ready chờ `! agentflow-autorun start`
 Chờ người: kéo Ready #f (<held.why>) · hoàn thiện ticket: `/agentflow:task #n`
 Thất bại: <tính năng · lăng kính: lý do> · kết quả gốc <OUT_DIR> (ảnh ở <tính năng>/evidence/)
 ```

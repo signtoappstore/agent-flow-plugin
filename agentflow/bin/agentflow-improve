@@ -12,7 +12,7 @@ from there the next time the person types the command. No database outside GitHu
                                             the run's next feature, one JSON line: the campaign issue (created when missing),
                                             `promote` (Backlog tickets `improve.auto_ready` lets go to Ready, within
                                             `improve.wip`), `action` (verify · audit · reaudit · done · error: feature, lenses,
-                                            why, dir), `queue` (this and the features after it, in order), `autorun`. Writes
+                                            why, dir), `queue` (this and the features after it, in order). Writes
                                             DIR/<feature>/plan.json (areas to test, why, last cells per role), known.md
                                             (fingerprints already filed or noted) and action.json; a feature DIR handed out
                                             once is not handed out again
@@ -529,17 +529,8 @@ def plan(bd, cfg, root, slug, issue, features, base_ref, feature=None, skip=()):
         res["action"] = {"kind": "done", "why": "không còn tính năng cần làm: %s" % " · ".join(
             "%d %s" % (k, name) for name, k in sorted(collections.Counter(statuses.values()).items()))}
     res["queue"] = ["%s %s" % (x["kind"], x["feature"]) for x in left]
-    res["autorun"] = autorun_installed(root)  # the run never moves tickets itself: only the loop does
     res["_ctx"] = {"state": state, "nodes": nodes, "features": features}
     return res
-
-
-def autorun_installed(root):
-    """The agentflow-autorun launchd job drives this repo's board (one fresh session a ticket). False ⇒ the run's report says
-    how to install it: tickets the run sends to Ready move only through that loop."""
-    main = os.path.realpath(afconfig.main_root(root) or root)
-    key = re.sub(r"[^A-Za-z0-9]+", "-", os.path.basename(main.rstrip("/")) or "repo").strip("-").lower()  # = autorun job_key
-    return os.path.exists(os.path.expanduser("~/Library/LaunchAgents/com.agentflow.autorun.%s.plist" % key))
 
 
 def lenses_for(feats, imp):

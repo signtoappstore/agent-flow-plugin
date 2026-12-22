@@ -107,7 +107,7 @@ Ticket `autopilot: on` ⇒ không hỏi (clarify.md §Task **Tự quyết**). C�
 
 AskUserQuestion: việc kế trong danh sách (nếu còn) · "Chạy `/agentflow:do #<n>` ngay" (chỉ khi vừa Ready, assignee = login `get_me`) · "Tạo ticket tiếp" · "Dừng". Assignee khác → nói agent sẽ không nhận.
 
-Chạy `/do`: đọc `${CLAUDE_PLUGIN_ROOT}/skills/do/SKILL.md`, `$ARGUMENTS` = `#<n>`. ≥ 2 ticket vừa Ready → loop `agentflow-autorun` nhận dần (cài: `! agentflow-autorun schedule install`).
+Chạy `/do`: đọc `${CLAUDE_PLUGIN_ROOT}/skills/do/SKILL.md`, `$ARGUMENTS` = `#<n>`. ≥ 2 ticket vừa Ready → loop `agentflow-autorun` nhận dần (chạy: `! agentflow-autorun start`).
 
 ## 9. Báo cáo
 

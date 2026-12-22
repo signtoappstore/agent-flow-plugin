@@ -29,9 +29,9 @@ TOP_KEYS = {"schema", "lang", "board", "classify", "types", "labels", "git", "su
 # What the plugin reads under each section: anything else is named in validate_config, so a repo drops what no longer
 # does anything instead of believing it still does.
 SECTION_KEYS = {"board": {"url", "status", "fields"}, "git": {"base", "protected", "branch", "commit", "link"},
-                "design": {"figma", "repo"}, "staging": {"branch", "url", "notes", "workflows", "ops"},
+                "design": {"figma", "repo"}, "staging": {"branch", "url", "notes", "lanes", "workflows", "ops"},
                 "run": {"max_qc_rounds", "max_test_rounds", "max_regression"}, "notify": {"telegram", "events"}}
-SURFACE_KEYS = {"path", "platform", "check", "test", "e2e", "e2e_dir", "install"}
+SURFACE_KEYS = {"path", "platform", "check", "test", "e2e", "e2e_dir", "e2e_lanes", "install"}
 WORKFLOW_KEYS = {"file", "inputs"}
 CLARIFY_GATES = ("task", "implement")
 CLARIFY_MODES = ("ask", "auto")
@@ -262,7 +262,7 @@ def settings_path(cwd=None):
 # 2.1.317 ignores `defaultMode: "bypassPermissions"` in project and local settings (falls back to default),
 # so allow rules are the only file-based way; the guard hook stays the blocking layer.
 AGENT_ALLOW = ("Bash", "Read", "Edit", "Write", "WebFetch", "WebSearch", "Skill",
-               "mcp__plugin_agentflow_github", "mcp__plugin_agentflow_figma")
+               "mcp__plugin_agentflow_github", "mcp__plugin_agentflow_figma", "mcp__claude-in-chrome")
 
 
 def user_settings_path():
@@ -567,6 +567,9 @@ def validate_config(cfg):
         fail("staging.branch = %r trùng git.base (mặc định %s) — staging chỉ để build test, PR nhắm nhánh gốc" % (staging, DEFAULT_BASE))
     if staging and staging in as_list(gitc.get("protected")):
         warn("git.protected có nhánh staging `%s` — bị bỏ qua, DEV phải push được vào đó" % staging)
+    lanes = (cfg.get("staging") or {}).get("lanes") if isinstance(cfg.get("staging"), dict) else None
+    if not _count(lanes):
+        fail("staging.lanes phải là số nguyên ≥ 1 (đang là %r)" % (lanes,))
     for key, surface in (cfg.get("surfaces") or {}).items():
         if not isinstance(surface, dict) or not surface.get("path"):
             fail("surfaces.%s thiếu path" % key)
@@ -578,6 +581,11 @@ def validate_config(cfg):
             warn("surfaces.%s có e2e mà thiếu e2e_dir — test tự động không commit được vào PR" % key)
         if not isinstance(surface.get("install") or "", str):
             fail("surfaces.%s.install phải là một lệnh (chuỗi)" % key)
+        lanes = surface.get("e2e_lanes")
+        if not _count(lanes):
+            fail("surfaces.%s.e2e_lanes phải là số nguyên ≥ 1 (đang là %r)" % (key, lanes))
+        elif lanes and lanes > 1 and surface.get("install") and "AF_DEVICE" not in str(surface["install"]):
+            fail("surfaces.%s.e2e_lanes: %d cần install cài lên máy $AF_DEVICE, không phải `booted`" % (key, lanes))
     e2e_map = cfg.get("e2e_map")
     if e2e_map is not None and (not isinstance(e2e_map, dict) or not all(
             isinstance(glob, str) and glob and as_list(tags) and all(isinstance(t, str) and t for t in as_list(tags))
@@ -611,6 +619,10 @@ def _safe_relative(path):
 
 
 NOT_TEST_FOLDERS = {".git", ".github", ".gitlab", ".claude", ".husky", ".circleci", ".buildkite", "node_modules"}
+
+
+def _count(value):
+    return value is None or (isinstance(value, int) and not isinstance(value, bool) and value >= 1)
 
 
 def _test_folder(e2e_dir, base=""):

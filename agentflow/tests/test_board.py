@@ -329,8 +329,10 @@ class Doctor(BoardCase):
         self.missing_branches = set()
         self.push = (True, "")
         user_settings = os.path.join(self.repo, "no-user-settings.json")
+        self.loop = [("ok", "loop không chạy — cả hàng đợi: `! agentflow-autorun start`")]
         for patcher in (mock.patch.object(afconfig, "git", fake_git), mock.patch.object(board, "_push_probe", lambda root, base: self.push),
-                        mock.patch.object(afconfig, "user_settings_path", lambda: user_settings)):
+                        mock.patch.object(afconfig, "user_settings_path", lambda: user_settings),
+                        mock.patch.object(board, "_loop_checks", lambda root: list(self.loop))):
             patcher.start()
             self.addCleanup(patcher.stop)
         self.good_github()
@@ -369,6 +371,25 @@ class Doctor(BoardCase):
         self.assertEqual(code, 0, out)
         self.assertIn("KẾT QUẢ: OK", out)
         self.assertIn("✓ pipeline staging", out)
+
+    def test_the_loop_is_part_of_the_check(self):
+        # init and doctor both read this report: a loop that cannot open its sessions is an error to fix, not a footnote
+        code, out = self.doctor()
+        self.assertIn("✓ loop không chạy", out)
+        self.loop = [("fail", "loop: Claude Code chưa cài agentflow cho repo này")]
+        code, out = self.doctor()
+        self.assertEqual(code, 1, out)
+        self.assertIn("✗ loop: Claude Code chưa cài agentflow cho repo này", out)
+        self.assertIn("KẾT QUẢ: 1 lỗi", out)
+
+    def test_loop_checks_come_from_agentflow_autorun(self):
+        with mock.patch.object(board.subprocess, "run", return_value=mock.Mock(stdout='{"checks": [["warn", "loop dùng agentflow 1.0"]]}\n')) as run:
+            self.assertEqual(self.real_loop_checks(self.repo), [("warn", "loop dùng agentflow 1.0")])
+        self.assertEqual(run.call_args[0][0][-2:], [os.path.join(os.path.dirname(os.path.realpath(board.__file__)), "agentflow-autorun"), "check"])
+        with mock.patch.object(board.subprocess, "run", return_value=mock.Mock(stdout="")):
+            self.assertEqual(self.real_loop_checks(self.repo)[0][0], "warn")
+
+    real_loop_checks = staticmethod(board._loop_checks)
 
     def test_effort_env_override_warns(self):
         # CLAUDE_CODE_EFFORT_LEVEL beats the frontmatter and the effort `next` picks by risk, silently
@@ -488,7 +509,7 @@ class Doctor(BoardCase):
         with open(os.path.join(self.repo, ".claude", "settings.json"), "w") as fh:
             json.dump({"permissions": {"allow": ["Bash", "Read", "Edit", "mcp__plugin_agentflow_github__*"]}}, fh)
         with open(os.path.join(self.repo, ".claude", "settings.local.json"), "w") as fh:
-            json.dump({"permissions": {"allow": ["Write", "WebFetch", "WebSearch", "Skill", "mcp__plugin_agentflow_figma"], "defaultMode": "bypassPermissions"}}, fh)
+            json.dump({"permissions": {"allow": ["Write", "WebFetch", "WebSearch", "Skill", "mcp__plugin_agentflow_figma", "mcp__claude-in-chrome"], "defaultMode": "bypassPermissions"}}, fh)
         code, out = self.doctor()
         self.assertEqual(code, 0, out)
         self.assertIn("✓ permissions.allow đủ cho agent", out)

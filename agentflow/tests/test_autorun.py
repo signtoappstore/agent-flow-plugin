@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""bin/agentflow-autorun: the one loop. The board read in code that ranks the work, the board moves made in code, and the
-tick that opens one fresh session per ticket; the launchd job. GitHub, Claude and the runner are faked."""
+"""bin/agentflow-autorun: the one loop. The board read in code that ranks the work, the board moves made in code, the loop
+that takes one ticket at a time to a person's gate in fresh sessions, start/stop/status. GitHub, Claude and the runner are faked."""
 
 import fcntl
 import importlib.machinery
@@ -12,6 +12,7 @@ import sys
 import tempfile
 import time
 import unittest
+import warnings
 from types import SimpleNamespace
 from unittest import mock
 
@@ -104,6 +105,8 @@ class Classify(unittest.TestCase):
         self.assertNotEqual(same, au.fingerprint([row("in_progress", ["agentflow"], state={"stage": "ready"})]))
         self.assertNotEqual(same, au.fingerprint([row("ready", ["agentflow", "needs-info"], state={"stage": "ready"})]))
         self.assertNotEqual(same, au.fingerprint([row("ready", ["agentflow"], state={"stage": "ready", "design": "abc"})]))
+        merge = [row("ready_to_merge", ["agentflow"], pr={"state": "OPEN", "pending": 0})]  # a person's new review comment wakes it
+        self.assertNotEqual(au.fingerprint(merge), au.fingerprint([row("ready_to_merge", ["agentflow"], pr={"state": "OPEN", "pending": 1})]))
 
 
 class Wake(unittest.TestCase):
@@ -261,8 +264,8 @@ class Act(unittest.TestCase):
             self.assertIn("code: #5 finalize → in_qc · bản QC đã phát", fh.read())
 
 
-class Tick(unittest.TestCase):
-    """One tick: board moves in code, then one fresh session per ticket, ranked, while the board has work."""
+class Run(unittest.TestCase):
+    """The loop: board moves in code, then one ticket at a time to a person's gate, each step a fresh session, until a stop."""
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -274,10 +277,14 @@ class Tick(unittest.TestCase):
                         mock.patch.object(au, "act", side_effect=self.moved),
                         mock.patch.object(au, "wake", side_effect=self.read),
                         mock.patch.object(au, "await_flows", side_effect=self.await_flows),
+                        mock.patch.object(au, "idle", side_effect=self.idle),
+                        mock.patch.object(au, "installed_tool", return_value=None),
                         mock.patch.object(au, "clean_worktrees", side_effect=self.cleaned)):
             patcher.start()
             self.addCleanup(patcher.stop)
         self.pf, self.boards, self.events, self.notes, self.cleans, self.act_ok = {"push": True}, [], [], [], [], True
+        self.idles_left = 0  # idle periods before the person types stop
+        self.f = au.files(os.path.join(self.home, "repo"))
 
     def cleaned(self, root, numbers, f, mem, staging=False):
         self.cleans.append((list(numbers), staging))
@@ -293,167 +300,265 @@ class Tick(unittest.TestCase):
         self.events.append((w["act"], w["issue"]))
         return self.act_ok
 
-    def await_flows(self, issues, deadline):
-        self.events.append(("wait", tuple(issues)))
+    def await_flows(self, issues, deadline, f=None):
+        self.events.append(("wait", tuple(issues), f is not None))
         return True
+
+    def idle(self, f, minutes):
+        self.events.append(("idle",))
+        if self.idles_left <= 0:
+            self.ask_stop()
+        self.idles_left -= 1
+
+    def ask_stop(self, how="graceful"):
+        with open(self.f["stop"], "w") as fh:
+            fh.write(how)
 
     def read(self, cfg, root):
         board = self.boards.pop(0) if len(self.boards) > 1 else self.boards[0]
+        if isinstance(board, BaseException):
+            raise board
         return dict({"repo": "o/r", "work": [], "flows": [], "busy": [], "human": [], "errors": [], "fps": {}}, **board)
 
     @property
     def sessions(self):
-        return [n for kind, n in self.events if kind == "session"]
+        return [e[1] for e in self.events if e[0] == "session"]
 
     def args(self, **kw):
-        return SimpleNamespace(**dict(dict(max_sessions=10, wait_flows=120, retry=60, session_timeout=360, permission_mode="auto",
-                                           max_budget_usd=None, plugin_dir=None, dry_run=False), **kw))
+        return SimpleNamespace(**dict(dict(every=5, wait_flows=240, retry=60, session_timeout=360, permission_mode="auto",
+                                           max_budget_usd=None, plugin_dir=None, until_idle=False, dry_run=False), **kw))
 
-    def tick(self, **kw):
-        return au.tick(self.args(**kw), {}, os.path.join(self.home, "repo"))
+    def run_loop(self, **kw):
+        return au.run(self.args(**kw), {}, os.path.join(self.home, "repo"))
 
     def log(self):
-        with open(au.files(os.path.join(self.home, "repo"))["log"], encoding="utf-8") as fh:
+        with open(self.f["log"], encoding="utf-8") as fh:
             return fh.read()
 
     @staticmethod
-    def board(*work, flows=(), **fps):
-        """A board read: work items (#n, or (#n, act)), each ticket's fingerprint given as t<n>=…"""
+    def board(*work, flows=(), human=(), **fps):
+        """A board read: work items (#n, or (#n, act)) in rank order, each ticket's fingerprint given as t<n>=…"""
         items = [{"issue": w, "stage": "ready", "why": "x", "rank": 4, "prio": 0} if isinstance(w, int) else
                  {"issue": w[0], "stage": "in_review", "why": "y", "rank": -1, "prio": 0, "act": w[1]} for w in work]
         return {"work": items, "flows": [{"issue": n, "stage": "in_review", "why": "flow"} for n in flows],
-                "fps": {k[1:]: v for k, v in fps.items()}}
+                "human": [{"issue": n, "stage": "ready_to_merge", "why": "chờ merge"} for n in human], "fps": {k[1:]: v for k, v in fps.items()}}
 
-    def test_an_idle_board_opens_no_session(self):
+    def test_an_idle_board_opens_no_session_and_waits_until_a_stop(self):
         self.boards = [{"human": [{"issue": 7, "stage": "in_qc", "why": "chờ QC tay"}]}]
-        self.assertEqual(self.tick(), 0)
-        self.assertEqual(self.events, [])
-        self.assertIn("chờ người: #7 chờ QC tay", self.log())
+        self.idles_left = 2
+        self.assertEqual(self.run_loop(), 0)
+        self.assertEqual(self.events, [("idle",)] * 3)  # read again every --every minutes, no session
+        self.assertEqual(self.log().count("chờ người: #7 chờ QC tay"), 1)  # said once, not every read
+        self.assertIn("dừng theo yêu cầu", self.log())
+        self.assertFalse(os.path.exists(self.f["stop"]) or os.path.exists(self.f["live"]))
 
     def test_one_ticket_a_session_in_rank_order(self):
         self.boards = [self.board(42, 43, t42="a", t43="a"), self.board(43, t42="b", t43="a"), self.board(t42="b", t43="b")]
-        self.tick()
+        self.run_loop()
         self.assertEqual(self.sessions, [42, 43])
         self.assertIn("session 1: #42 ready · x · sau đó: #43 x", self.log())
 
-    def test_at_most_max_sessions_a_tick(self):
-        self.boards = [self.board(42, t42=str(i)) for i in range(10)]
-        self.tick(max_sessions=3)
-        self.assertEqual(self.sessions, [42, 42, 42])
-        self.assertIn("đủ 3 session", self.log())
+    def test_the_ticket_reaches_a_gate_before_the_next_starts(self):
+        self.boards = [self.board(42, 43, t42="a", t43="a"),
+                       self.board(43, flows=[42], t42="b", t43="a"),  # DEV handed its flows to staging
+                       self.board(43, 42, t42="c", t43="a"),  # flows over, DEV verify: #43 ranks first, #42 is the loop's
+                       self.board(43, human=[42], t42="d", t43="a"),  # Ready to Merge
+                       self.board(t42="d", t43="b")]
+        self.run_loop()
+        self.assertEqual(self.events, [("session", 42), ("wait", (42,), False), ("session", 42), ("session", 43), ("idle",)])
+        self.assertIn("#42: xong lượt của loop — chờ người: chờ merge", self.log())
+
+    def test_a_stop_waits_for_the_ticket_without_spinning(self):
+        def session(a, root, f, issue):
+            self.events.append(("session", issue))
+            self.ask_stop()
+            return 0
+        self.boards = [self.board(42, t42="a"),
+                       self.board(42, flows=[41], t41="a", t42="b"),  # another ticket's flows: the wait must not end at the stop
+                       self.board(42, t41="b", t42="b"), self.board(human=[42], t41="b", t42="c")]
+        with mock.patch.object(au, "run_session", side_effect=session):
+            self.run_loop()
+        self.assertEqual(self.events, [("session", 42), ("wait", (41,), False), ("session", 42)])
+
+    def test_a_stop_now_during_a_board_read_is_not_taken_for_a_github_error(self):
+        self.boards = [self.board(42, t42="a"), au.Stopped()]  # SIGTERM lands in the read after the session
+        self.assertEqual(self.run_loop(), 0)
+        self.assertEqual(self.sessions, [42])
+        self.assertIn("dừng ngay theo yêu cầu", self.log())
+        self.assertNotIn("wake lỗi", self.log())
+
+    def test_a_failed_read_after_a_session_still_judges_it(self):
+        self.boards = [self.board(42, 43, t42="a", t43="a"), SystemExit(3), self.board(42, 43, t42="a", t43="a"),
+                       self.board(42, t42="a", t43="b")]
+        self.idles_left = 1  # the wait for GitHub to come back is not the person's stop
+        self.run_loop()
+        self.assertEqual(self.sessions, [42, 43])  # #42 changed nothing: parked, not run again at once
+        self.assertIn("#42: session không đổi gì", self.log())
+
+    def test_running_flows_of_any_ticket_hold_the_next_session(self):
+        self.boards = [self.board(42, flows=[41], t41="a", t42="a"), self.board(42, t41="b", t42="a"), self.board(t42="b")]
+        self.run_loop()
+        self.assertEqual(self.events, [("wait", (41,), True), ("session", 42), ("idle",)])  # not the loop's ticket: a stop ends the wait
+
+    def test_a_long_staging_run_pings_once_and_the_loop_still_waits(self):
+        self.boards = [self.board(flows=[41], t41="a")] * 3 + [self.board(t41="b")]
+        self.run_loop(wait_flows=-1)
+        self.assertEqual([e[0] for e in self.events], ["wait", "wait", "wait", "idle"])
+        self.assertEqual(len(self.notes), 1)
+        self.assertIn("flow staging #41 chạy quá", self.notes[0])
 
     def test_a_session_that_moves_nothing_parks_its_ticket_and_the_loop_goes_on(self):
         self.boards = [self.board(42, 43, t42="a", t43="a"), self.board(42, 43, t42="a", t43="a"), self.board(42, t42="a", t43="b")]
-        self.tick()
+        self.run_loop()
         self.assertEqual(self.sessions, [42, 43])  # #42 waits; #43 still gets its turn
         self.assertIn("#42: session không đổi gì (exit 0)", self.log())
         self.assertIn("chờ thử lại: #42", self.log())
         self.events = []
         self.boards = [self.board(42, t42="a")]
-        self.tick()
+        self.run_loop()
         self.assertEqual(self.sessions, [])  # same ticket, nothing new: no session
         self.boards = [self.board(42, t42="c"), self.board(t42="d")]
-        self.tick()
+        self.run_loop()
         self.assertEqual(self.sessions, [42])  # the ticket changed (a person answered, a PR got a comment)
         self.boards = [self.board(42, t42="e")]
-        self.tick()
-        f = au.files(os.path.join(self.home, "repo"))
-        memo = au.memo(f)
-        memo["held"]["42"]["until"] = time.time() - 1
-        au.memo(f, memo)
         self.events = []
-        self.tick()
+        self.run_loop()
+        memo = au.memo(self.f)
+        memo["held"]["42"]["until"] = time.time() - 1
+        au.memo(self.f, memo)
+        self.events = []
+        self.boards = [self.board(42, t42="e"), self.board(t42="f")]
+        self.run_loop()
         self.assertEqual(self.sessions, [42])  # retry time passed
 
     def test_a_failing_session_that_moves_nothing_pings_the_person(self):
         self.boards = [self.board(42, t42="a")]
         with mock.patch.object(au, "run_session", return_value=1):
-            self.tick()
+            self.run_loop()
         self.assertEqual(len(self.notes), 1)
         self.assertIn("session #42 exit 1", self.notes[0])
 
     def test_no_push_no_session_and_one_ping(self):
         self.pf = {"push": False, "push_error": "credential"}
         self.boards = [self.board(42, t42="a")]
-        self.tick()
-        self.tick()
+        self.idles_left = 1
+        self.run_loop()
+        self.run_loop()
         self.assertEqual(self.sessions, [])
         self.assertEqual(self.notes, ["agentflow-autorun o/r: credential"])
+        self.pf = {"push": True}
+        self.boards = [self.board(42, t42="a"), self.board(t42="b")]
+        self.run_loop()
+        self.assertEqual(self.sessions, [42])
+        self.assertNotIn("notified", au.memo(self.f))
 
     def test_moves_that_only_write_run_in_code_before_any_session(self):
         self.boards = [self.board((41, "done"), (40, "finalize"), 42, t40="a", t41="a", t42="a"), self.board(42, t42="a"),
                        self.board(t42="b")]
-        self.tick()
-        self.assertEqual(self.events, [("done", 41), ("finalize", 40), ("session", 42)])
+        self.run_loop()
+        self.assertEqual(self.events, [("done", 41), ("finalize", 40), ("session", 42), ("idle",)])
 
     def test_a_move_code_cannot_make_goes_to_a_session(self):
         self.act_ok = False  # finalize exit 4: DEV verify has a screenshot to look at
         self.boards = [self.board((40, "finalize"), t40="a"), self.board((40, "finalize"), t40="a"), self.board(t40="b")]
-        self.tick()
-        self.assertEqual(self.events, [("finalize", 40), ("session", 40)])
+        self.run_loop()
+        self.assertEqual(self.events, [("finalize", 40), ("session", 40), ("idle",)])
 
     def test_a_move_that_left_the_ticket_as_it_was_is_not_made_twice(self):
         self.boards = [self.board((40, "finalize"), t40="a"), self.board((40, "finalize"), t40="a"), self.board(t40="b")]
-        self.tick()
-        self.assertEqual(self.events, [("finalize", 40), ("session", 40)])
-
-    def test_the_next_ticket_runs_while_flows_run_then_the_flows_go_first(self):
-        self.boards = [self.board(42, flows=[41], t41="a", t42="a"), self.board(flows=[41], t41="a", t42="b"),
-                       self.board((41, "finalize"), t41="a", t42="b"), self.board(t41="c", t42="b")]
-        self.tick()
-        self.assertEqual(self.events, [("session", 42), ("wait", (41,)), ("finalize", 41)])
+        self.run_loop()
+        self.assertEqual(self.events, [("finalize", 40), ("session", 40), ("idle",)])
 
     def test_dry_run_opens_nothing_and_moves_nothing(self):
         self.boards = [self.board((41, "done"), 42, t41="a", t42="a")]
-        self.tick(dry_run=True)
+        self.assertEqual(self.run_loop(dry_run=True), 0)
         self.assertEqual(self.events, [])
         self.assertIn("code: #41 done (dry-run)", self.log())
         self.assertIn("session 1: #42", self.log())
 
-    def test_one_tick_at_a_time(self):
-        f = au.files(os.path.join(self.home, "repo"))
+    def test_until_idle_returns_once_no_ticket_has_work(self):
+        self.boards = [self.board(42, t42="a"), self.board(t42="b")]
+        self.assertEqual(self.run_loop(until_idle=True), 0)
+        self.assertEqual(self.events, [("session", 42)])
+
+    def test_one_loop_per_repo(self):
         os.makedirs(self.home, exist_ok=True)
-        with open(f["lock"], "w") as held:
+        with open(self.f["lock"], "w") as held, mock.patch.object(au.time, "sleep"):
             fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
             self.boards = [self.board(42, t42="a")]
-            self.assertEqual(self.tick(), 0)
+            self.assertEqual(self.run_loop(), 3)
         self.assertEqual(self.events, [])
-        self.assertIn("nhịp trước còn chạy", self.log())
+        self.assertIn("loop của repo này đang chạy", self.log())
 
-    def test_worktrees_of_finished_tickets_go_at_the_end_of_a_tick(self):
+    def test_stop_lets_the_ticket_reach_its_gate_first(self):
+        def session(a, root, f, issue):
+            self.events.append(("session", issue))
+            self.ask_stop()  # typed while #42's session runs
+            return 0
+        self.boards = [self.board(42, 43, t42="a", t43="a"), self.board(42, 43, t42="b", t43="a"),
+                       self.board(43, human=[42], t42="c", t43="a")]
+        with mock.patch.object(au, "run_session", side_effect=session):
+            self.assertEqual(self.run_loop(), 0)
+        self.assertEqual(self.sessions, [42, 42])  # #42's next step still ran; #43 waits for the next start
+        self.assertIn("dừng theo yêu cầu", self.log())
+
+    def test_stop_now_ends_the_loop_inside_a_session(self):
+        self.boards = [self.board(42, 43, t42="a", t43="a")]
+        with mock.patch.object(au, "run_session", side_effect=au.Stopped()):
+            self.assertEqual(self.run_loop(), 0)
+        self.assertIn("dừng ngay theo yêu cầu", self.log())
+        self.assertFalse(os.path.exists(self.f["live"]))
+        self.assertIsNone(au.running(self.f))
+
+    def test_the_loop_moves_to_the_installed_plugin_between_tickets(self):
+        self.boards = [self.board(42, t42="a"), self.board(t42="b")]
+        tool = os.path.join(self.home, "new", "bin", "agentflow-autorun")
+        seen = []
+
+        def installed(root):
+            return tool if self.sessions else None  # the update lands while #42 runs
+
+        with mock.patch.object(au, "installed_tool", side_effect=installed), \
+                mock.patch.object(au.os, "execv", side_effect=lambda exe, argv: seen.append(argv) or self.ask_stop()):
+            self.run_loop()
+        self.assertEqual(self.sessions, [42])
+        self.assertEqual(seen[0][:3], [sys.executable, "-I", tool])
+        self.assertIn("plugin đổi bản", self.log())
+        seen.clear()
+        with mock.patch.object(au, "installed_tool", return_value=tool), mock.patch.object(au.os, "execv", side_effect=seen.append):
+            self.run_loop(plugin_dir="/pinned")
+        self.assertEqual(seen, [])  # --plugin-dir pins
+
+    def test_worktrees_of_finished_tickets_go_once_the_board_is_idle(self):
         self.boards = [dict(self.board(42, t42="a"), clean=[3]), dict(self.board(t42="b"), clean=[3, 42])]
-        self.tick()
+        self.idles_left = 2
+        self.run_loop()
         # once, after the sessions, from the newest read; no session holds a ticket: leftover staging worktrees go too
         self.assertEqual((self.sessions, self.cleans), ([42], [([3, 42], True)]))
         self.cleans = []
-        self.boards = [dict(self.board(42, t42="c"), clean=[3])]
-        self.tick(dry_run=True)
-        self.assertEqual(self.cleans, [])
         with mock.patch.object(au.claims, "listing", return_value=[{"issue": 7, "live": True}]):  # a person's /do #7 runs
             self.boards = [dict(self.board(), clean=[3])]
-            self.tick()
+            self.run_loop()
             self.boards = [self.board()]
-            self.tick()
+            self.run_loop()
         self.assertEqual(self.cleans, [([3], False)])
 
     def test_clean_keeps_unpushed_work_and_says_so_once(self):
-        f = au.files(os.path.join(self.home, "repo"))
         mem = {}
         result = json.dumps({"removed": ["/r/.claude/worktrees/af-3"], "kept": ["/r/.claude/worktrees/af-4"]})
         with mock.patch.object(au.subprocess, "run", return_value=SimpleNamespace(stdout=result + "\n")) as run:
-            self.clean_real(os.path.join(self.home, "repo"), [3, 4], f, mem)
-            self.clean_real(os.path.join(self.home, "repo"), [4], f, mem)
-            self.clean_real(os.path.join(self.home, "repo"), [], f, mem, staging=True)
+            self.clean_real(os.path.join(self.home, "repo"), [3, 4], self.f, mem)
+            self.clean_real(os.path.join(self.home, "repo"), [4], self.f, mem)
+            self.clean_real(os.path.join(self.home, "repo"), [], self.f, mem, staging=True)
         self.assertEqual(run.call_args_list[0][0][0][-5:], ["clean", "--issue", "3", "--issue", "4"])
         self.assertEqual(run.call_args_list[-1][0][0][-2:], ["clean", "--staging"])
         self.assertEqual(self.log().count("giữ worktree"), 1)
         self.assertIn("dọn worktree của ticket đã xong: af-3", self.log())
 
     def test_the_log_keeps_its_newest_half_past_its_cap(self):
-        f = au.files(os.path.join(self.home, "repo"))
         with mock.patch.object(au, "LOG_MAX", 1000):
             for i in range(100):
-                au.log(f, "dòng %03d" % i)
+                au.log(self.f, "dòng %03d" % i)
         text = self.log()
         self.assertLess(len(text.encode()), 1100)
         self.assertIn("dòng 099", text)
@@ -462,10 +567,12 @@ class Tick(unittest.TestCase):
 
     clean_real = staticmethod(au.clean_worktrees)  # the real one: setUp patches au.clean_worktrees
 
-    def test_github_down_opens_nothing(self):
+    def test_github_down_opens_nothing_and_reads_again_later(self):
         with mock.patch.object(au, "wake", side_effect=SystemExit(3)):
-            self.assertEqual(self.tick(), 1)
-        self.assertEqual(self.events, [])
+            self.assertEqual(self.run_loop(until_idle=True), 1)
+            self.assertEqual(self.events, [])
+            self.assertEqual(self.run_loop(), 0)
+        self.assertEqual(self.events, [("idle",)])
 
 
 class Session(unittest.TestCase):
@@ -476,25 +583,54 @@ class Session(unittest.TestCase):
         self.assertIn("--max-budget-usd", cmd)
         self.assertEqual(cmd[-2:], ["--plugin-dir", os.path.realpath("/x/agentflow")])
 
+    def fake_claude(self, tmp):
+        fake = os.path.join(tmp, "claude")
+        with open(fake, "w") as fh:  # SLOW: a tool that ignores TERM outlives the session's own process
+            fh.write("#!/bin/sh\necho $$ > \"$PIDFILE\"\necho \"args: $*\"\necho \"autorun=$AGENTFLOW_AUTORUN\"\n"
+                     "if [ \"$SLOW\" = 1 ]; then (trap '' TERM; exec sleep 60) & echo $! > \"$PIDFILE.tool\"; sleep 30; fi\nexit 0\n")
+        os.chmod(fake, 0o755)
+        return fake
+
     def test_run_session_logs_and_times_out(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            fake = os.path.join(tmp, "claude")
-            with open(fake, "w") as fh:
-                fh.write("#!/bin/sh\necho \"args: $*\"\necho \"autorun=$AGENTFLOW_AUTORUN\"\n[ \"$SLOW\" = 1 ] && sleep 30\nexit 0\n")
-            os.chmod(fake, 0o755)
-            f = {"log": os.path.join(tmp, "log")}
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(au, "HOME", tmp):
+            f = au.files(tmp)
             a = SimpleNamespace(permission_mode="auto", max_budget_usd=None, plugin_dir=None, session_timeout=1)
-            with mock.patch.dict(os.environ, {"AGENTFLOW_CLAUDE": fake}):
+            with mock.patch.dict(os.environ, {"AGENTFLOW_CLAUDE": self.fake_claude(tmp), "PIDFILE": os.path.join(tmp, "pid")}):
                 self.assertEqual(au.run_session(a, tmp, f, 42), 0)
                 with open(f["log"]) as fh:
                     text = fh.read()
-                self.assertIn("args: -p /agentflow:do #42 --tick --permission-mode auto", text)
+                self.assertIn("args: -p /agentflow:do #42 --tick --chrome --permission-mode auto", text)
                 self.assertIn("autorun=1", text)
+                self.assertNotIn("session", au._json(f["live"]))
                 a.session_timeout = 0.02
                 with mock.patch.dict(os.environ, {"SLOW": "1"}):
                     started = time.time()
                     self.assertEqual(au.run_session(a, tmp, f, 42), 124)
                     self.assertLess(time.time() - started, 25)
+
+    def test_stop_now_ends_the_session_with_the_loop(self):
+        import signal
+        import threading
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(au, "HOME", tmp):
+            f = au.files(tmp)
+            a = SimpleNamespace(permission_mode="auto", max_budget_usd=None, plugin_dir=None, session_timeout=1)
+            previous = signal.signal(signal.SIGTERM, au._stopped)
+            self.addCleanup(signal.signal, signal.SIGTERM, previous)
+            timer = threading.Timer(1.0, os.kill, (os.getpid(), signal.SIGTERM))
+            with mock.patch.dict(os.environ, {"AGENTFLOW_CLAUDE": self.fake_claude(tmp), "PIDFILE": os.path.join(tmp, "pid"), "SLOW": "1"}):
+                timer.start()
+                started = time.time()
+                with self.assertRaises(au.Stopped):
+                    au.run_session(a, tmp, f, 42)
+            self.assertLess(time.time() - started, 20)
+            for name in ("pid", "pid.tool"):
+                with open(os.path.join(tmp, name)) as fh:
+                    pid = int(fh.read())
+                deadline = time.time() + 5
+                while time.time() < deadline and alive(pid):
+                    time.sleep(0.1)
+                self.assertFalse(alive(pid), name)  # the session went with the loop, and so did its tool
+            self.assertNotIn("session", au._json(f["live"]))
 
 
 class Runner(unittest.TestCase):
@@ -519,46 +655,243 @@ class Runner(unittest.TestCase):
             self.assertFalse(au.runner_active(42))
 
 
-class Schedule(unittest.TestCase):
-    def args(self, **kw):
-        return SimpleNamespace(**dict(dict(every=15, max_sessions=10, wait_flows=120, retry=60, session_timeout=360,
-                                           permission_mode="auto", max_budget_usd=None, plugin_dir=None), **kw))
+def alive(pid):
+    """A process still there (a zombie of this test counts as gone)."""
+    try:
+        os.waitpid(pid, os.WNOHANG)
+    except ChildProcessError:
+        pass
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+    return bool(state) and not state.startswith("Z")
 
-    def test_plist_runs_the_shim_every_interval_never_claude_directly(self):
-        f = au.files("/w/foxygym")
-        plist = au.plist_for("/w/foxygym", self.args(), f)
-        self.assertEqual(plist["Label"], "com.agentflow.autorun.foxygym")
-        self.assertEqual(plist["StartInterval"], 900)
-        self.assertIn(f["shim"], plist["ProgramArguments"][-1])
-        self.assertTrue(plist["RunAtLoad"])
 
-    def test_the_shim_follows_plugin_updates(self):
-        with tempfile.TemporaryDirectory() as home:
-            def plugin(version):
-                tool = os.path.join(home, "cache", version, "bin", "agentflow-autorun")
-                os.makedirs(os.path.dirname(tool))
-                with open(tool, "w") as fh:
-                    fh.write("import sys\nprint(%r, sys.argv[1:])\n" % version)
-                return os.path.dirname(os.path.dirname(tool))
-            root = os.path.join(home, "repo")
-            os.makedirs(root)
-            fallback = plugin("dev")
-            registry = os.path.join(home, ".claude", "plugins", "installed_plugins.json")
-            os.makedirs(os.path.dirname(registry))
-            shim = os.path.join(home, "shim.py")
-            with open(shim, "w") as fh:
-                fh.write(au.SHIM % (root, os.path.join(fallback, "bin", "agentflow-autorun"), False, ["tick", "--retry", "60"]))
-            run = lambda: subprocess.run([sys.executable, "-I", shim], capture_output=True, text=True, env={"HOME": home}).stdout.strip()
-            self.assertEqual(run(), "dev ['tick', '--retry', '60']")  # nothing installed yet
-            entries = [{"scope": "user", "installPath": plugin("3.20.0")},
-                       {"scope": "local", "projectPath": root, "installPath": plugin("3.21.0")},
-                       {"scope": "local", "projectPath": "/elsewhere", "installPath": plugin("3.22.0")}]
-            with open(registry, "w") as fh:
-                json.dump({"plugins": {"agentflow@agent-flow-plugins": entries, "other@x": entries}}, fh)
-            self.assertEqual(run(), "3.21.0 ['tick', '--retry', '60']")  # this repo's install wins over the user's
-            text = au.shim_text(root, self.args(plugin_dir=fallback))
-            self.assertIn("True", text.split("\n")[4])  # --plugin-dir pins the job to that folder
-            compile(text, "shim", "exec")
+class StartStop(unittest.TestCase):
+    """start puts `run` in the background, detached and without the env of the Claude Code session that typed it; stop asks it
+    to end after its ticket, or at once. A fake `run` stands in: it takes the lock and says what it does, like the loop."""
+
+    FAKE = (
+        "import fcntl, json, os, signal, sys, time\n"
+        "fh = open(os.environ['FAKE_LOCK'], 'w')\n"
+        "fcntl.flock(fh, fcntl.LOCK_EX)\n"
+        "with open(os.environ['FAKE_MARK'], 'w') as m:\n"
+        "    json.dump({'argv': sys.argv[1:], 'claudecode': os.environ.get('CLAUDECODE'), 'own_session': os.getsid(0) == os.getpid()}, m)\n"
+        "if os.environ.get('FAKE_STUBBORN'):\n"
+        "    signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "with open(os.environ['FAKE_LIVE'], 'w') as l:\n"
+        "    json.dump({'pid': os.getpid(), 'since': time.time(), 'doing': 'session #42: x', 'issue': 42}, l)\n"
+        "time.sleep(60)\n")
+
+    def setUp(self):
+        quiet = warnings.catch_warnings()  # start returns while its child runs: that is the point
+        quiet.__enter__()
+        self.addCleanup(quiet.__exit__, None, None, None)
+        warnings.filterwarnings("ignore", "subprocess .* is still running", ResourceWarning)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = tmp.name
+        patcher = mock.patch.object(au, "HOME", self.home)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.root = os.path.join(self.home, "repo")
+        os.makedirs(self.root)
+        self.f = au.files(self.root)
+        self.script = os.path.join(self.home, "fake-run")
+        with open(self.script, "w") as fh:
+            fh.write(self.FAKE)
+        self.mark = os.path.join(self.home, "mark.json")
+
+    def start(self, **env):
+        a = SimpleNamespace(every=5, retry=60, wait_flows=240, session_timeout=360, permission_mode="auto", max_budget_usd=None, plugin_dir=None)
+        env = dict(FAKE_LOCK=self.f["lock"], FAKE_LIVE=self.f["live"], FAKE_MARK=self.mark, CLAUDECODE="1", **env)
+        with mock.patch.dict(os.environ, env), mock.patch.object(au, "__file__", self.script):
+            res = au.start(a, self.root)
+        if res.get("pid"):
+            self.addCleanup(self.kill, res["pid"])
+        return res
+
+    @staticmethod
+    def kill(pid):
+        try:
+            os.kill(pid, 9)
+        except OSError:
+            pass
+
+    def test_start_runs_the_loop_detached_once(self):
+        res = self.start()
+        self.assertTrue(res.get("started"), res)
+        mark = au._json(self.mark)
+        self.assertEqual(mark["argv"][:3], ["run", "--every", "5"])
+        self.assertIsNone(mark["claudecode"])  # not a child of the Claude Code session that typed it
+        self.assertTrue(mark["own_session"])  # closing the terminal does not end it
+        self.assertTrue(self.start().get("running"))  # one loop per repo
+        st = au.status(self.f)
+        self.assertEqual((st["running"], st["pid"], st["ticket"], st["doing"]), (True, res["pid"], 42, "session #42: x"))
+
+    def test_stop_asks_the_loop_to_end_after_its_ticket(self):
+        self.assertEqual(au.stop(self.f), {"running": False})
+        res = self.start()
+        out = au.stop(self.f)
+        self.assertEqual((out["stopping"], out["after"]), (True, "#42 tới cổng người"))
+        self.assertEqual(au.stop_requested(self.f), "graceful")
+        self.assertEqual(au.status(self.f)["stopping"], "graceful")
+        self.assertIsNotNone(au.running(self.f))  # it goes on: the loop reads the request between steps
+        self.kill(res["pid"])
+
+    def test_stop_now_ends_the_loop_at_once(self):
+        res = self.start()
+        out = au.stop(self.f, now=True, grace=10)
+        self.assertEqual((out["stopped"], out["pid"], out["ticket"], out["forced"]), (True, res["pid"], 42, False))
+        self.assertIsNone(au.running(self.f))
+        self.assertFalse(au.status(self.f)["running"])
+
+    def test_exec_hands_the_lock_over(self):
+        os.makedirs(self.home, exist_ok=True)
+        held = open(self.f["lock"], "w")
+        self.addCleanup(held.close)
+        fcntl.flock(held, fcntl.LOCK_EX)
+        with mock.patch.dict(os.environ, {au.LOCK_FD: str(os.dup(held.fileno()))}):
+            lock = au.take_lock(self.f)  # what the exec'd loop does first: no gap where stop or start sees no loop
+            self.assertNotIn(au.LOCK_FD, os.environ)  # its sessions do not get it
+        self.addCleanup(lock.close)
+        self.assertIsNotNone(au.running(self.f))
+
+    def test_stop_now_kills_a_loop_that_does_not_end(self):
+        self.start(FAKE_STUBBORN="1")
+        out = au.stop(self.f, now=True, grace=1)
+        self.assertTrue(out["forced"])
+        deadline = time.time() + 5
+        while au.running(self.f) is not None and time.time() < deadline:
+            time.sleep(0.1)
+        self.assertIsNone(au.running(self.f))
+
+
+class Installed(unittest.TestCase):
+    def test_the_plugin_installed_for_this_repo_first_then_the_user_one(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tools = {}
+            for name in ("proj", "user", "other"):
+                os.makedirs(os.path.join(tmp, name, "bin"))
+                tools[name] = os.path.join(tmp, name, "bin", "agentflow-autorun")
+                open(tools[name], "w").close()
+            repo = os.path.join(tmp, "repo")
+            os.makedirs(repo)
+            entries = [{"scope": "user", "installPath": os.path.join(tmp, "user")},
+                       {"scope": "project", "projectPath": os.path.join(tmp, "elsewhere"), "installPath": os.path.join(tmp, "other")},
+                       {"scope": "local", "projectPath": repo, "installPath": os.path.join(tmp, "proj")}]
+            os.makedirs(os.path.join(tmp, "plugins"))
+            with open(os.path.join(tmp, "plugins", "installed_plugins.json"), "w") as fh:
+                json.dump({"plugins": {"agentflow@m": entries, "other@m": [{"scope": "user", "installPath": "/x"}]}}, fh)
+            with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": tmp}):
+                self.assertEqual(au.installed_tool(repo), tools["proj"])
+                self.assertEqual(au.installed_tool(os.path.join(tmp, "another")), tools["user"])
+                os.remove(tools["proj"])
+                self.assertEqual(au.installed_tool(repo), tools["user"])
+
+
+class Check(unittest.TestCase):
+    """What doctor (and so /agentflow:init) says about the loop: claude on PATH with the loop's permission mode, the plugin
+    Claude Code installed for the repo (the sessions' /agentflow:do), whether the loop runs."""
+
+    HELP = '#!/bin/sh\necho "Usage: claude [options]"\necho "  --permission-mode <mode>  Permission mode (choices: %s)"\n'
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = tmp.name
+        self.repo = os.path.join(self.tmp, "repo")
+        os.makedirs(self.repo)
+        self.config = os.path.join(self.tmp, "config")
+        os.makedirs(os.path.join(self.config, "plugins"))
+        self.claude = os.path.join(self.tmp, "claude")
+        self.help('"acceptEdits", "auto",\n  "bypassPermissions", "plan"')
+        env = mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": self.config, "AGENTFLOW_CLAUDE": self.claude})
+        env.start()
+        self.addCleanup(env.stop)
+        home = mock.patch.object(au, "HOME", os.path.join(self.tmp, "home"))
+        home.start()
+        self.addCleanup(home.stop)
+
+    def help(self, choices):
+        with open(self.claude, "w") as fh:
+            fh.write(self.HELP % choices.replace('"', '\\"'))
+        os.chmod(self.claude, 0o755)
+
+    def install(self, version, scope="local", project=None):
+        folder = os.path.join(self.tmp, "cache", version)
+        os.makedirs(os.path.join(folder, "bin"), exist_ok=True)
+        os.makedirs(os.path.join(folder, ".claude-plugin"), exist_ok=True)
+        open(os.path.join(folder, "bin", "agentflow-autorun"), "w").close()
+        with open(os.path.join(folder, ".claude-plugin", "plugin.json"), "w") as fh:
+            json.dump({"version": version}, fh)
+        entry = {"scope": scope, "installPath": folder}
+        if scope != "user":
+            entry["projectPath"] = project or self.repo
+        with open(os.path.join(self.config, "plugins", "installed_plugins.json"), "w") as fh:
+            json.dump({"plugins": {"agentflow@m": [entry]}}, fh)
+
+    def check(self):
+        return {level: [m for lv, m in res if lv == level] for res in [au.check(self.repo)] for level in ("ok", "warn", "fail")}
+
+    def test_ready_when_claude_and_the_plugin_for_this_repo_are_there(self):
+        self.install(au.plugin_version(os.path.join(au.HERE, "..")))
+        res = self.check()
+        self.assertEqual((res["fail"], res["warn"]), ([], []))
+        self.assertTrue(any("loop không chạy" in m and "agentflow-autorun start" in m for m in res["ok"]))
+
+    def test_no_plugin_for_this_repo_fails_the_loop(self):
+        self.install("9.9.9", project=os.path.join(self.tmp, "another"))  # installed for another repo only
+        self.assertTrue(any("chưa cài agentflow cho repo này" in m for m in self.check()["fail"]))
+        self.install("9.9.9", scope="user")  # user scope reaches every repo
+        res = self.check()
+        self.assertEqual(res["fail"], [])
+        self.assertTrue(any("9.9.9" in m for m in res["warn"]))  # not the version of this command: the loop runs that one
+
+    def test_a_loop_pinned_to_a_plugin_dir_needs_no_install(self):
+        plugin = os.path.realpath(os.path.join(au.HERE, ".."))
+        with mock.patch.object(au, "running", return_value={"pid": 7, "plugin_dir": plugin}):
+            res = self.check()
+        self.assertEqual(res["fail"], [])
+        self.assertTrue(any("--plugin-dir" in m and plugin in m for m in res["ok"]))
+
+    def test_claude_missing_or_without_the_loops_permission_mode_fails(self):
+        self.install(au.plugin_version(os.path.join(au.HERE, "..")))
+        self.help('"acceptEdits", "plan"')
+        self.assertTrue(any("--permission-mode auto" in m for m in self.check()["fail"]))
+        os.remove(self.claude)
+        self.assertTrue(any("không thấy lệnh" in m for m in self.check()["fail"]))
+
+    def test_a_running_loop_says_its_ticket_and_step(self):
+        self.install(au.plugin_version(os.path.join(au.HERE, "..")))
+        f = au.files(os.path.realpath(self.repo))
+        with mock.patch.object(au, "running", return_value={"pid": 7, "since": time.time(), "issue": 42, "doing": "session #42: x"}):
+            ok = self.check()["ok"]
+        self.assertTrue(any(m.startswith("loop đang chạy (pid 7") and "#42 · session #42: x" in m for m in ok), ok)
+        self.assertFalse(os.path.exists(f["lock"]))  # looking creates nothing
+
+    def test_check_prints_json_and_fails_on_a_fail(self):
+        tool = os.path.join(ROOT, "bin", "agentflow-autorun")
+        env = dict(os.environ, AGENTFLOW_AUTORUN_HOME=os.path.join(self.tmp, "home"))
+        res = subprocess.run([sys.executable, "-I", tool, "check"], cwd=self.repo, env=env, capture_output=True, text=True, timeout=60)
+        out = json.loads(res.stdout.strip().splitlines()[-1])
+        self.assertEqual(res.returncode, 1)  # no plugin installed for this repo
+        self.assertIn("fail", [level for level, _ in out["checks"]])
+
+
+class Status(unittest.TestCase):
+    def test_status_shows_the_end_of_the_log_and_tickets_still_parked(self):
+        with tempfile.TemporaryDirectory() as home, mock.patch.object(au, "HOME", home):
+            f = au.files(os.path.join(home, "r"))
+            self.assertEqual(au.status(f), {"running": False, "log": f["log"], "held": [], "tail": []})  # the loop never ran here
+            au.memo(f, {"held": {"7": {"until": time.time() + 600}, "8": {"until": time.time() - 5}}})
+            with open(f["log"], "w", encoding="utf-8") as fh:
+                fh.write("".join("line %d\n" % i for i in range(20)))
+            res = au.status(f)
+            self.assertEqual([h["issue"] for h in res["held"]], [7])  # #8's retry time has passed
+            self.assertEqual(res["tail"], ["line %d" % i for i in range(8, 20)])
 
 
 if __name__ == "__main__":
