@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """AgentFlow PreToolUse guard. Exit 2 blocks the tool call; stderr is shown to Claude.
 
-Hard rules (DESIGN-NOTES.md §Non-goals): no PR merge, no PR approve, no workflow run on staging outside
-`agentflow-board dispatch|rerun|cancel` (it checks the branch, the declared workflows, who a wipe would hit and the re-run
-cap), no other rerun/cancel, no force-push or remote
-branch delete, no repo or package delete (the token has full scope), no push to protected branches (the staging
-branch is not one; force-push stays blocked there too), no direct file write to staging via MCP, no edit/read/print
-of forbidden (secret) paths, no secret value in a tool call.
+Hard rules (DESIGN-NOTES.md §Non-goals): no PR approve, no branch merged through the API without a PR, no workflow run on
+staging outside `agentflow-board dispatch` (it checks the branch, the declared workflows and who a wipe would hit), no
+force-push or remote branch delete, no repo or package delete (the token has full scope), no push to protected branches
+(the staging branch is not one; force-push stays blocked there too), no direct file write to staging via MCP, no
+edit/read/print of forbidden (secret) paths, no secret value in a tool call.
+Only the main session merges a PR and re-runs or cancels a run by itself (`block_agents`); a subagent, of the flow or not,
+does neither, and re-runs staging through `agentflow-board rerun|cancel`, which keeps the re-run cap.
 The main session and DEV may run any other workflow (`gh workflow run <file>.yml`, the MCP `run_workflow`) and create
 releases; the workflow is named by its file and the ref written out, so that a staging run is recognised.
 Role rules apply inside an agentflow subagent, read from `agent_type` of the hook payload: SA reads and designs, changes
@@ -30,6 +31,7 @@ import os
 import re
 import shlex
 import sys
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import afconfig  # noqa: E402
@@ -108,13 +110,16 @@ GH_API_VALUE_FLAGS = {"-X", "--method", "-H", "--header", "-f", "--raw-field", "
                       "--input", "--hostname", "--cache", "-p", "--preview"}
 GH_RUN_VALUE_FLAGS = {"-f", "--raw-field", "-F", "--field", "-r", "--ref"}
 
-MSG_MERGE = "agent không bao giờ merge PR — người approve + merge ở cột ready_to_merge."
+MSG_MERGE = "subagent không merge PR — người hoặc phiên chính merge."
+MSG_MERGE_BRANCH = "không merge thẳng nhánh qua API (như push thẳng, không qua PR) — mở PR rồi `gh pr merge <n>`."
 MSG_APPROVE = "agent không approve PR — post review với event=COMMENT."
 MSG_DISPATCH = ("chạy workflow bằng lệnh `gh workflow run <file>.yml --ref <nhánh>` viết thẳng (không qua REST, repository_dispatch, code) để "
                 "guard đọc được. Workflow của staging: `agentflow-board dispatch <owner/repo>`.")
 MSG_STAGING_RUN = ("workflow của staging chỉ chạy qua `agentflow-board dispatch <owner/repo>`: lệnh đó giữ luật xoá dữ liệu, bản build QC và "
                    "run đang chạy.")
-MSG_RERUN = ("agent không rerun/cancel run ngoài staging. Trên staging: `agentflow-board rerun|cancel <owner/repo>`; ngoài staging báo người.")
+MSG_RERUN = ("subagent không rerun/cancel run ngoài staging. Trên staging: `agentflow-board rerun|cancel <owner/repo>`; ngoài staging báo "
+             "phiên chính.")
+MSG_RUN_WRITE = "agent không xoá log hay đổi run theo cách khác ngoài chạy, rerun, cancel."
 MSG_REF = "agent không sửa/xoá ref, branch protection hay ruleset trên remote qua API."
 MSG_TOKEN = "không in token — test sự tồn tại bằng `[ -n \"${VAR:-}\" ]`."
 MSG_ENV = "không in toàn bộ env — có secret trong đó."
@@ -126,12 +131,13 @@ REPO_ROOT = re.compile(r"(^|/)repos/[^/\s]+/[^/\s?#]+/?(?=[\s?#]|$)")  # DELETE 
 PACKAGES = re.compile(r"(^|/)(user|users/[^/\s]+|orgs/[^/\s]+)/packages/")
 
 API_WRITES = [  # REST endpoints that must not receive a write
-    (re.compile(r"/pulls/[^/\s]+/merge\b"), MSG_MERGE), (re.compile(r"/merges\b"), MSG_MERGE), (re.compile(r"/auto-merge\b"), MSG_MERGE),
+    (re.compile(r"/pulls/[^/\s]+/merge\b"), MSG_MERGE), (re.compile(r"/merges\b"), MSG_MERGE_BRANCH), (re.compile(r"/auto-merge\b"), MSG_MERGE),
     (re.compile(r"/dispatches\b"), MSG_DISPATCH), (re.compile(r"/actions/(runs|jobs)/[^/\s]+/(rerun|cancel|force-cancel)"), MSG_RERUN),
     (re.compile(r"/git/refs\b"), MSG_REF), (re.compile(r"/branches/[^/\s]+/protection\b"), MSG_REF), (re.compile(r"/rulesets\b"), MSG_REF),
 ]
 GRAPHQL_BANNED = [
-    (re.compile(r"\b(mergePullRequest|enablePullRequestAutoMerge|mergeBranch)\b"), MSG_MERGE),
+    (re.compile(r"\bmergeBranch\b"), MSG_MERGE_BRANCH),
+    (re.compile(r"\b(mergePullRequest|enablePullRequestAutoMerge)\b"), MSG_MERGE),
     (re.compile(r"\b(updateRefs?|deleteRef|updateBranchProtectionRule|deleteBranchProtectionRule)\b"), MSG_REF),
     (re.compile(r"\b(addPullRequestReview|submitPullRequestReview)\b[\s\S]*\bAPPROVE\b"), MSG_APPROVE),
     (re.compile(r"\bdeletePackageVersion\b"), MSG_DESTROY),
@@ -169,9 +175,29 @@ def block(reason):
         block_always(reason)
 
 
+def block_agents(reason, session):
+    """What the main session may do and a subagent, of the flow or not, may not."""
+    if session.role or session.agent_id:
+        block(reason)
+
+
+def block_rule(reason, session):
+    """A rule read from a table (API_WRITES, GRAPHQL_BANNED, CODE_BANNED)."""
+    if reason in (MSG_MERGE, MSG_RERUN):
+        block_agents(reason, session)
+    elif reason in (MSG_TOKEN, MSG_ENV):
+        block_always(reason)
+    else:
+        block(reason)
+
+
 READ_ONLY = ("sa", "audit")  # roles that change no git ref, push nothing, run no workflow and create no release
 ROLE_NAME = {"sa": "SA", "audit": "Audit", "dev": "DEV"}
 # What the auditor may call: reads only. A list of reads, not of writes, so a tool the server adds later stays closed.
+MAESTRO_DEVICE_TOOL = re.compile(r"^mcp__\w*maestro__(run|inspect_screen|take_screenshot)$")
+DRIVE_STATES = os.path.join(os.environ.get("AGENTFLOW_E2E_TMP") or "/tmp", "af-*-drive", "*", "drive.json")
+MSG_DEVICE = ("máy `%s` chưa giữ — `agentflow-e2e drive --issue <n> --name <tên> --dir <path surface> --open` trước, rồi gọi MCP maestro "
+              "với đúng `device` lệnh đó trả (lượt chạy flow của ticket khác đang dùng máy thì chờ nó xong).")
 AUDIT_MCP_SERVERS = re.compile(r"^mcp__\w*(github|figma)")  # what the audit only reads; other servers are open to it
 AUDIT_MCP_READ = re.compile(r"^(get|list|search)_|_(read|get|list)$|^(get_me|whoami|create_session)$")
 AUDIT_BOARD_READ = {"whoami", "inspect", "items", "milestones", "metrics", "checks", "repo", "group"}
@@ -647,12 +673,12 @@ def http_method(args, flags, body_flags, default="GET"):
     return default
 
 
-def check_api(endpoint, text, method, scope):
+def check_api(endpoint, text, method, session, scope):
     """`endpoint` is the path or URL; `text` the whole call, for bodies. A comment that mentions a path is not that path."""
     if "graphql" in endpoint:
         for pattern, reason in GRAPHQL_BANNED:
             if pattern.search(text):
-                block(reason)
+                block_rule(reason, session)
         return
     if "/reviews" in endpoint and APPROVE_EVENT.search(text):
         block(MSG_APPROVE)
@@ -662,7 +688,7 @@ def check_api(endpoint, text, method, scope):
         block(MSG_DESTROY)
     for pattern, reason in API_WRITES:
         if pattern.search(endpoint):
-            block(reason)
+            block_rule(reason, session)
     if "/contents/" in endpoint:
         m = re.search(r"\bbranch[\"':=\s]+([\w./-]+)", text)
         if not m or m.group(1) in scope.protected or m.group(1) == scope.staging:
@@ -723,7 +749,9 @@ def check_gh(args, session, scope, cmd):
         args = args[1:]
     head = args[:2]
     if head == ["pr", "merge"]:
-        block(MSG_MERGE)
+        block_agents(MSG_MERGE, session)
+        if any(a in ("--delete-branch", "--delete-branch=true") or re.match(r"^-[msr]*d", a) for a in args):
+            block("`gh pr merge --delete-branch`: %s" % MSG_FORCE)
     if head == ["pr", "review"] and any(a == "--approve" or re.match(r"^-[cr]*a", a) for a in args):
         block(MSG_APPROVE)
     if head == ["pr", "checkout"] and session.role:
@@ -742,7 +770,7 @@ def check_gh(args, session, scope, cmd):
         refs += [re.sub(r"^(--ref=|-r=?)", "", a) for a in flags if re.match(r"^(--ref=|-r.)", a)]
         check_dispatch(" ".join(gh_positionals(flags, GH_RUN_VALUE_FLAGS)), refs, session, scope)
     if head in (["run", "rerun"], ["run", "cancel"]):
-        block(MSG_RERUN)
+        block_agents(MSG_RERUN, session)
     if head[:1] == ["release"] and session.role in READ_ONLY and head[1:] not in (["list"], ["view"], ["download"]):
         block("%s chỉ đọc — không tạo hay sửa release." % ROLE_NAME[session.role])
     if head == ["repo", "delete"]:
@@ -758,7 +786,7 @@ def check_gh(args, session, scope, cmd):
         if session.role in READ_ONLY and method != "GET":
             block("%s chỉ đọc qua `gh api` (GET); ghi lên GitHub đi qua GitHub MCP của vai được ghi." % ROLE_NAME[session.role])
         endpoint = " ".join(gh_positionals(args[1:], GH_API_VALUE_FLAGS))
-        check_api(endpoint, " ".join(args[1:]) + " " + gh_stdin_text(args, cmd, session), method, scope)
+        check_api(endpoint, " ".join(args[1:]) + " " + gh_stdin_text(args, cmd, session), method, session, scope)
     if session.hard_only:
         return
     paths = [args[i + 1].split("=", 1)[-1].lstrip("@") for i, a in enumerate(args[:-1]) if a in GH_FILE_FLAGS]
@@ -769,7 +797,7 @@ def check_gh(args, session, scope, cmd):
             block_always("`%s` là path forbidden (secret) — không gửi lên GitHub." % path)
 
 
-def check_http_client(exe, args, scope):
+def check_http_client(exe, args, session, scope):
     if any(PLUGIN_SECRET.search(a) for a in args):  # the plugin's own tokens only go where they are valid
         hosts = [a for a in args if re.match(r"^https?://", a, re.I)] or [a for a in args if not a.startswith("-") and re.match(r"^[\w-]+(\.[\w-]+)+(/|$)", a)]
         bad = [h for h in hosts if not PLUGIN_SECRET_HOSTS.match(h.lower())]
@@ -783,7 +811,7 @@ def check_http_client(exe, args, scope):
     else:
         method = http_method(args, ("-X", "--request"), ("-d", "--data", "--data-raw", "--data-binary", "--json", "-F", "--form", "-T", "--upload-file"))
     for endpoint in endpoints:
-        check_api(endpoint, " ".join(args), method, scope)
+        check_api(endpoint, " ".join(args), method, session, scope)
 
 
 # ── secrets ───────────────────────────────────────────────────────────────────
@@ -885,7 +913,7 @@ def check_code(code, session):
     code = code.replace(LITERAL, "$")
     for pattern, reason in CODE_BANNED:
         if pattern.search(code):
-            (block_always if reason in (MSG_TOKEN, MSG_ENV) else block)(reason)
+            block_rule(reason, session)
     scope = session.scope() or session.scope(session.cwd)
     if scope:
         names = "|".join(re.escape(b) for b in sorted(scope.protected))
@@ -1218,7 +1246,7 @@ def run_argv(argv, cmd, session):
         if exe == "gh":
             check_gh(args, session, scope, cmd)
         elif exe in ("curl", "wget"):
-            check_http_client(exe, args, scope)
+            check_http_client(exe, args, session, scope)
         if not session.hard_only:
             check_print(exe, args, cmd, session)
     if exe == "agentflow-settings":
@@ -1318,15 +1346,35 @@ def check_secret_value(ti):
             block_always("tham số chứa giá trị giống secret thật (token/private key) — bỏ khỏi nội dung; secret nằm trong env.")
 
 
+def device_held(device):
+    """True while an `agentflow-e2e drive --open` session holds this device."""
+    for path in glob.glob(DRIVE_STATES):
+        try:
+            with open(path, encoding="utf-8") as fh:
+                state = json.load(fh)
+            if state.get("device") != device or not state.get("held") or time.time() >= state.get("until", 0):
+                continue
+            os.kill(int(state["pid"]), 0)
+            return True
+        except (OSError, ValueError, TypeError, KeyError):
+            continue
+    return False
+
+
 def check_mcp(tool, ti, session):
     low = tool.lower()
+    if MAESTRO_DEVICE_TOOL.search(low) and not device_held(str(ti.get("device_id") or "")):
+        block_agents(MSG_DEVICE % (ti.get("device_id") or "?"), session)
     if "actions_run_trigger" in low or "run_workflow" in low or "rerun_" in low:
-        scope = session.scope(session.cwd)
-        if "rerun_" in low or str(ti.get("method") or "run_workflow") != "run_workflow" or not scope:
-            block(MSG_RERUN)
-        check_dispatch(str(ti.get("workflow_id") or ""), [str(ti.get("ref") or "")], session, scope)
+        method = "rerun" if "rerun_" in low else str(ti.get("method") or "run_workflow")
+        if method == "run_workflow":
+            check_dispatch(str(ti.get("workflow_id") or ""), [str(ti.get("ref") or "")], session, session.scope(session.cwd))
+        elif method.startswith(("rerun", "cancel")):
+            block_agents(MSG_RERUN, session)
+        else:
+            block(MSG_RUN_WRITE)
     if "merge_pull_request" in low or "auto_merge" in low:
-        block(MSG_MERGE)
+        block_agents(MSG_MERGE, session)
     if "delete_branch" in low or "delete_ref" in low or "update_ref" in low:
         block(MSG_REF)
     if "delete_repo" in low or "delete_package" in low:

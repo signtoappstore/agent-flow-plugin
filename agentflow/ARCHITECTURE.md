@@ -19,7 +19,7 @@ File này tả **hệ thống chạy thế nào**. Cách dùng, key cấu hình:
  Bạn ──/agentflow:task──────────► PO (ngay trong session của bạn)
      ──/agentflow:do #n─────────► orchestrator của một ticket (session chính: đọc ticket, spawn, chuyển cột)
  loop agentflow-autorun (code) ─► từng ticket một tới cổng người: mỗi bước một session /agentflow:do #n --tick mới
-     ──/agentflow:audit-improve─►   │  mỗi ticket / lăng kính một subagent, session chính chỉ giữ khối RESULT
+     ──/agentflow:audit-improve─►   │  mỗi ticket / chuyên gia một subagent, session chính chỉ giữ khối RESULT
                                     ▼
                       ┌─────────────┬──────────────┬──────────────┐
                       │ SA (Opus)   │ DEV (Opus)   │ Audit (Opus) │
@@ -36,7 +36,7 @@ File này tả **hệ thống chạy thế nào**. Cách dùng, key cấu hình:
 
 Nguyên tắc:
 
-- **Tới cổng của con người, không hơn**: agent không merge, không tự đưa ticket ra khỏi Backlog hay Ready to Merge. Bất biến và ngoại lệ: `DESIGN-NOTES.md` §Non-goals.
+- **Tới cổng của con người, không hơn**: flow không tự merge, không tự đưa ticket ra khỏi Backlog hay Ready to Merge. Bất biến và ngoại lệ: `DESIGN-NOTES.md` §Non-goals.
 - **Một plugin, nhiều repo**: tên cột, label, nhánh, lệnh check nằm trong `agentflow.yaml`; khuôn code và cách test riêng nằm ở `CLAUDE.md` và skill của repo, thắng chuẩn chung của plugin. Plugin chỉ giữ ngữ nghĩa và quy trình.
 - **Trạng thái chỉ trên GitHub** ([§4](#4-phối-hợp-qua-github)): không message bus, không database.
 - **Không đụng checkout của bạn** ([§5](#5-mô-hình-git)): code luôn từ `origin` trong worktree riêng.
@@ -59,7 +59,7 @@ Nguyên tắc:
 | **PO** | `/agentflow:task`, ngay trong session của bạn | Ghi issue | Cố vấn viết ticket. Không đọc code, không đưa giải pháp kỹ thuật vào ticket |
 | **SA** (Opus) | Subagent, ở Ready; ở In Progress/In Review chỉ khi DEV nhờ; trong `/agentflow:task` lúc soạn ticket | Chỉ đọc code | Chặn ticket chưa đủ, chọn giải pháp, viết hợp đồng bàn giao, gỡ DEV ở nguyên nhân gốc. Không review code |
 | **DEV** (Opus) | Subagent, ở In Progress và In Review | Ghi trong worktree của ticket | Kỹ sư kiêm automation tester: code, flow, đối chiếu hợp đồng, deploy staging, tự sửa |
-| **Audit** (Opus) | Subagent của `/agentflow:audit-improve`, một lăng kính mỗi agent | Chỉ đọc | Kiểm thử, hội chẩn, biên tập thành ticket ([§9](#9-agentflowaudit-improve-bên-trong)). Code tạo ticket |
+| **Audit** (Opus) | Subagent của `/agentflow:audit-improve`, một chuyên gia mỗi agent (frontend, design, backend, biên tập) | Chỉ đọc | Lấy bằng chứng trên staging, chấm checklist, hội chẩn, biên tập thành ticket ([§9](#9-agentflowaudit-improve-bên-trong)). Code tạo ticket |
 
 **Hợp đồng bàn giao** (`[AF:SA] design`): giải pháp, rủi ro, test case `TC` (mức `e2e`/`api`/`tay`, kèm kỳ vọng flow phải assert), Regression, vòng đời `L` (mọi lối vào/ra của state đổi), bất biến `I`, Dữ liệu staging, bản đồ code (`path:line` cần theo, dùng lại, bị ảnh hưởng); ticket có màn thêm mục UX.
 
@@ -83,8 +83,10 @@ Nguyên tắc:
 | SA `assist` | xhigh |
 | DEV `new`, `resume` | xhigh ở ticket rủi ro, còn lại high |
 | DEV `verify` | medium khi chỉ còn soát ảnh màn hình, còn lại high |
-| DEV `rework`, SA `check`, Audit | high |
-| Orchestrator (`/agentflow:do`, `/agentflow:audit-improve`) | medium; session `--tick` của loop dùng model + effort mặc định của Claude Code trên máy |
+| DEV `rework`, SA `check` | high |
+| Audit (ba chuyên gia và biên tập) | xhigh |
+| Orchestrator `/agentflow:audit-improve` (chốt hướng giữa các phương án) | high |
+| Orchestrator `/agentflow:do` | medium; session `--tick` của loop dùng model + effort mặc định của Claude Code trên máy |
 
 *Ticket rủi ro* = state `risk: high` SA ghi lúc thiết kế. Trước thiết kế, code ước từ ticket: Size thuộc 2 mức lớn nhất, ≥ 2 nhãn nền tảng, nhóm, hoặc từ khoá auth/quyền, migration/xoá dữ liệu, thanh toán, contract API, vòng đời phiên/nền. Biến môi trường `CLAUDE_CODE_EFFORT_LEVEL` đè mọi effort trên.
 
@@ -227,7 +229,7 @@ Issue cha ở Ready trở đi là **một ticket**: mọi sub chung một nhánh
 
 ## 9. `/agentflow:audit-improve` bên trong
 
-Trạng thái nằm ở **issue chiến dịch**: bảng **Tính năng**, **Bản đồ phủ** vùng × role, **Sổ phát hiện**, JSON ẩn `agentflow:improve`. Mọi quyết định là code: `bin/agentflow-improve` (gom tính năng, hàng đợi, luật Ready, tạo ticket, ghi chiến dịch) và `bin/agentflow-audit` (kiểm kê, gộp phát hiện, kiểm bản ticket). Skill chỉ điều phối các agent và lặp qua hàng đợi, giữ một dòng JSON mỗi bước.
+Trạng thái nằm ở **issue chiến dịch**: bảng **Tính năng**, **Checklist chuyên gia**, **Bản đồ phủ** vùng × role, **Sổ phát hiện**, JSON ẩn `agentflow:improve`. Việc lặp lại là code: `bin/agentflow-improve` (gom tính năng, hàng đợi, luật Ready, tạo ticket, ghi chiến dịch) và `bin/agentflow-audit` (kiểm kê, kiểm bằng chứng và checklist, gộp phát hiện, kiểm bản ticket). Skill điều phối ba chuyên gia và biên tập, lặp qua hàng đợi, và chốt hướng xử lý từ bản tóm tắt (`digest.md`) code đưa ra.
 
 Một lần chạy:
 
@@ -238,19 +240,27 @@ Một lần chạy:
    - Mỗi lần gọi đưa ra tính năng kế chưa đưa trong lần chạy này và ghi thư mục của nó: `plan.json` (vùng cần test: ticket đã đóng → code đổi → chưa test → test lâu nhất), `known.md` (phát hiện đã có ticket hay đã ghi nhận), `action.json`.
    - Không đọc được board thì dừng trước khi audit; chưa có issue chiến dịch thì tạo.
 3. **Ready theo luật của người**: ticket Backlog của chính chiến dịch (footer `Nguồn: agentflow-improve`) khớp `improve.auto_ready` sang Ready trong giới hạn `improve.wip`, comment `[AF:SPEC] auto-ready`; sub đi theo cha. Loop nhận ticket đó, lệnh này không chạy SA/DEV.
-4. **Kiểm thử** (`qa`), từng vùng × từng role trên staging:
-   - Role được phép: đi trọn hành trình chính, chụp từng state.
-   - Role không được phép: mở thẳng URL/deep link và gọi API, phải bị chặn ở cả UI lẫn server (`⛔`); lọt qua là bug `cao`.
-   - Có đủ tài khoản: thử thêm dữ liệu lộ chéo giữa hai tài khoản.
+4. **Lấy bằng chứng** (`frontend`), từng vùng × từng role trên staging:
+   - Flow có sẵn của vùng chạy trước; hành trình chưa có flow thì viết flow thăm dò trong `_audit/`.
+   - Role được phép: đi trọn hành trình chính, chụp từng state. Role không được phép: mở thẳng URL/deep link và gọi API, phải bị chặn ở cả UI lẫn server (`⛔`); lọt qua là bug `cao`. Có đủ tài khoản: thử thêm dữ liệu lộ chéo giữa hai tài khoản.
    - Chạy lại flow tái hiện của lỗi đã đóng.
-   - Ra bảng phủ và **bộ bằng chứng** (`evidence/index.md` + ảnh: vùng, role, state, lỗi console/mạng, thời gian chờ, số bước).
-5. **Hội chẩn**: `ux`, `product`, `arch` chạy song song trên cùng bộ bằng chứng và các lỗi qa vừa tìm (`arch` dùng thêm radar `agentflow-audit scan`). Thấy mục của qa chạm chuyên môn mình thì **thêm góc nhìn vào chính mục đó** (`- extends: qa:F<k>`), có thể nâng mức độ khi bằng chứng cho thấy nặng hơn. `agentflow-audit findings` kiểm dạng, nhập góc nhìn, gộp trùng, xếp theo mức độ → tái phát → số chuyên gia cùng thấy → công sức → RICE.
-6. **Biên tập** (`ticket`, khi có mục cao/vừa): gom theo cùng hành trình, cùng màn, cùng nguyên nhân gốc thành cha + sub, mục lẻ thành ticket riêng. `agentflow-audit tickets` kiểm bằng code: mỗi mục cao/vừa nằm đúng một ticket hoặc ở `Không lên ticket` kèm lý do, 2–5 sub, sub 1–10 AC qua `ac-lint`, cha không có AC, tổng effort một nhóm ≤ 6 điểm (S=1, M=2, L=4).
-7. **Tạo ticket và ghi** (`agentflow-improve file`): ticket cấp trên là sub-issue của issue chiến dịch, vào board ở **Backlog** với Priority theo mức độ, Size theo effort (không bao giờ option cuối), type và label nền tảng. `tickets.md` thiếu hay sai ⇒ mỗi mục cao/vừa một ticket riêng (`fallback`). Rồi ghi bảng phủ (`✗ qa:F2` → `✗ #45`), mức sẵn sàng, Sổ phát hiện, trạng thái tính năng. Ghi lỗi giữa chừng ⇒ dừng, báo issue đã tạo. Xong thì sang tính năng kế.
+   - Tự lái app cho thứ flow chưa phủ: web bằng Chrome của máy (ba cỡ màn, console, network, LCP/CLS/INP), mobile bằng thiết bị đang giữ (cây màn hình, ảnh, video); đọc client code của vùng.
+   - Ra bảng phủ và **bộ bằng chứng** (`evidence/index.md` + ảnh, video, log mạng: vùng, role, state, lỗi console/mạng, thời gian chờ, số bước).
+5. **Hội chẩn**: `design` và `backend` chạy song song trên bộ bằng chứng và các mục frontend vừa tìm, tự lấy phần còn thiếu: design quay chuyển động và đọc code animation, backend dùng radar `agentflow-audit scan` và gọi thử API staging. Thấy mục của chuyên gia khác chạm chuyên môn mình thì **thêm góc nhìn vào chính mục đó** (`- extends: frontend:F<k>`), có thể nâng mức độ, và chọn phương án khác (`- prefer:`).
+6. **Gộp** (`agentflow-audit findings`), kiểm bằng code từng file phát hiện:
+   - **Bằng chứng có thật**: `path:line` là một dòng của file trong worktree audit, ảnh/video/log là file trong `evidence/`. `verify: tái hiện` cần một file, `code` cần một dòng, mục `cao` không được là `suy luận`.
+   - **Phương án**: mỗi mục ≥ 2 phương án (Bug effort S được 1) và `### Khuyến nghị` mở đầu bằng chữ của một phương án.
+   - **Checklist**: mỗi tiêu chí của chuyên gia (bảng trong `references/audit-<chuyên gia>.md`, code đọc mã và tên từ đó) đúng một dòng `✓ ✗ · —`; `✗` dẫn mục có `- check:` là mã đó, và ngược lại.
+   - Nhập góc nhìn, gộp trùng, xếp theo mức độ → tái phát → số chuyên gia cùng thấy → công sức → RICE. Mục có chuyên gia chọn phương án khác khuyến nghị là `contested`.
+7. **Chốt hướng** (agent chính): đọc `digest.md` (mục cao và mục tranh luận kèm đủ phương án, mục vừa kèm khuyến nghị, mục thấp một dòng), ghi `decisions.md` (`- <id>: <chữ> — <lý do>`). Code nối `### Hướng đã chốt` vào body của mục và lấy effort của phương án được chọn.
+8. **Biên tập** (`ticket`, khi có mục cao/vừa): gom theo cùng hành trình, cùng màn, cùng nguyên nhân gốc thành cha + sub, mục lẻ thành ticket riêng; AC theo hướng đã chốt. `agentflow-audit tickets` kiểm bằng code: mỗi mục cao/vừa nằm đúng một ticket hoặc ở `Không lên ticket` kèm lý do, 2–5 sub, sub 1–10 AC qua `ac-lint`, cha không có AC, tổng effort một nhóm ≤ 6 điểm (S=1, M=2, L=4).
+9. **Tạo ticket và ghi** (`agentflow-improve file`): ticket cấp trên là sub-issue của issue chiến dịch, vào board ở **Backlog** với Priority theo mức độ, Size theo effort (không bao giờ option cuối), type và label nền tảng. `tickets.md` thiếu hay sai ⇒ mỗi mục cao/vừa một ticket riêng (`fallback`). Rồi ghi bảng phủ (`✗ frontend:F2` → `✗ #45`), mức sẵn sàng, điểm checklist của từng chuyên gia (bảng **Checklist chuyên gia**: đạt/áp dụng, mã hỏng, mã chưa kiểm được), một comment liệt kê từng tiêu chí với bằng chứng và ticket của tiêu chí hỏng, Sổ phát hiện, trạng thái tính năng. Ghi lỗi giữa chừng ⇒ dừng, báo issue đã tạo. Xong thì sang tính năng kế.
 
-**Lượt nào chạy lăng kính nào**: tính năng không có màn chỉ `qa` + `arch`; lượt `xác minh` chỉ `qa`, qa không xong thì `file` không ghi gì, lần sau xác minh lại. Body issue vượt trần của GitHub thì vùng test lâu nhất rời Bản đồ phủ và quay lại thành `new`.
+**Lượt nào chạy chuyên gia nào**: tính năng không có màn chỉ `frontend` + `backend`; lượt `xác minh` chỉ `frontend`, frontend không xong thì `file` không ghi gì, lần sau xác minh lại. Body issue vượt trần của GitHub thì vùng test lâu nhất rời Bản đồ phủ và quay lại thành `new`.
 
-**Mức sẵn sàng production**: `agentflow-audit ready` đếm trước dấu hiệu còn giống prototype (nội dung giả, hành vi dở, lệch hệ thiết kế, asset nặng/thiếu, chữ ngoài l10n, thiếu tracking và crash reporting). ux xác nhận trên ảnh và chấm mỗi vùng vừa test:
+**Lái mobile**: `agentflow-e2e drive --open` giữ một thiết bị bằng chính khoá của runner (một tiến trình nền giữ khoá, tự nhả sau 15–30 phút), nên lượt chạy flow của ticket khác không rơi vào máy đang lái, và ngược lại `--open` trả `busy` khi máy đang chạy flow. Trên máy đang giữ: `drive <flow>` chạy một flow với tài khoản của role, `--shot` chụp, `--tree` đọc cây màn hình, `--record` quay video rồi `ffmpeg` cắt thành tấm khung hình và đo từng quãng hình ảnh thay đổi (`moves`: giây bắt đầu, số ms). MCP `maestro` của plugin (`scripts/maestro-mcp.py`) cho agent lái từng bước: nó trả lời `initialize` và `tools/list` bằng câu trả lời Maestro đã cho lần trước, chỉ khởi động Maestro (một JVM) ở lần gọi công cụ đầu tiên, và chỉ mở `list_devices`, `inspect_screen`, `take_screenshot`, `run`, `cheat_sheet`. Guard chỉ cho subagent gọi công cụ có `device_id` trên máy đang được một phiên `drive` giữ.
+
+**Mức sẵn sàng production**: `agentflow-audit ready` đếm trước dấu hiệu còn giống prototype (nội dung giả, hành vi dở, lệch hệ thiết kế, asset nặng/thiếu, chữ ngoài l10n, thiếu tracking và crash reporting). design xác nhận trên ảnh và chấm mỗi vùng vừa test:
 
 | Mức | Nghĩa là |
 |---|---|
@@ -258,9 +268,9 @@ Một lần chạy:
 | **Beta** | Dùng được, còn mục cao/vừa |
 | **Production** | Không còn mục nào ở trên |
 
-Mức phải khớp các mục được dẫn ra (`- ready: prototype|beta`, product và arch cũng gắn được); `findings` kiểm bằng code. Mức của tính năng là mức thấp nhất trong các vùng của nó.
+Mức phải khớp các mục được dẫn ra (`- ready: prototype|beta`, frontend và backend cũng gắn được); `findings` kiểm bằng code. Mức của tính năng là mức thấp nhất trong các vùng của nó.
 
-Lượt chạy flow của audit dùng `--issue 0` nên không lẫn với ticket, nhưng vẫn phải chờ khi DEV đang giữ thiết bị.
+Lượt chạy flow và phiên lái của audit dùng `--issue 0` nên không lẫn với ticket, nhưng vẫn phải chờ khi DEV đang giữ thiết bị.
 
 ## 10. Loop: `agentflow-autorun`
 
@@ -285,7 +295,7 @@ Lệnh con, cờ và exit code của mỗi script: docstring đầu file.
 
 | Prompt | Vai trò |
 |---|---|
-| `agents/sa.md` · `dev.md` · `audit.md` | System prompt của ba subagent: phần chung mọi `MODE` hay lăng kính. Audit không đọc `protocol.md` |
+| `agents/sa.md` · `dev.md` · `audit.md` | System prompt của ba subagent: phần chung mọi `MODE` hay chuyên gia. Audit không đọc `protocol.md` |
 | `references/sa-design.md` · `sa-assist.md` · `sa-check.md` · `dev-code.md` · `dev-verify.md` | Quy trình theo `MODE`: spawn đọc đúng một file (DEV `verify` đọc thêm `dev-code.md` khi phải sửa code) |
 | `references/protocol.md` | Contract chung: stage, label, board call, state block, comment `[AF:…]`, thứ tự ghi, git, token hygiene, journal |
 | `references/dispatch.md` · `do-live.md` | Orchestrator một ticket · cổng của `/agentflow:do` khi có người |
@@ -293,14 +303,14 @@ Lệnh con, cờ và exit code của mỗi script: docstring đầu file.
 | `references/engineering.md` · `automation.md` | Chuẩn kỹ thuật chung của SA, DEV · test case, element id, viết và chạy flow, phân định fail |
 | `references/ux.md` · `design.md` · `staging.md` | Chỉ nạp khi gặp: nguyên lý UX `U1`–`U9` dùng chung cho PO, SA, DEV, Audit (ticket có màn) · Figma/design trong repo · staging chặn ticket mà không do ticket |
 | `references/browser.md` | Dùng Chrome của máy: mở đúng máy, dùng khi nào, luật |
-| `references/audit-qa.md` · `audit-ux.md` · `audit-product.md` · `audit-arch.md` · `audit-ticket.md` | Chuẩn của từng lăng kính, mỗi agent Audit đọc file của mình (qa thêm `automation.md`, arch thêm `engineering.md`) |
+| `references/audit-frontend.md` · `audit-design.md` · `audit-backend.md` · `audit-ticket.md` | Quy trình và checklist của từng chuyên gia, mỗi agent Audit đọc file của mình (frontend thêm `automation.md`, design thêm `ux.md`, backend thêm `engineering.md`). Bảng checklist trong file là nguồn duy nhất của mã và tên tiêu chí: code đọc từ đó |
 | `skills/*` | 7 lệnh (`disable-model-invocation`: không tốn context khi không gọi) |
 
 | Script | Vai trò |
 |---|---|
 | `bin/agentflow-board` | Mọi việc với GitHub: đọc và ghi ticket, bước kế (`next`), các cổng (`ac-lint`, `design-lint`, `precheck`, `finalize`), workflow staging, `ops`, nhóm, doctor |
 | `bin/agentflow-base` | Worktree của ticket, sync và đo lệch base, dọn, dàn ý file (`outline`) |
-| `bin/agentflow-e2e` | Chọn flow chạy lại (`select`), chạy flow tách khỏi shell của agent trên nhiều Chrome/simulator (`run`), chờ (`wait`), xác minh Chrome của máy (`here`) |
+| `bin/agentflow-e2e` | Chọn flow chạy lại (`select`), chạy flow tách khỏi shell của agent trên nhiều Chrome/simulator (`run`), chờ (`wait`), giữ một thiết bị để lái từng bước, chụp, đọc cây màn hình, quay video (`drive`), xác minh Chrome của máy (`here`) |
 | `scripts/flowsessions.py` | Đọc từ flow Maestro: đăng nhập những tài khoản nào, chỗ nào đăng nhập/xuất thừa |
 | `bin/agentflow-autorun` | Loop ([§10](#10-loop-agentflow-autorun)) |
 | `bin/agentflow-improve` · `agentflow-audit` | Trạng thái, quyết định của chiến dịch · bằng chứng rẻ, lặp lại được và kiểm dạng đầu ra cho Audit ([§9](#9-agentflowaudit-improve-bên-trong)) |
@@ -310,6 +320,7 @@ Lệnh con, cờ và exit code của mỗi script: docstring đầu file.
 | `hooks/hooks.json` | Gắn hook: `scripts/guard.py` + `shellparse.py` ([§12](#12-lớp-an-toàn)) · `context-guard.py` + `outline.py` (lệnh in nguyên file > 12k ký tự nhận dàn ý + 40 dòng đầu, trừ file của plugin) · `result-check.py` (subagent phải kết thúc bằng khối `RESULT`, nhả claim) |
 | `scripts/claims.py` | Claim ticket theo session ([§4](#4-phối-hợp-qua-github)) |
 | `scripts/mcp-headers.py` | Cấp token của `gh` cho GitHub MCP mỗi lần connect |
+| `scripts/maestro-mcp.py` | MCP `maestro`: khởi động Maestro ở lần gọi công cụ đầu tiên, chỉ mở công cụ chạy trên máy này ([§9](#9-agentflowaudit-improve-bên-trong)) |
 | `scripts/afconfig.py` | Đọc `agentflow.yaml` (parser YAML stdlib), path `forbidden`, phân loại path phải build. Script của plugin đọc thẳng `env` của `.claude/settings.local.json` nên giá trị mới có hiệu lực ngay |
 | `templates/` · `tests/` · `evals/` | Issue form, PR template, README board · test không tốn token · eval agent thật (`CONTRIBUTING.md`) |
 
@@ -320,7 +331,9 @@ Lệnh con, cờ và exit code của mỗi script: docstring đầu file.
 | `<repo>/.claude/worktrees/af-<n>`, `af-<n>-fix` | Code của ticket · PR sửa staging (ghi vào `.git/info/exclude`) | `agentflow-base clean` khi ticket đóng/Done (`/do`, autorun); giữ nếu còn sửa dở/commit chưa push |
 | `af-<n>-staging`, `af-<n>-qc` | Deploy staging · bản QC tạm | Tạo và xoá trong một lệnh; sót ⇒ autorun `clean --staging` khi hết việc và không session nào giữ ticket |
 | `af-audit` | Bản sao `origin/<base>` cho Audit | Đặt lại mỗi lượt, giữ deps |
-| `/tmp/af-<n>*.log`, `/tmp/af-<n>-e2e/`, `/tmp/af-audit-*` | Log lệnh dài, kết quả flow; Audit: bản đồ của lần chạy, mỗi tính năng một thư mục (phát hiện, bằng chứng, bản ticket) | `--reset` của lượt chạy kế; hệ điều hành dọn `/tmp` |
+| `/tmp/af-<n>*.log`, `/tmp/af-<n>-e2e/`, `/tmp/af-audit-*` | Log lệnh dài, kết quả flow; Audit: bản đồ của lần chạy, mỗi tính năng một thư mục (phát hiện, `digest.md`, `decisions.md`, bản ticket, `evidence/`: ảnh, video, tấm khung hình, log mạng và API) | `--reset` của lượt chạy kế; hệ điều hành dọn `/tmp` |
+| `/tmp/af-<n>-drive/<tên>/` | Phiên lái một thiết bị: `drive.json` (máy đang giữ, hết giờ lúc nào), log của flow vừa chạy | `drive --close` xoá `drive.json`; hết giờ thì tiến trình giữ máy tự thoát; hệ điều hành dọn `/tmp` |
+| `/tmp/af-maestro-mcp.json` | Câu trả lời `initialize` và danh sách công cụ của Maestro, để session không gọi công cụ nào khỏi khởi động JVM | Ghi đè khi Maestro đổi bản; hệ điều hành dọn `/tmp` |
 | `/tmp/af-*.lock`, `/tmp/af-device-*.installed`, `/tmp/af-e2e-durations.json` | Khoá thiết bị, tài khoản, cổng driver, chỗ `staging.lanes` của runner · bản build đang có trên máy · thời lượng từng flow để chia làn | Khoá nhả khi runner thoát; hệ điều hành dọn `/tmp` |
 | Simulator `agentflow-<k>` | Máy riêng cho flow mobile khi `e2e_lanes` ≥ 2 | Runner tắt khi xong, giữ lại cho lượt sau; xoá tay: `xcrun simctl delete agentflow-1` |
 | `~/.claude/agentflow/journal.jsonl` | Friction cho `/agentflow:learn` | Xoá tay được |
@@ -338,9 +351,9 @@ Thêm loại file mới ⇒ thêm một dòng ở bảng này: để làm gì, a
 
 Mọi session có plugin:
 
-- Chặn merge/approve PR, force-push, xoá nhánh remote, xoá repo/package, push nhánh protected/base, đọc/sửa/in path `forbidden` (kể cả `.claude/settings.local.json`), token trong tham số.
+- Chặn approve PR, merge thẳng nhánh qua API, force-push, xoá nhánh remote, xoá repo/package, push nhánh protected/base, đọc/sửa/in path `forbidden` (kể cả `.claude/settings.local.json`), token trong tham số.
 - Cho chạy workflow (`gh workflow run <file>.yml`, MCP `run_workflow`) và tạo release. Workflow khai trong `staging.workflows` hay ref staging chỉ qua `agentflow-board dispatch`. Tên file và ref phải viết thẳng: tên hiển thị, id, biến, REST, `repository_dispatch`, code Python/Node thì chặn vì guard không biết đó có phải staging không.
-- Chặn rerun/cancel run ngoài `agentflow-board`.
+- Merge PR, rerun/cancel run: chỉ session chính. Mọi subagent bị chặn; run của staging thì chúng dùng `agentflow-board rerun|cancel`.
 - Spawn `agentflow:sa/dev/audit` và script đẩy flow chỉ chạy trong một lệnh `/agentflow:*` người đã gõ (sau `/goal`, `/loop` hay lệnh khác thì chặn). Đọc board và `agentflow-board workflows|dispatch|rerun|cancel` mở cho mọi session: board tự giữ nhánh staging, `staging.workflows`, wipe cần `--issue`.
 
 Theo role (`agent_type` của hook):

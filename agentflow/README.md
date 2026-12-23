@@ -21,7 +21,8 @@ Bạn chỉ làm ba việc: **chốt việc** (đưa ticket Backlog → Ready), 
 | `git`, `python3` ≥ 3.9, `jq` | `jq` cho `/agentflow:learn` và init |
 | Nhánh staging + pipeline | Deploy staging phải báo check về commit (GitHub Actions hoặc CI ngoài có commit status). Xem [Staging](#staging) |
 | GitHub CLI `gh` đã đăng nhập, token **full scope** | Mọi scope của classic token trừ `delete_repo`, `admin:enterprise`; thiếu scope nào thì `/agentflow:doctor` ✗. Xem [Token GitHub và secret](#token-github-và-secret) |
-| Maestro (khuyến nghị) | DEV test UI mobile và web như người dùng: `curl -fsSL https://get.maestro.mobile.dev \| bash`, `maestro` phải nằm trong PATH; mobile cần emulator/simulator đang chạy, hoặc `e2e_lanes` ≥ 2 |
+| Maestro (khuyến nghị) | DEV test UI mobile và web như người dùng: `curl -fsSL https://get.maestro.mobile.dev \| bash`, `maestro` phải nằm trong PATH; mobile cần emulator/simulator đang chạy, hoặc `e2e_lanes` ≥ 2. Plugin tự nối MCP của Maestro (`/mcp` → maestro), chỉ khởi động khi agent gọi tới |
+| `ffmpeg` (tuỳ chọn) | `/agentflow:audit-improve` cắt video chuyển động thành tấm khung hình và đo từng quãng chuyển động: `brew install ffmpeg`. Thiếu thì chỉ có video |
 | Claude in Chrome (khuyến nghị cho web) | Extension trên Chrome của **máy chạy agent**, cùng tài khoản claude.ai với Claude Code; bật bằng `/chrome` hoặc `claude --chrome`. Xem [Chrome của máy](#chrome-của-máy) |
 | Figma (tuỳ chọn) | MCP chính thức, OAuth: `/mcp` → figma → Authenticate |
 | Telegram (tuỳ chọn) | `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` |
@@ -220,7 +221,7 @@ Model và effort do plugin quyết, không khai trong `agentflow.yaml` ([cách c
 
 ## Kiểm thử và cải tiến: `/agentflow:audit-improve`
 
-Lệnh đi qua **từng tính năng** của sản phẩm: tester kiểm thử theo từng role trên staging, hội đồng chuyên gia hội chẩn trên cùng bộ bằng chứng, biên tập gom phát hiện thành ticket ở **Backlog**. Trạng thái nằm ở một **issue chiến dịch** trên GitHub, mỗi tính năng xong là ghi ngay: chạy lại không audit lại vùng vừa test, không tạo trùng ticket; lệnh chết giữa chừng thì gõ lại để làm tiếp.
+Lệnh đi qua **từng tính năng** của sản phẩm với ba chuyên gia: frontend chạy flow automation có sẵn và tự lái web, mobile trên staging theo từng role để lấy bằng chứng; design và backend hội chẩn trên bộ bằng chứng đó, tự lấy phần còn thiếu. Mỗi chuyên gia chấm một **checklist cố định**; mỗi phát hiện kèm bằng chứng, cách xác minh, **các phương án và một khuyến nghị**. Agent chính chốt hướng, biên tập gom phát hiện thành ticket ở **Backlog**. Trạng thái nằm ở một **issue chiến dịch** trên GitHub, mỗi tính năng xong là ghi ngay: chạy lại không audit lại vùng vừa test, không tạo trùng ticket; lệnh chết giữa chừng thì gõ lại để làm tiếp.
 
 ```
 /agentflow:audit-improve                    # mọi tính năng còn việc: xác minh → chưa audit → đổi code
@@ -229,17 +230,22 @@ Lệnh đi qua **từng tính năng** của sản phẩm: tester kiểm thử th
 
 Ở `clarify.task: ask`, lệnh trình danh sách tính năng sẽ chạy và hỏi bạn **một lần** lúc đầu, sau đó chạy tới hết.
 
-| Lăng kính | Soát gì |
-|---|---|
-| `qa` | Lỗi chức năng, sai quyền, dữ liệu lộ chéo giữa các role, lỗi hiển thị thấy rõ, độ phủ và độ vững của flow |
-| `ux` | Giao diện, trạng thái, điều hướng, tiếp cận, dark mode, chữ và ngôn ngữ; dấu vết prototype; so với chuẩn nền tảng và app cùng lĩnh vực (`audit.benchmarks`) |
-| `product` | Ma sát của từng role trên lần đi thật, niềm tin, đo lường còn thiếu; ý tưởng có giả thuyết và RICE |
-| `arch` | Nguyên nhân gốc (`path:line`) của lỗi qa thấy, quyền chỉ kiểm ở client, hotspot, N+1, CI thiếu check |
+| Chuyên gia | Vai | Checklist | Lấy bằng chứng bằng |
+|---|---|---|---|
+| `frontend` | Frontend mobile, web, automation test Maestro | FE1–FE14: chức năng theo role, phân quyền và dữ liệu chéo, state và lỗi, form, điều hướng, hiển thị đa cỡ, hiệu năng cảm nhận, mạng phía client, kiến trúc client, tiếp cận, độ phủ và độ vững của automation, an toàn phía client, quan sát được | Flow có sẵn + flow thăm dò trên staging, Chrome của máy (console, network, LCP/CLS/INP), thiết bị qua Maestro (cây màn hình, ảnh, video), đọc client code |
+| `design` | Product development, product design, graphic, motion | PD1–PD14: giá trị theo role, ma sát hành trình, luồng trọn vẹn, niềm tin, giữ chân, đo lường, bố cục, hệ thiết kế, state và phản hồi, tiếp cận và chuẩn nền tảng, chữ, graphic và nhận diện, motion, dấu vết prototype | Bộ bằng chứng của frontend; quay thêm video chuyển động (tấm khung hình + số ms từng quãng), đọc code animation, so với `audit.benchmarks` |
+| `backend` | Solution architect, backend microservice | BE1–BE14: ranh giới service, hợp đồng API, phân quyền ở server, kiểm input, nhất quán và giao dịch, chịu lỗi, idempotency, hiệu năng, schema và migration, sự kiện và tác vụ nền, quan sát, cấu hình và triển khai, cấu trúc trong service, kiểm chứng được | Lỗi và log mạng của frontend lần tới `path:line`; radar code; gọi thử API staging (hợp đồng, input sai, độ trễ, gọi lặp); đọc code ở nhánh gốc |
+
+**Mỗi phát hiện** ghi rõ:
+
+- **Cách xác minh**: `tái hiện` (tự làm nó xảy ra trên staging, có file ảnh/video/log) · `code` (chỉ đúng `path:line`) · `suy luận` (chỉ có dấu hiệu gián tiếp). Code kiểm file và dòng đó có thật; mục mức cao không được là suy luận.
+- **Phương án và khuyến nghị**: ít nhất hai phương án với lợi, giá, rủi ro, effort, và phương án chuyên gia chọn kèm lý do. Chuyên gia khác có thể chọn phương án khác (ticket ghi rõ ai chọn gì). Agent chính chốt cho mục mức cao và mục còn tranh luận; ticket có `### Phương án`, `### Khuyến nghị`, `### Hướng đã chốt`: muốn hướng khác thì sửa ticket trước khi kéo sang Ready.
+- **Motion**: đặc tả bằng chữ (đối tượng, trigger, thời lượng, easing, thứ tự, khi bật giảm chuyển động, token) và danh sách asset cần. Lệnh không viết code animation, không tạo asset.
 
 **Bạn nhận được**
 
-- **Ticket** có bằng chứng (ảnh, log, flow tái hiện, `path:line`): các mục cùng mục tiêu người dùng gom thành một issue cha + 2–5 sub vừa **một PR**, mục lẻ thành ticket riêng. Mục mức thấp chỉ vào Sổ phát hiện. Kéo issue cha sang Ready là làm cả nhóm; muốn hoàn thiện trước khi kéo: `/agentflow:task #n`.
-- **Issue chiến dịch** với bảng **Tính năng** (trạng thái, mức **Prototype** · **Beta** · **Production**, ticket), **Bản đồ phủ** vùng × role (`✓` đạt · `✗ #n` lỗi · `⛔` bị chặn đúng quyền · `·` chưa test · `—` không áp dụng) và **Sổ phát hiện**.
+- **Ticket** có bằng chứng (ảnh, video, log, flow tái hiện, `path:line`): các mục cùng mục tiêu người dùng gom thành một issue cha + 2–5 sub vừa **một PR**, mục lẻ thành ticket riêng. Mục mức thấp chỉ vào Sổ phát hiện. Kéo issue cha sang Ready là làm cả nhóm; muốn hoàn thiện trước khi kéo: `/agentflow:task #n`.
+- **Issue chiến dịch** với bảng **Tính năng** (trạng thái, mức **Prototype** · **Beta** · **Production**, ticket), bảng **Checklist chuyên gia** (mỗi tính năng: số tiêu chí đạt trên số áp dụng, mã tiêu chí hỏng `✗` và chưa kiểm được `⋯`; so được giữa các lần chạy), **Bản đồ phủ** vùng × role (`✓` đạt · `✗ #n` lỗi · `⛔` bị chặn đúng quyền · `·` chưa test · `—` không áp dụng) và **Sổ phát hiện**. Mỗi lần audit một tính năng thêm một comment liệt kê từng tiêu chí với kết quả, bằng chứng và ticket của tiêu chí hỏng.
 
 Lệnh không chạy SA/DEV: ticket vào Ready do [loop](#loop-agentflow-autorun) nhận.
 
@@ -247,13 +253,13 @@ Lệnh không chạy SA/DEV: ticket vào Ready do [loop](#loop-agentflow-autorun
 
 - `wip` (mặc định 3): số ticket cấp trên của chiến dịch chạy pipeline cùng lúc, cũng là số PR bạn phải QC/merge.
 - `auto_ready` (mặc định tắt): bật thì ticket khớp luật tự sang Ready. Luật mặc định: Bug mức cao/vừa, effort S/M, AC qua lint, có label nền tảng, không chạm auth, quyền, thanh toán, migration, xoá dữ liệu, admin; issue cha đi khi mọi sub đều khớp.
-- `features` gom thêm đoạn route/nhóm API vào một tính năng; `max_areas`, `lenses`, `max_findings` chỉnh phạm vi mỗi tính năng.
+- `features` gom thêm đoạn route/nhóm API vào một tính năng; `max_areas`, `experts` (mặc định cả ba), `max_findings` chỉnh phạm vi mỗi tính năng.
 
-**Chuẩn bị**: tài khoản test cho từng role trong `staging.notes` (thiếu role nào lệnh chỉ đúng key cần thêm), thiết bị/simulator nếu muốn test mobile. Thiếu `staging.url`, `maestro` hay thiết bị thì phần đó chỉ soát tĩnh.
+**Chuẩn bị**: tài khoản test cho từng role trong `staging.notes` (thiếu role nào lệnh chỉ đúng key cần thêm), simulator/emulator đang boot nếu muốn lái mobile, Chrome có extension Claude nếu muốn lái web. Thiếu `staging.url` thì chỉ soát tĩnh; thiếu `maestro` hay thiết bị thì không lái mobile; thiếu `ffmpeg` thì video không có tấm khung hình. Tiêu chí không kiểm được ghi `⋯` kèm lý do, không tính là đạt.
 
-**An toàn**: chỉ đọc repo; trên staging không thanh toán/gửi thật, dữ liệu tự tạo có tiền tố `af-audit-` và được dọn.
+**An toàn**: chỉ đọc repo; trên staging không thanh toán/gửi thật, dữ liệu tự tạo có tiền tố `af-audit-` và được dọn; log gọi thử API chỉ ghi method, path, status, thời gian (luật của prompt; guard chặn lệnh in secret). Chuyên gia giữ máy bằng `agentflow-e2e drive` trước khi lái: lượt chạy flow của ticket khác không bị chen, và MCP Maestro chỉ mở năm công cụ chạy trên máy này (không có công cụ đẩy app lên Maestro Cloud).
 
-**Chi phí**: mỗi tính năng tối đa năm agent Opus, qa lâu nhất. Lệnh trống có thể kéo dài nhiều giờ, không có trần ngân sách; máy phải thức. Muốn dừng thì ngắt session. Chạy song song với loop hay `/agentflow:do` được.
+**Chi phí**: mỗi tính năng tối đa bốn agent Opus ở effort cao nhất (ba chuyên gia + biên tập), frontend lâu nhất. Lệnh trống có thể kéo dài nhiều giờ, không có trần ngân sách; máy phải thức. Muốn dừng thì ngắt session. Chạy song song với loop hay `/agentflow:do` được.
 
 Bên trong: [`ARCHITECTURE.md` §9](ARCHITECTURE.md#9-agentflowaudit-improve-bên-trong).
 
@@ -312,7 +318,7 @@ App id và tài khoản test của staging **không** nằm trong `env`: chúng 
 `/agentflow:init` đề nghị thêm allow rule để loop và subagent không dừng hỏi quyền — `--user` ghi vào `~/.claude/settings.json` cho mọi repo, bỏ `--user` thì chỉ `.claude/settings.local.json` của repo này:
 
 ```bash
-agentflow-settings allow --user Bash Read Edit Write WebFetch WebSearch Skill mcp__plugin_agentflow_github mcp__plugin_agentflow_figma mcp__claude-in-chrome
+agentflow-settings allow --user Bash Read Edit Write WebFetch WebSearch Skill mcp__plugin_agentflow_github mcp__plugin_agentflow_figma mcp__plugin_agentflow_maestro mcp__claude-in-chrome
 ```
 
 `permissions.defaultMode: "bypassPermissions"` trong settings của project **không có tác dụng**: Claude Code (đo trên 2.1.317) bỏ qua nó và chạy ở `default`, nên mọi tool chưa có trong allow list đều dừng hỏi. Muốn bypass hẳn thì mở bằng `claude --permission-mode bypassPermissions`. `/agentflow:doctor` báo ⚠ khi allow list thiếu rule.
@@ -323,7 +329,7 @@ agentflow-settings allow --user Bash Read Edit Write WebFetch WebSearch Skill mc
 agentflow-settings allow --user 'Bash(gh workflow run *)' 'Bash(gh release create *)'
 ```
 
-Lớp chặn riêng của plugin là **hook guard**: luôn chạy, kể cả bypass, chặn merge/approve PR, force-push, xoá nhánh remote, xoá repo/package, push nhánh protected, đọc/in secret… Guard là best-effort, không phải ranh giới bảo mật tuyệt đối: bật branch protection cho base nếu gói GitHub của bạn có. Chi tiết: [`ARCHITECTURE.md` §12](ARCHITECTURE.md#12-lớp-an-toàn).
+Lớp chặn riêng của plugin là **hook guard**: luôn chạy, kể cả bypass, chặn approve PR, force-push, xoá nhánh remote, xoá repo/package, push nhánh protected, đọc/in secret… Merge PR và rerun/cancel run chỉ session chính làm được, khi bạn yêu cầu; subagent bị chặn, flow và loop vẫn dừng ở Ready to Merge chờ bạn. Guard là best-effort, không phải ranh giới bảo mật tuyệt đối: bật branch protection cho base nếu gói GitHub của bạn có. Chi tiết: [`ARCHITECTURE.md` §12](ARCHITECTURE.md#12-lớp-an-toàn).
 
 ## Tự học
 

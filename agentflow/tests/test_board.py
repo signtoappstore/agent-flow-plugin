@@ -435,7 +435,9 @@ class Doctor(BoardCase):
         with mock.patch.object(board, "_maestro", return_value=("/Users/x/.maestro/bin/maestro", False)):
             self.assertIn("không nằm trong PATH", self.doctor()[1])
         self.write_config(CONFIG)
-        self.assertNotIn("maestro", self.doctor()[1])
+        out = self.doctor()[1]
+        for line in ("maestro chưa cài", "maestro có ở", "✓ maestro:"):  # the CLI check; the MCP allow rule names the server
+            self.assertNotIn(line, out)
 
     def test_install_that_ignores_the_device_is_flagged(self):
         os.makedirs(os.path.join(self.repo, "mobile"))
@@ -509,7 +511,7 @@ class Doctor(BoardCase):
         with open(os.path.join(self.repo, ".claude", "settings.json"), "w") as fh:
             json.dump({"permissions": {"allow": ["Bash", "Read", "Edit", "mcp__plugin_agentflow_github__*"]}}, fh)
         with open(os.path.join(self.repo, ".claude", "settings.local.json"), "w") as fh:
-            json.dump({"permissions": {"allow": ["Write", "WebFetch", "WebSearch", "Skill", "mcp__plugin_agentflow_figma", "mcp__claude-in-chrome"], "defaultMode": "bypassPermissions"}}, fh)
+            json.dump({"permissions": {"allow": ["Write", "WebFetch", "WebSearch", "Skill", "mcp__plugin_agentflow_figma", "mcp__plugin_agentflow_maestro__*", "mcp__claude-in-chrome"], "defaultMode": "bypassPermissions"}}, fh)
         code, out = self.doctor()
         self.assertEqual(code, 0, out)
         self.assertIn("✓ permissions.allow đủ cho agent", out)

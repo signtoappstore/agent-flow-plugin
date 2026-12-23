@@ -1,6 +1,6 @@
 # Nguyên lý UX — người dùng hiểu ngay, dùng dễ
 
-Một nguồn cho PO (`/agentflow:task`), SA, DEV, lăng kính ux của Audit khi ticket có màn. AC, `CLAUDE.md` và design đã chốt thắng file này. **Phần để ngỏ** = cách hiện hành vi AC đã nói (bố cục, component, phản hồi, tiếp cận); hành vi mới người dùng thấy (bước, hoàn tác, xác nhận, chữ, state AC không có) = ngoài AC. Dẫn mã `U<n>` khi đề xuất, chọn hay báo lỗi.
+Một nguồn cho PO (`/agentflow:task`), SA, DEV, chuyên gia design của Audit khi ticket có màn. AC, `CLAUDE.md` và design đã chốt thắng file này. **Phần để ngỏ** = cách hiện hành vi AC đã nói (bố cục, component, phản hồi, tiếp cận); hành vi mới người dùng thấy (bước, hoàn tác, xác nhận, chữ, state AC không có) = ngoài AC. Dẫn mã `U<n>` khi đề xuất, chọn hay báo lỗi.
 
 ## Nguyên lý
 

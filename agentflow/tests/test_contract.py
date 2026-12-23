@@ -25,22 +25,26 @@ BUDGETS = {
     "references/browser.md": 2750,  # tool names to load, how to prove the browser is on this machine, when to use it, its rules
     "skills/init/SKILL.md": 11100, "skills/learn/SKILL.md": 5100, "skills/do/SKILL.md": 1150, "skills/doctor/SKILL.md": 2120,
     "skills/status/SKILL.md": 3000, "skills/task/SKILL.md": 11700, "skills/init/references/board-setup.md": 5550,
-    "agents/audit.md": 6100, "references/audit-qa.md": 6750, "references/audit-arch.md": 4800, "references/audit-product.md": 3850,
-    "references/audit-ux.md": 5400, "references/audit-ticket.md": 5300, "skills/audit-improve/SKILL.md": 6500,
+    "agents/audit.md": 8650,  # what every expert owes: how a finding was verified, options + a recommendation, the checklist, driving the app
+    "references/audit-frontend.md": 10850,  # the area × role matrix on staging, driving and measuring, the evidence set, FE1–FE14
+    "references/audit-design.md": 11500,  # product, visual, graphic and motion review, PD1–PD14, the readiness rubric
+    "references/audit-backend.md": 9050,  # root cause of what the frontend saw, radar, probing the staging API, BE1–BE14
+    "references/audit-ticket.md": 5300,
+    "skills/audit-improve/SKILL.md": 8400,  # two waves of experts, the step where the orchestrator picks an option, the report
 }
 # What a spawn reads before it looks at the ticket: its prompt, the protocol and the references it always reads.
-# The auditor reads one lens a spawn: qa (its reference + automation.md) is the costliest.
+# The auditor reads one lens a spawn: frontend (its reference + automation.md) is the costliest.
 SPAWN_READS = {
     "sa design": ["agents/sa.md", "references/protocol.md", "references/engineering.md", "references/sa-design.md"],
     "sa assist": ["agents/sa.md", "references/protocol.md", "references/engineering.md", "references/sa-assist.md"],
     "sa check": ["agents/sa.md", "references/protocol.md", "references/sa-check.md"],
     "dev code": ["agents/dev.md", "references/protocol.md", "references/automation.md", "references/dev-code.md", "references/engineering.md"],
     "dev verify": ["agents/dev.md", "references/protocol.md", "references/automation.md", "references/dev-verify.md"],
-    "audit": ["agents/audit.md", "references/audit-qa.md", "references/automation.md"],
+    "audit": ["agents/audit.md", "references/audit-frontend.md", "references/automation.md"],
 }
 # A spawn reads the part of its prompt for its MODE; what only one mode uses lives in that mode's file, not in the protocol.
 # An SA design in ask mode also reads sa-ask.md, an SA/DEV of an autopilot ticket autopilot.md (not counted here).
-PER_SPAWN_LIMIT = {"sa design": 25650, "sa assist": 21500, "sa check": 17600, "dev code": 42050, "dev verify": 33250, "audit": 20950}
+PER_SPAWN_LIMIT = {"sa design": 25650, "sa assist": 21500, "sa check": 17600, "dev code": 42050, "dev verify": 33250, "audit": 27650}
 PROTOCOL_READERS = ("sa", "dev")
 # The files an agent's prompt is split into: the agent file is its system prompt, the others it reads for its MODE.
 AGENT_FILES = {"sa": ["agents/sa.md", "references/sa-design.md", "references/sa-assist.md", "references/sa-check.md"],
@@ -85,7 +89,7 @@ def headings(rel):
 TEMPLATE = afconfig.parse_yaml(read("agentflow.yaml"))
 AGENTS = ["sa", "dev", "audit"]
 SKILLS = ["audit-improve", "do", "doctor", "init", "learn", "status", "task"]
-LENSES = ["qa", "ux", "arch", "product"]
+LENSES = ["frontend", "design", "backend"]
 
 
 class Budget(unittest.TestCase):
@@ -113,7 +117,7 @@ class Budget(unittest.TestCase):
     def test_the_auditor_never_needs_the_protocol(self):
         """A pointer to a protocol section makes the agent read the whole 15.8k file for one rule."""
         lens_files = sorted({r for refs in [re.findall(r"references/([\w-]+\.md)", read("agents/audit.md"))] for r in refs})
-        self.assertIn("audit-qa.md", lens_files)
+        self.assertIn("audit-frontend.md", lens_files)
         for rel in ["agents/audit.md"] + ["references/%s" % r for r in lens_files]:
             with self.subTest(rel):
                 self.assertNotRegex(read(rel), r"protocol §|references/protocol\.md")
@@ -151,6 +155,13 @@ class Frontmatter(unittest.TestCase):
         for part in ("onThisComputer", "select_browser", "agentflow-e2e here", "máy khác"):
             self.assertIn(part, text)
         self.assertIn("mcp__claude-in-chrome", afconfig.AGENT_ALLOW)
+
+    def test_every_mcp_server_of_the_plugin_is_allowed_for_agents(self):
+        """A server missing from the allow list stops a background agent at a permission prompt."""
+        for server in json.loads(read(".mcp.json"))["mcpServers"]:
+            with self.subTest(server):
+                self.assertIn("mcp__plugin_agentflow_%s" % server, afconfig.AGENT_ALLOW)
+                self.assertIn("mcp__plugin_agentflow_%s" % server, read("README.md"))
 
     def test_mcp_prefix_matches_the_manifest(self):
         servers = json.loads(read(".mcp.json"))["mcpServers"]
@@ -403,7 +414,7 @@ class References(unittest.TestCase):
                 self.assertIn("${CLAUDE_PLUGIN_ROOT}/references/audit-%s.md" % lens, agent)
                 self.assertIn("`%s`" % lens, command)
         findings = read("bin/agentflow-audit")
-        self.assertIn("(%s)" % "|".join(LENSES), findings)  # lens of a finding's fp and of the file's first line
+        self.assertIn("LENS_ORDER = (%s)" % ", ".join('"%s"' % lens for lens in LENSES), findings)  # of a finding's fp and the file's first line
 
     def test_tool_subcommands_exist(self):
         settings, journal = read("bin/agentflow-settings"), read("bin/agentflow-journal")
@@ -557,34 +568,48 @@ class StateMachine(unittest.TestCase):
         ("bin/agentflow-improve", r"def standalone\(findings\)", "biên tập lỗi: mỗi mục cao/vừa vẫn thành ticket"),
         ("skills/audit-improve/SKILL.md", r"Sổ phát hiện", "lần sau nhớ mục đã có, báo tái phát (GitHub là nơi duy nhất giữ trạng thái)"),
         ("skills/audit-improve/SKILL.md", r"\*\*không nuốt lỗi\*\*", "ghi lỗi giữa chừng thì dừng và báo"),
-        ("skills/audit-improve/SKILL.md", r"run_in_background=true", "các lăng kính chạy song song"),
+        ("skills/audit-improve/SKILL.md", r"run_in_background=true", "các chuyên gia chạy song song"),
         ("agents/audit.md", r"\*\*Bằng chứng trước kết luận\*\*", "không phát hiện nào không có bằng chứng"),
         ("agents/audit.md", r"`agentflow-audit findings <OUT>`: exit 0", "file phát hiện đúng dạng trước khi trả về"),
         ("agents/audit.md", r"không thao tác không hoàn tác được trên staging", "audit không làm hỏng dữ liệu staging"),
-        ("references/audit-qa.md", r"`--issue 0` = audit", "lượt chạy của audit tách khỏi ticket"),
-        ("references/audit-qa.md", r"≤ 25 lần chạy flow, ≤ 40 ảnh", "chạy và soi ảnh có trần token"),
+        ("references/audit-frontend.md", r"`--issue 0` = audit", "lượt chạy của audit tách khỏi ticket"),
+        ("references/audit-frontend.md", r"≤ 25 lần chạy flow, ≤ 40 ảnh, ≤ 6 video", "chạy, soi ảnh và quay video có trần token"),
         # Whole product, every role, a panel that tests together, a coverage map that grows each run
         ("skills/audit-improve/SKILL.md", r"agentflow-audit map", "kiểm kê toàn sản phẩm trước khi test"),
         ("skills/audit-improve/SKILL.md", r"agentflow-improve next .*--out \"\$OUT_DIR\"", "plan.json: xác minh lỗi đã đóng, ưu tiên vùng đổi/chưa test"),
-        ("skills/audit-improve/SKILL.md", r"\*\*Hội chẩn\*\*: khi qa xong", "UI/UX, Product, Engineering đọc bằng chứng của qa"),
+        ("skills/audit-improve/SKILL.md", r"\*\*Hội chẩn\*\*: khi frontend xong", "design và backend đọc bằng chứng của frontend"),
         ("skills/audit-improve/SKILL.md", r"agentflow-improve file <owner/repo> --dir <D>", "ticket + Bản đồ phủ + Sổ phát hiện ghi bằng code, mỗi tính năng xong là ghi"),
         # One state for the audit; KNOWN is a file the orchestrator does not retype; SA/DEV stay autorun's when it runs
         ("skills/audit-improve/SKILL.md", r"KNOWN: <D>/known.md", "KNOWN là file, không chép lại vào prompt của 5 agent"),
         ("skills/audit-improve/SKILL.md", r"Bạn không chạy SA/DEV \(việc của loop `agentflow-autorun`\)", "một cơ chế chạy ticket"),
-        ("agents/audit.md", r"\*\*Hội chẩn\*\*.*- extends: qa:F<k>", "chuyên gia thêm góc nhìn vào mục của qa"),
-        ("references/audit-qa.md", r"\*\*Bị chặn\*\*", "role không được phép phải bị chặn ở cả UI lẫn API"),
-        ("references/audit-qa.md", r"\*\*verify #n\*\*", "lỗi đã đóng được chạy lại"),
-        ("references/audit-ux.md", r"chỉ dùng token và component đang có", "ý đẹp hơn bám hệ thiết kế"),
-        ("references/audit-ux.md", r"Mục chỉ dựa trên mốc lĩnh vực ⇒ Improvement, không bao giờ Bug", "gu của app khác không thành Bug"),
-        ("references/audit-ux.md", r"chỉ vùng có ô `✓`/`✗`/`⛔` trong `COVER`", "chỉ chấm mức vùng có ảnh của lượt này"),
-        ("references/audit-ux.md", r"không gửi tên sản phẩm, code, dữ liệu nội bộ", "tìm app làm mốc không lộ dữ liệu của repo"),
-        ("references/audit-ux.md", r"`agentflow-audit findings` từ chối mức lệch", "mức sẵn sàng theo rubric, kiểm bằng code"),
+        ("agents/audit.md", r"\*\*Hội chẩn\*\*.*- extends: <lens>:F<k>", "chuyên gia thêm góc nhìn vào mục của chuyên gia khác"),
+        ("references/audit-frontend.md", r"\*\*Bị chặn\*\*", "role không được phép phải bị chặn ở cả UI lẫn API"),
+        ("references/audit-frontend.md", r"\*\*verify #n\*\*", "lỗi đã đóng được chạy lại"),
+        ("references/audit-design.md", r"chỉ dùng token và component đang có", "ý đẹp hơn bám hệ thiết kế"),
+        ("references/audit-design.md", r"Mục chỉ dựa trên mốc lĩnh vực ⇒ Improvement, không bao giờ Bug", "gu của app khác không thành Bug"),
+        ("references/audit-design.md", r"chỉ vùng có ô `✓`/`✗`/`⛔` trong `COVER`", "chỉ chấm mức vùng có ảnh của lượt này"),
+        ("references/audit-design.md", r"không gửi tên sản phẩm, code, dữ liệu nội bộ, tên khách hàng", "tìm app làm mốc không lộ dữ liệu của repo"),
+        ("references/audit-design.md", r"`agentflow-audit findings` từ chối mức lệch", "mức sẵn sàng theo rubric, kiểm bằng code"),
         ("skills/audit-improve/SKILL.md", r"agentflow-audit ready --map", "đếm dấu vết prototype, design system, asset trước khi ux xem ảnh"),
-        ("references/audit-arch.md", r"\*\*Nguyên nhân gốc\*\*", "Engineering lần lỗi của qa tới code"),
-        ("references/audit-qa.md", r"có thể do ticket đang làm", "lỗi của ticket chưa merge không thành bug của sản phẩm"),
-        ("references/audit-arch.md", r"Số đo chỉ nói \*\*chỗ cần đọc\*\*", "radar không thay cho đọc code"),
-        ("references/audit-product.md", r"không gửi tên khách hàng, code, dữ liệu nội bộ", "WebSearch không lộ dữ liệu của repo"),
-        ("references/audit-product.md", r"`Chưa rõ: <câu hỏi> \(đề xuất", "PO chốt con số agent đề xuất"),
+        ("references/audit-backend.md", r"\*\*Nguyên nhân gốc\*\*", "backend lần lỗi của frontend tới code"),
+        ("references/audit-frontend.md", r"có thể do ticket đang làm", "lỗi của ticket chưa merge không thành bug của sản phẩm"),
+        ("references/audit-backend.md", r"Số đo chỉ nói \*\*chỗ cần đọc\*\*", "radar không thay cho đọc code"),
+        ("references/audit-design.md", r"`Chưa rõ: <câu hỏi> \(đề xuất", "PO chốt con số agent đề xuất"),
+        # Experts: what they say can be checked, comes with options and a recommendation, against a fixed checklist
+        ("agents/audit.md", r"Mục `cao` không bao giờ là `suy luận`", "mục nặng phải tái hiện được hoặc chỉ ra dòng code"),
+        ("agents/audit.md", r"mỗi mục ≥ 2 phương án khác nhau thật", "agent chính có cái để chọn"),
+        ("agents/audit.md", r"`### Khuyến nghị` mở đầu bằng chữ phương án", "chuyên gia nói mình chọn gì, code đọc được"),
+        ("agents/audit.md", r"Chưa chạy, chưa đọc ⇒ `·`, không `✓` theo cảm giác", "checklist không chấm đạt khi chưa kiểm"),
+        ("agents/audit.md", r"còn giữ máy thì không `agentflow-e2e run`", "lái tay và lượt chạy flow không tranh một máy"),
+        ("references/audit-design.md", r"Chỉ đặc tả bằng chữ: không code, không tạo asset", "motion ra đặc tả cho DEV, không ra file"),
+        ("references/audit-design.md", r"đối tượng · trigger · từ → tới \(thuộc tính\) · thời lượng · easing", "đặc tả motion đủ để DEV làm"),
+        ("references/audit-backend.md", r"không token, không dữ liệu người dùng", "log gọi thử API không lộ secret"),
+        ("references/audit-backend.md", r"Không gọi endpoint thanh toán, gửi thông báo thật", "gọi thử API không làm hỏng staging"),
+        ("skills/audit-improve/SKILL.md", r"--digest <D>/digest\.md", "agent chính đọc bản tóm tắt, không đọc từng file phát hiện"),
+        ("skills/audit-improve/SKILL.md", r"Digest không cho lý do chọn khác ⇒ giữ khuyến nghị của chuyên gia", "agent chính không đổi hướng tuỳ hứng"),
+        ("skills/audit-improve/SKILL.md", r"Chỉ chốt giữa các phương án chuyên gia nêu", "agent chính chọn, không tự nghĩ thêm giải pháp"),
+        ("references/audit-ticket.md", r"AC theo hướng đã chốt", "ticket khớp hướng agent chính chọn"),
+        ("bin/agentflow-audit", r'GRADER = "design"', "một chuyên gia chấm mức sẵn sàng"),
         # A parent and its sub-issues run as one ticket; staging releases what the diff ships, the QC build on In QC
         ("references/do-live.md", r"agentflow-board group \. --issue <n> --subs` → `in_group` ⇒ dừng", "sub của nhóm không bị nhận riêng"),
         ("agents/dev.md", r"agentflow-board dispatch <REPO>`.*tự bỏ qua.*`agentflow-board workflows <REPO>`.*`--on <ô>`", "DEV đọc ô của workflow rồi tự quyết theo task"),
@@ -651,7 +676,7 @@ class StateMachine(unittest.TestCase):
         ("references/sa-design.md", r"Có màn ⇒ mục \*\*UX\*\* theo `\$\{CLAUDE_PLUGIN_ROOT\}/references/ux\.md` §SA", "SA thiết kế UX khi ticket có màn"),
         ("references/dev-code.md", r"Có UI ⇒ đọc `\$\{CLAUDE_PLUGIN_ROOT\}/references/ux\.md` §DEV", "DEV dựng và tự soát UI theo nguyên lý"),
         ("skills/task/SKILL.md", r"luồng theo `\$\{CLAUDE_PLUGIN_ROOT\}/references/ux\.md` §PO", "PO soát luồng có màn theo nguyên lý"),
-        ("references/audit-ux.md", r"references/ux\.md`, soát mọi màn theo U1–U9", "lăng kính ux chấm bằng đúng nguyên lý lúc làm"),
+        ("references/audit-design.md", r"references/ux\.md`, soát mọi màn theo U1–U9", "chuyên gia design chấm bằng đúng nguyên lý lúc làm"),
         ("references/ux.md", r"\*\*Phần để ngỏ\*\* = cách hiện hành vi AC đã nói", "nguyên lý không đẻ hành vi ngoài AC"),
         ("references/ux.md", r"để PO chọn thành AC; chưa chọn thì không vào ticket", "nguyên lý chỉ thành AC khi PO chọn"),
         ("references/ux.md", r"ý ngoài AC ⇒ dòng \"Đề xuất UX \(ngoài phạm vi\)\".*không thiết kế", "SA không thiết kế ngoài AC vì nguyên lý"),

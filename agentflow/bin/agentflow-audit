@@ -26,10 +26,16 @@ rank and file as tickets. Which areas a run tests, and the coverage map across r
         emoji as icons), assets (heavy, raster icons, @2x/@3x and Android densities, unused, missing), app identity (app
         icon, splash, favicon, manifest, share image), brand fonts, copy (l10n, hardcoded text, Vietnamese mixed with
         English), screens without loading/empty/error states, tracking and crash reporting; --map adds the signals of each area
-  findings FILE ... [--body ID] [--out FILE]
-        check + merge the auditors' findings files into one ranked index (one JSON line; exit 1 with errors to fix);
-        a finding with `- extends: <lens>:F<k>` adds an expert's view to that finding (panel); --body ID prints that
-        finding's ticket body; --out FILE writes the index there and prints only its counts
+  findings FILE ... [--body ID] [--out FILE] [--digest FILE]
+        check + merge the experts' findings files (frontend, design, backend) into one ranked index (one JSON line; exit 1
+        with errors to fix). A finding names the criterion of its expert's checklist it breaks (`- check:`), how it was
+        verified (`- verify:` tái hiện | code | suy luận; a cao one is never a guess) and evidence that exists: a
+        `path:line` of the audit worktree, a picture, video or log of the feature's evidence/ folder. Its body lists the
+        ways to solve it (`### Phương án`) and the one the expert recommends (`### Khuyến nghị`). `- extends: <lens>:F<k>`
+        adds an expert's view to that finding (panel; `- prefer:` another option of it). `## Checklist` gives every
+        criterion of the expert its result. decisions.md beside findings/ holds the orchestrator's choices. --body ID
+        prints that finding's ticket body; --out FILE writes the index there and prints only its counts; --digest FILE
+        writes what the orchestrator reads to decide
   tickets DIR [--body T<k>[.<j>]]
         check the editor's DIR/tickets.md against the findings of DIR/findings/*.md: tickets grouped by user goal, a
         parent with 2–5 sub-issues small enough for one PR, or a standalone ticket; every cao/vừa finding in exactly one
@@ -1863,34 +1869,151 @@ def load_json(path):
 
 FINDING = re.compile(r"^## (F\d+)\.\s+(.+?)\s*$", re.M)
 META = re.compile(r"^- (\w+):\s*(.*?)\s*$")
-LENS_ORDER = ("qa", "ux", "product", "arch")  # the order the panel speaks in a merged ticket
-LENS = re.compile(r"^# audit (qa|ux|arch|product)\b", re.M)
+LENS_ORDER = ("frontend", "design", "backend")  # the experts, in the order the panel speaks in a merged ticket
+LENS_RX = "|".join(LENS_ORDER)
+LENS = re.compile(r"^# audit (%s)\b" % LENS_RX, re.M)
 TYPES = ("Bug", "Improvement", "Feature", "Task")
 SEV = {"cao": 0, "high": 0, "vừa": 1, "medium": 1, "thấp": 2, "low": 2}
 SEV_NAME = {0: "cao", 1: "vừa", 2: "thấp"}
 EFFORT = {"S": 0, "M": 1, "L": 2}
-FP = re.compile(r"^(qa|ux|arch|product)(/[a-z0-9][a-z0-9._-]*){2,}$")
-TARGET = re.compile(r"^(qa|ux|arch|product):F\d+$")
-REQUIRED = ("fp", "type", "sev", "effort", "evidence")
+FP = re.compile(r"^(%s)(/[a-z0-9][a-z0-9._-]*){2,}$" % LENS_RX)
+TARGET = re.compile(r"^(%s):F\d+$" % LENS_RX)
+REQUIRED = ("fp", "check", "type", "sev", "effort", "verify", "evidence")
 READY = ("prototype", "beta")  # `- ready:` a finding that keeps its area from production, at that level
 READY_HEAD = "Mức sẵn sàng"
-CITE = re.compile(r"\b(?:qa|ux|arch|product):F\d+\b")
+GRADER = "design"  # the expert that grades each tested area Prototype · Beta · Production
+CITE = re.compile(r"\b(?:%s):F\d+\b" % LENS_RX)
 BODY_MAX = 8000
 EXTEND_MAX = 2500  # an expert's view added to another finding: a section, not a second ticket
+# How the expert knows: it made it happen on staging, it read the code, or it reasons from signs.
+VERIFY = {"tái hiện": "tái hiện", "reproduced": "tái hiện", "code": "code", "suy luận": "suy luận", "inferred": "suy luận"}
+OPTIONS_HEAD, PICK_HEAD, DECIDED_HEAD = "Phương án", "Khuyến nghị", "Hướng đã chốt"
+OPTION = re.compile(r"^[-*] \**([A-D])\**\s*[:.)—–-]\s*(\S.*?)\s*$", re.M)
+PICK = re.compile(r"^\W*([A-D])\b\W*(.*)", re.S)
+OPTION_EFFORT = re.compile(r"\beffort\W*([SML])\b")
+CHECK_HEAD = "Checklist"
+CHECK_PREFIX = {"frontend": "FE", "design": "PD", "backend": "BE"}
+CHECK_ROW = re.compile(r"^\| *((?:FE|PD|BE)\d+) *\| *(.+?) *\|", re.M)
+MARKS = ("✓", "✗", "·", "—")  # met · broken (cites its findings) · could not be checked · does not apply
+PATH_LINE = re.compile(r"(?<![\w/.@-])((?:[\w@.+\-\[\]()]+/)+[\w@.+\-\[\]()]+\.\w{1,8}):(\d+)\b")
+PROOF_FILE = re.compile(r"(?<![\w.-])((?:[\w@.+-]+/)*[\w@.+-]+\.(?:png|jpe?g|gif|webp|mp4|mov|webm|log|har))\b", re.I)
+URL = re.compile(r"https?://\S+")
+DECISIONS = "decisions.md"  # the orchestrator's choices, beside the findings/ folder of a feature
+DECISION = re.compile(r"^- ((?:%s):F\d+)\s*:\s*\**([A-D])\**\s*(?:[—–:-]+\s*(.*?))?\s*$" % LENS_RX, re.M)
+CLIP = 300  # characters of an option, a reason or an evidence line in the digest the orchestrator reads
+
+
+def checklist(lens):
+    """The expert's criteria, code → name, read from its prompt (references/audit-<lens>.md): one place holds them."""
+    path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "references", "audit-%s.md" % lens)
+    try:
+        with open(path, encoding="utf-8") as fh:
+            text = fh.read()
+    except OSError:
+        return collections.OrderedDict()
+    prefix = CHECK_PREFIX.get(lens, "?")
+    return collections.OrderedDict((code, name.replace("**", "").strip()) for code, name in CHECK_ROW.findall(text)
+                                   if code.startswith(prefix))
+
+
+def subsection(body, head):
+    """Text under `### <head>` of a finding's body, up to its next `###`; None without that heading."""
+    m = re.search(r"^###\s+%s\b.*$" % re.escape(head), body, re.M)
+    if not m:
+        return None
+    rest = body[m.end():]
+    nxt = re.search(r"^###\s", rest, re.M)
+    return (rest[:nxt.start()] if nxt else rest).strip()
+
+
+def proof_roots(path):
+    """Where the evidence of a findings file must exist: (code root, evidence folder, kind of the run). A file in
+    <feature>/findings/ has its evidence in <feature>/evidence and its run in action.json; code is the audit worktree
+    (origin/<base>) when the repo has one, else the checkout here."""
+    here = os.path.dirname(os.path.abspath(path))
+    feature = os.path.dirname(here)
+    evidence, kind = None, None
+    if os.path.basename(here) == "findings":
+        if os.path.isdir(os.path.join(feature, "evidence")):
+            evidence = os.path.join(feature, "evidence")
+        try:
+            with open(os.path.join(feature, "action.json"), encoding="utf-8") as fh:
+                kind = json.load(fh).get("kind")
+        except (OSError, ValueError):
+            kind = None
+    main = afconfig.main_root()
+    tree = os.path.join(main, ".claude", "worktrees", "af-audit") if main else None
+    return (tree if tree and os.path.isdir(tree) else afconfig.repo_root()), evidence, kind
+
+
+def line_count(path):
+    try:
+        with open(path, "rb") as fh:
+            return fh.read(MAX_BYTES * 4).count(b"\n") + 1
+    except OSError:
+        return 0
+
+
+def check_proof(evidence, verify, root, folder):
+    """A `path:line` must be a line of that file in the code root, a picture, video or log a file of the evidence
+    folder; `tái hiện` needs one such file, `code` one such line. → problems."""
+    text = URL.sub(" ", evidence)
+    problems, lines, files = [], 0, 0
+    for rel, line in PATH_LINE.findall(text):
+        if not root:
+            lines += 1
+        elif not os.path.isfile(os.path.join(root, rel)):
+            problems.append("không thấy `%s` (path tính từ root repo)" % rel)
+        elif not 1 <= int(line) <= line_count(os.path.join(root, rel)):
+            problems.append("`%s:%s` vượt số dòng của file" % (rel, line))
+        else:
+            lines += 1
+    names = None
+    if folder:
+        names = {name for _, _, found in os.walk(folder) for name in found}
+    for ref in PROOF_FILE.findall(text):
+        if names is None or os.path.basename(ref) in names:
+            files += 1
+        else:
+            problems.append("không thấy `%s` trong EVIDENCE" % os.path.basename(ref))
+    if verify == "code" and not lines:
+        problems.append("verify code cần `path:line` có thật ở evidence")
+    if verify == "tái hiện" and not files:
+        problems.append("verify tái hiện cần file trong EVIDENCE (ảnh, video, log) ở evidence")
+    return problems
+
+
+def options_of(body, kind, effort):
+    """The ways to solve a finding and the one its expert recommends: (options, letter, why, problems)."""
+    block = subsection(body, OPTIONS_HEAD)
+    options = collections.OrderedDict(OPTION.findall(block or ""))
+    least = 1 if kind == "Bug" and effort == "S" else 2
+    problems = []
+    if len(options) < least:
+        problems.append("body cần `### %s` với ≥ %d dòng `- A: <giải pháp> — lợi · giá · rủi ro · effort` (Bug effort S được 1)"
+                        % (OPTIONS_HEAD, least))
+    pick = PICK.match(subsection(body, PICK_HEAD) or "")
+    if not pick or pick.group(1) not in options:
+        problems.append("`### %s` phải mở đầu bằng chữ của một phương án (vd `A — vì sao`)" % PICK_HEAD)
+        return options, None, "", problems
+    return options, pick.group(1), " ".join(pick.group(2).split()), problems
 
 
 def parse_findings(path, platforms):
+    """One expert's file → (findings and views, errors, grades, (lens, checklist rows) or None)."""
     try:
         with open(path, encoding="utf-8") as fh:
             text = fh.read()
     except OSError as err:
-        return [], [{"file": path, "error": str(err)}]
+        return [], [{"file": path, "error": str(err)}], [], None
     head = LENS.search(text)
     lens = head.group(1) if head else None
     heads = list(FINDING.finditer(text))
     out, errors, seen = [], [], set()
+    root, folder, kind = proof_roots(path)
+    codes = checklist(lens) if lens else {}
     if not head:
-        errors.append({"file": path, "error": "thiếu dòng đầu `# audit <qa|ux|arch|product> · …`"})
+        errors.append({"file": path, "error": "thiếu dòng đầu `# audit <%s> · …`" % LENS_RX})
     for i, m in enumerate(heads):
         block = text[m.end():heads[i + 1].start() if i + 1 < len(heads) else len(text)].strip("\n").split("\n")
         meta, j = {}, 0
@@ -1906,7 +2029,7 @@ def parse_findings(path, platforms):
         if extends and not TARGET.match(extends):
             problems.append("extends `%s` phải là <lens>:F<k>" % extends)
         elif extends and extends.split(":")[0] == lens:
-            problems.append("extends chỉ trỏ phát hiện của lăng kính khác")
+            problems.append("extends chỉ trỏ phát hiện của chuyên gia khác")
         if meta.get("type") and meta["type"] not in TYPES:
             problems.append("type phải là %s" % " | ".join(TYPES))
         if meta.get("sev") and meta["sev"].lower() not in SEV:
@@ -1915,6 +2038,20 @@ def parse_findings(path, platforms):
             problems.append("effort phải là S | M | L")
         if meta.get("ready") and meta["ready"].lower() not in READY:
             problems.append("ready phải là prototype | beta")
+        verify = VERIFY.get(meta.get("verify", "").lower())
+        if meta.get("verify") and not verify:
+            problems.append("verify phải là tái hiện | code | suy luận")
+        if verify == "suy luận" and SEV.get(meta.get("sev", "").lower()) == 0:
+            problems.append("mục cao không dựa trên suy luận: tái hiện trên staging hoặc chỉ ra `path:line`, không thì hạ sev")
+        if meta.get("evidence"):
+            problems += check_proof(meta["evidence"], verify, root, folder)
+        check = meta.get("check", "").upper()
+        if check and not extends and codes and check not in codes:
+            problems.append("check `%s` không phải tiêu chí của %s (%s1–%s%d)" % (meta["check"], lens, CHECK_PREFIX[lens],
+                                                                           CHECK_PREFIX[lens], len(codes)))
+        prefer = meta.get("prefer", "").strip("* ").upper()
+        if prefer and (not extends or not re.match(r"^[A-D]$", prefer)):
+            problems.append("prefer: một chữ phương án (A–D) của mục được extends")
         fp = meta.get("fp", "")
         if fp and not FP.match(fp):
             problems.append("fp `%s` phải là <lens>/<vùng>/<slug>, chữ thường, không số dòng" % fp)
@@ -1926,6 +2063,10 @@ def parse_findings(path, platforms):
             problems.append("platform %s không phải key của labels.platform (%s)" % (",".join(bad), ",".join(platforms)))
         if not extends and "- [ ]" not in body:
             problems.append("body thiếu tiêu chí nghiệm thu `- [ ]`")
+        options, pick, why = {}, None, ""
+        if not extends:
+            options, pick, why, missing = options_of(body, meta.get("type"), meta.get("effort", "").upper())
+            problems += missing
         if extends and not body:
             problems.append("extends cần một đoạn góc nhìn (`### …`)")
         limit = EXTEND_MAX if extends else BODY_MAX
@@ -1947,17 +2088,75 @@ def parse_findings(path, platforms):
             item["extends"] = extends
             if meta.get("sev"):
                 item["sev"] = meta["sev"].lower()
+            if prefer:
+                item["prefer"] = prefer
         else:
-            item.update({"type": meta["type"], "sev": meta["sev"].lower(), "effort": meta["effort"].upper(), "fp": fp})
+            item.update({"type": meta["type"], "sev": meta["sev"].lower(), "effort": meta["effort"].upper(), "fp": fp,
+                         "check": check, "verify": verify, "recommend": pick, "recommend_why": why,
+                         "options": [{"key": k, "text": v} for k, v in options.items()]})
         for key in ("regressed", "score"):
             if meta.get(key):
                 item[key] = meta[key]
         if meta.get("ready"):
             item["ready"] = meta["ready"].lower()
         out.append(item)
-    if head and not heads:
+    rows = checks_of(text, path, lens, out, errors, required=bool(lens) and kind in ("audit", "reaudit"))
+    if head and not heads and rows is None and kind != "verify":  # every criterion met is a result too: the table says so
         errors.append({"file": path, "error": "không có mục `## F<k>. <tiêu đề>` nào"})
-    return out, errors, grades_of(text, path, lens, errors)
+    return out, errors, grades_of(text, path, lens, errors), (lens, rows) if rows is not None else None
+
+
+def checks_of(text, path, lens, items, errors, required=False):
+    """Rows of `## Checklist`: every criterion of the expert once, with its result and what shows it. A broken criterion
+    cites the findings that break it, and a finding's criterion is a broken row. → rows, or None without the table."""
+    codes = checklist(lens) if lens else {}
+    header, rows = parse_table(section(text, CHECK_HEAD))
+    if not header or not codes:
+        if required and codes:
+            errors.append({"file": path, "id": "checklist", "error": "thiếu `## %s`: mỗi tiêu chí %s–%s một dòng `| mã | ✓ ✗ · — | "
+                           "bằng chứng |`" % (CHECK_HEAD, next(iter(codes)), list(codes)[-1])})
+        return None
+    own = {i["id"]: i for i in items}
+    targets = {i["extends"] for i in items if "extends" in i}
+    out, seen, problems = [], set(), []
+    for row in rows:
+        row = row + ["", "", ""]
+        code, mark, note = row[0].strip("`* ").upper(), row[1].strip("`* "), row[2].strip()
+        if code not in codes:
+            problems.append("`%s` không phải tiêu chí của %s" % (row[0], lens))
+            continue
+        if code in seen:
+            problems.append("%s có hai dòng" % code)
+            continue
+        seen.add(code)
+        if mark not in MARKS:
+            problems.append("%s: kết quả phải là ✓ | ✗ | · | —" % code)
+            continue
+        cites = []
+        if mark == "✗":
+            for raw in re.findall(r"\b(?:(?:%s):)?F\d+\b" % LENS_RX, note):
+                cite = raw if ":" in raw else "%s:%s" % (lens, raw)
+                mine = own.get(cite)
+                if cite in targets or (mine and ("extends" in mine or mine.get("check") == code)):
+                    cites.append(cite)
+                else:
+                    problems.append("%s ✗ dẫn %s: không phải mục `- check: %s` hay góc nhìn của file này" % (code, raw, code))
+            if not cites:
+                problems.append("%s ✗ phải dẫn mục làm nó không đạt (F<k>)" % code)
+        elif note in ("", "—", "-"):
+            problems.append("%s %s cần %s" % (code, mark, "bằng chứng" if mark == "✓" else "lý do"))
+        out.append({"code": code, "name": codes[code], "mark": mark, "note": note, "cites": cites})
+    missing = [c for c in codes if c not in seen]
+    if missing:
+        problems.append("thiếu dòng %s" % " ".join(missing))
+    marks = {r["code"]: r["mark"] for r in out}
+    for item in items:
+        if "extends" not in item and marks.get(item["check"], "✗") != "✗":
+            problems.append("%s khai check %s nhưng bảng ghi %s %s" % (item["id"].split(":")[1], item["check"], item["check"],
+                                                                     marks[item["check"]]))
+    if problems:
+        errors.append({"file": path, "id": "checklist", "error": "; ".join(problems)})
+    return out
 
 
 def grades_of(text, path, lens, errors):
@@ -1965,8 +2164,8 @@ def grades_of(text, path, lens, errors):
     header, rows = parse_table(section(text, READY_HEAD))
     if not header:
         return []
-    if lens != "ux":
-        errors.append({"file": path, "error": "chỉ ux chấm `## %s`" % READY_HEAD})
+    if lens != GRADER:
+        errors.append({"file": path, "error": "chỉ %s chấm `## %s`" % (GRADER, READY_HEAD)})
         return []
     out = []
     for row in rows:
@@ -2063,6 +2262,13 @@ def join_panel(items, errors):
         if view.get("sev") and SEV[view["sev"]] < SEV[target["sev"]]:
             target["sev_from"] = "%s → %s (%s)" % (target["sev"], SEV_NAME[SEV[view["sev"]]], view["id"])
             target["sev"] = SEV_NAME[SEV[view["sev"]]]
+        if view.get("prefer"):
+            if view["prefer"] not in [o["key"] for o in target["options"]]:
+                errors.append({"id": view["id"], "error": "prefer %s: %s không có phương án đó" % (view["prefer"], target["id"])})
+                continue
+            target.setdefault("stances", []).append({"lens": view["lens"], "id": view["id"], "prefer": view["prefer"]})
+            if view["prefer"] != target["recommend"]:
+                target["contested"] = True
     return list(by_id.values())
 
 
@@ -2080,15 +2286,47 @@ def repo_cfg():
         return {}
 
 
+def decide(ranked, alias, files, errors):
+    """The orchestrator's choices (`decisions.md` beside the findings/ folder, `- <id>: <letter> — <why>`): the option a
+    finding goes ahead with when it is not the expert's, or when the panel disagreed. The choice joins the body as
+    `### Hướng đã chốt`, and the effort is that option's when its line names one."""
+    here = os.path.dirname(os.path.abspath(files[0])) if files else ""
+    path = os.path.join(os.path.dirname(here), DECISIONS)
+    if os.path.basename(here) != "findings" or not os.path.isfile(path):
+        return
+    with open(path, encoding="utf-8") as fh:
+        text = fh.read()
+    by_id = {i["id"]: i for i in ranked}
+    for fid, letter, why in DECISION.findall(text):
+        item = by_id.get(resolve(fid, alias))
+        option = next((o for o in (item or {}).get("options", []) if o["key"] == letter), None)
+        if not item:
+            errors.append({"id": fid, "error": "%s: không có mục đó" % DECISIONS})
+        elif not option:
+            errors.append({"id": fid, "error": "%s: mục không có phương án %s" % (DECISIONS, letter)})
+        elif not why:
+            errors.append({"id": fid, "error": "%s: thiếu lý do sau chữ phương án (`- %s: %s — <vì sao>`)" % (DECISIONS, fid, letter)})
+        else:
+            item["decision"] = {"option": letter, "why": why}
+            effort = OPTION_EFFORT.search(option["text"])
+            if effort and letter != item["recommend"]:
+                item["effort"] = effort.group(1)
+            note = "" if letter == item["recommend"] else " (chuyên gia khuyến nghị %s)" % item["recommend"]
+            item["body"] += "\n\n### %s\n%s — %s%s" % (DECIDED_HEAD, letter, why, note)
+
+
 def collect(files, platforms):
-    """The findings of the auditors' files, views joined and duplicates (same fp) merged: (ranked items, alias, grades,
-    errors). `alias` sends a view or a merged duplicate to the finding that carries it."""
-    items, errors, grades = [], [], []
+    """The findings of the experts' files, views joined, duplicates (same fp) merged and the orchestrator's choices
+    applied: (ranked items, alias, grades, errors, checklists). `alias` sends a view or a merged duplicate to the finding
+    that carries it; `checklists` is {lens: rows} of the files that have the table."""
+    items, errors, grades, checks = [], [], [], collections.OrderedDict()
     for path in files:
-        found, bad, graded = parse_findings(path, platforms)
+        found, bad, graded, table = parse_findings(path, platforms)
         items += found
         errors += bad
         grades += graded
+        if table:
+            checks[table[0]] = table[1]
     alias = {i["id"]: i["extends"] for i in items if "extends" in i}
     items = join_panel(items, errors)
     merged = {}
@@ -2102,31 +2340,91 @@ def collect(files, platforms):
             continue
         merged[item["fp"]] = item
     ranked = sorted(merged.values(), key=rank)
-    return ranked, alias, check_grades(grades, ranked, alias, errors), errors
+    decide(ranked, alias, files, errors)
+    ranked.sort(key=rank)
+    return ranked, alias, check_grades(grades, ranked, alias, errors), errors, checks
 
 
-def index_of(ranked, ready, errors):
+def check_score(rows):
+    """A checklist in one line: met / applies, then what is broken and what was not checked."""
+    by_mark = collections.defaultdict(list)
+    for row in rows:
+        by_mark[row["mark"]].append(row["code"])
+    line = "%d/%d" % (len(by_mark["✓"]), len(rows) - len(by_mark["—"]))
+    if by_mark["✗"]:
+        line += " ✗ " + " ".join(by_mark["✗"])
+    if by_mark["·"]:
+        line += " ⋯ " + " ".join(by_mark["·"])
+    return line
+
+
+def index_of(ranked, ready, errors, checks=None):
     counts = collections.Counter(i["sev"] for i in ranked)
     roles = collections.Counter(r for i in ranked for r in i["roles"])
+    checks = checks or {}
     return {"count": len(ranked), "by_sev": dict(counts), "by_lens": dict(collections.Counter(i["lens"] for i in ranked)),
             "by_role": dict(roles), "panel": sum(1 for i in ranked if len(i.get("panel", [])) > 1),
+            "by_verify": dict(collections.Counter(i["verify"] for i in ranked)),
+            "contested": [i["id"] for i in ranked if i.get("contested") and not i.get("decision")],
             "ready": ready, "by_level": dict(collections.Counter(g["level"] for g in ready)),
+            "checks": {lens: check_score(rows) for lens, rows in checks.items()}, "checklists": checks,
             "findings": [{k: v for k, v in i.items() if k != "body"} for i in ranked], "errors": errors}
 
 
+def clip(text, limit=CLIP):
+    text = " ".join(str(text).split())
+    return text if len(text) <= limit else text[:limit - 1] + "…"
+
+
+def digest_of(ranked, checks, errors):
+    """What the orchestrator reads before it decides: every cao or contested finding with its options, a vừa one with its
+    recommendation, a thấp one on a line."""
+    counts = collections.Counter(i["sev"] for i in ranked)
+    open_ones = [i for i in ranked if i.get("contested") and not i.get("decision")]
+    lines = ["# digest · %d mục (%d cao · %d vừa · %d thấp) · %d tranh luận chờ chốt"
+             % (len(ranked), counts["cao"], counts["vừa"], counts["thấp"], len(open_ones)), "", "## %s" % CHECK_HEAD]
+    lines += ["- %s: %s" % (lens, check_score(checks[lens])) for lens in LENS_ORDER if lens in checks] or ["- —"]
+    low = []
+    for item in ranked:
+        head = "%s · %s · %s · %s · %s · %s — %s" % (item["id"], item["sev"], item["type"], item["effort"], item["verify"],
+                                                    item["check"], item["title"])
+        if item["sev"] == "thấp" and not item.get("contested"):
+            low.append("- " + head)
+            continue
+        lines += ["", "## " + head, "bằng chứng: " + clip(item["evidence"])]
+        if len(item.get("panel", [])) > 1:
+            lines.append("hội đồng: " + " · ".join(item["panel"]))
+        if item["sev"] == "cao" or item.get("contested"):
+            lines += ["- %s: %s" % (o["key"], clip(o["text"])) for o in item["options"]]
+        lines.append("khuyến nghị: %s — %s" % (item["recommend"], clip(item["recommend_why"])))
+        for stance in item.get("stances", []):
+            if stance["prefer"] != item["recommend"]:
+                lines.append("tranh luận: %s (%s) chọn %s" % (stance["lens"], stance["id"], stance["prefer"]))
+        if item.get("decision"):
+            lines.append("đã chốt: %s — %s" % (item["decision"]["option"], clip(item["decision"]["why"])))
+    if low:
+        lines += ["", "## Thấp (chỉ ghi Sổ)"] + low
+    if errors:
+        lines += ["", "## Lỗi dạng (mục bị loại)"] + ["- %s: %s" % (e.get("id", e.get("file", "—")), clip(e["error"])) for e in errors]
+    return "\n".join(lines) + "\n"
+
+
 def cmd_findings(a):
-    ranked, alias, ready, errors = collect(a.files, list(afconfig.platform_labels(repo_cfg())))
+    ranked, alias, ready, errors, checks = collect(a.files, list(afconfig.platform_labels(repo_cfg())))
     if a.body:
         hit = next((i for i in ranked if i["id"] == resolve(a.body, alias)), None)
         if not hit:
             emit({"error": "không có mục %s (đúng dạng: <lens>:F<k>)" % a.body}, 3)
         print(hit["body"])
         return
-    index = index_of(ranked, ready, errors)
+    index = index_of(ranked, ready, errors, checks)
+    if a.digest:
+        with open(a.digest, "w", encoding="utf-8") as fh:
+            fh.write(digest_of(ranked, checks, errors))
     if a.out:
         with open(a.out, "w", encoding="utf-8") as fh:
             json.dump(index, fh, ensure_ascii=False)
-        index = {k: index[k] for k in ("count", "by_sev", "by_lens", "panel", "by_level")}
+        index = {k: index[k] for k in ("count", "by_sev", "by_lens", "by_verify", "panel", "contested", "by_level", "checks")}
         index["errors"] = [e.get("id", e.get("file")) for e in errors]
     emit(index, 1 if errors else 0)
 
@@ -2135,7 +2433,7 @@ def cmd_findings(a):
 
 TICKET_HEAD = re.compile(r"^## (T(\d+)(?:\.(\d+))?)\.\s+(.+?)\s*$", re.M)
 SKIP_HEAD = "Không lên ticket"
-SKIP_ROW = re.compile(r"^- ((?:qa|ux|arch|product):F\d+)\s*[—:-]+\s*(.+?)\s*$", re.M)
+SKIP_ROW = re.compile(r"^- ((?:%s):F\d+)\s*[—:-]+\s*(.+?)\s*$" % LENS_RX, re.M)
 DUPE = re.compile(r"đã có #(\d+)")
 GOAL = re.compile(r"^###\s+Vấn đề", re.M)
 AC_LINE = re.compile(r"^\s*[-*] \[[ xX]\]", re.M)
@@ -2214,7 +2512,7 @@ def plan_tickets(directory, cfg=None, lint=True):
     cfg = repo_cfg() if cfg is None else cfg
     files = sorted(os.path.join(directory, "findings", f) for f in os.listdir(os.path.join(directory, "findings"))
                    if f.endswith(".md")) if os.path.isdir(os.path.join(directory, "findings")) else []
-    ranked, alias, ready, ferrors = collect(files, list(afconfig.platform_labels(cfg)))
+    ranked, alias, ready, ferrors, checks = collect(files, list(afconfig.platform_labels(cfg)))
     by_id = {i["id"]: i for i in ranked}
     errors, warnings = [], []
     try:
@@ -2222,7 +2520,7 @@ def plan_tickets(directory, cfg=None, lint=True):
             text = fh.read()
     except OSError as err:
         return {"tickets": [], "skipped": [], "noted": [], "errors": [{"error": "không đọc được tickets.md: %s" % err}],
-                "warnings": [], "findings": ranked, "ready": ready, "finding_errors": ferrors}
+                "warnings": [], "findings": ranked, "ready": ready, "finding_errors": ferrors, "checks": checks}
     rows, skipped = parse_tickets(text)
     if not rows:
         errors.append({"error": "không có ticket `## T<k>. <tiêu đề>` nào"})
@@ -2303,7 +2601,7 @@ def plan_tickets(directory, cfg=None, lint=True):
                                                       % (item["sev"], SKIP_HEAD)})
     noted = [i["id"] for i in ranked if i["id"] not in placed and i["id"] not in skip_ids]
     return {"tickets": tickets, "skipped": skipped, "noted": noted, "errors": errors, "warnings": warnings,
-            "findings": ranked, "ready": ready, "finding_errors": ferrors}
+            "findings": ranked, "ready": ready, "finding_errors": ferrors, "checks": checks}
 
 
 def cmd_tickets(a):
@@ -2342,8 +2640,9 @@ def main(argv=None):
     s.add_argument("paths", nargs="*")
     s = sub.add_parser("findings", help="kiểm + gộp file phát hiện của auditor")
     s.add_argument("files", nargs="+")
-    s.add_argument("--body", help="in body ticket của một mục, vd qa:F2")
+    s.add_argument("--body", help="in body ticket của một mục, vd frontend:F2")
     s.add_argument("--out", help="ghi index vào file, chỉ in số đếm")
+    s.add_argument("--digest", help="ghi bản tóm tắt cho người điều phối: checklist, phương án, khuyến nghị, tranh luận")
     s = sub.add_parser("tickets", help="kiểm bản ticket của biên tập (DIR/tickets.md) với phát hiện của DIR/findings/")
     s.add_argument("dir")
     s.add_argument("--body", help="in body đã ghép của một ticket, vd T1.2")

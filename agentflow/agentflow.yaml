@@ -114,13 +114,14 @@ clarify:
 # ── AUDIT (tuỳ chọn) ─────────────────────────────────────────────────────────
 audit:
   benchmarks: []               # app/web cùng lĩnh vực làm mốc "đạt production" cho /agentflow:audit-improve, vd ["Tên app", "https://…"].
-                               # Trống ⇒ ux tự tìm bằng từ khoá lĩnh vực chung (không gửi tên sản phẩm, code). Mục từ mốc này chỉ là Improvement
+                               # Trống ⇒ chuyên gia design tự tìm bằng từ khoá lĩnh vực chung (không gửi tên sản phẩm, code). Mục từ mốc này chỉ là Improvement
 
 # ── AUDIT-IMPROVE (tuỳ chọn) ─────────────────────────────────────────────────
 improve:
   wip: 3                       # ticket của chiến dịch chạy pipeline cùng lúc (Ready → Ready to Merge) = số PR người QC/merge
-  lenses: [qa, ux, product, arch]  # tính năng không có màn chỉ chạy qa + arch; xác minh sau khi ticket đóng chỉ chạy qa
-  max_findings: 8              # mỗi lăng kính mỗi tính năng
+  experts: [frontend, design, backend]  # frontend chạy flow + lái app trước, design và backend hội chẩn; tính năng không có màn
+                               # chỉ chạy frontend + backend; xác minh sau khi ticket đóng chỉ chạy frontend
+  max_findings: 8              # mỗi chuyên gia mỗi tính năng
   max_areas: 25                # tính năng lớn hơn chia theo đoạn route thứ hai (admin/bookings–finance)
   features: {}                 # gom thêm đoạn route/nhóm API vào một tính năng, vd {workout: [train], payment: [pay]}
   auto_ready:                  # bật = bạn xác nhận trước: ticket khớp luật tự sang Ready, agent nhận ngay. Tắt = mọi ticket chờ bạn kéo

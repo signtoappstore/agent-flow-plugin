@@ -109,9 +109,9 @@ class Queue(unittest.TestCase):
         got = imp.queue(feats, statuses, {"account": ["a", "b"]}, state, self.CFG, churned)
         self.assertEqual([(x["kind"], x["feature"]) for x in got],
                          [("verify", "auth"), ("audit", "pt"), ("audit", "media"), ("reaudit", "account")])
-        self.assertEqual((got[0]["lenses"], got[0]["known"]), (["qa"], [7]))
-        self.assertEqual(got[1]["lenses"], ["qa", "ux", "product", "arch"])
-        self.assertEqual(got[2]["lenses"], ["qa", "arch"])  # no screen: no ux, no product
+        self.assertEqual((got[0]["lenses"], got[0]["known"]), (["frontend"], [7]))
+        self.assertEqual(got[1]["lenses"], ["frontend", "design", "backend"])
+        self.assertEqual(got[2]["lenses"], ["frontend", "backend"])  # no screen: nothing for the design expert
         self.assertEqual(got[3]["since"], "x")
         self.assertEqual(len(calls), 1)
         self.assertEqual(imp.queue(feats, {f["feature"]: "đạt" for f in feats}, {}, state, self.CFG, churned), [])
@@ -145,7 +145,7 @@ class Queue(unittest.TestCase):
 
 
 BODY = ("### Tiêu chí nghiệm thu\n- [ ] Khi khách mở Lịch PT, thì danh sách hiện buổi đã đặt\n\n### Hành vi không đổi\n- Đặt lịch\n\n"
-        "Nguồn: agentflow-improve · qa/pt/booking-list · %s · %s · @abc1234")
+        "Nguồn: agentflow-improve · frontend/pt/booking-list · %s · %s · @abc1234")
 CFG = {"labels": {"blocked": "blocked", "needs_info": "needs-info", "platform": {"mobile": "platform:mobile"}},
        "classify": "label", "types": {"Bug": "fix"}}
 
@@ -191,18 +191,18 @@ class AutoReady(unittest.TestCase):
 class State(unittest.TestCase):
     def test_round_trip_and_record(self):
         state = imp.parse_state("")
-        findings = [{"id": "qa:F1", "fp": "qa/pt/a", "sev": "cao"}, {"id": "ux:F2", "fp": "ux/pt/b", "sev": "thấp"}]
-        imp.apply_record(state, "pt", "audit", "abc1234def", "2026-12-18", "beta", findings, {"qa:F1": 41}, parents=[40])
+        findings = [{"id": "frontend:F1", "fp": "frontend/pt/a", "sev": "cao"}, {"id": "design:F2", "fp": "design/pt/b", "sev": "thấp"}]
+        imp.apply_record(state, "pt", "audit", "abc1234def", "2026-12-18", "beta", findings, {"frontend:F1": 41}, parents=[40])
         self.assertEqual(state["features"]["pt"]["tickets"], [40, 41])
-        self.assertEqual(state["ledger"]["qa/pt/a"]["ticket"], 41)
-        self.assertEqual(state["ledger"]["ux/pt/b"]["state"], "ghi nhận")
+        self.assertEqual(state["ledger"]["frontend/pt/a"]["ticket"], 41)
+        self.assertEqual(state["ledger"]["design/pt/b"]["state"], "ghi nhận")
         feats = imp.group_features(AREAS)
         body = imp.render("o/r", state, feats, {"pt": "đang sửa"}, {41: {"state": "OPEN"}})
         self.assertIn("| pt | 1 | đang sửa | 2026-12-18 @abc1234 | beta | #40 · #41 |", body)
         self.assertEqual(imp.parse_state(body), state)
         self.assertEqual(sorted(json.loads(imp.STATE.search(body).group(1))), ["features", "ledger"])
-        imp.apply_record(state, "pt", "audit", "fff", "2026-12-19", None, [{"id": "qa:F1", "fp": "qa/pt/a", "sev": "cao"}], {})
-        self.assertEqual(state["ledger"]["qa/pt/a"]["ticket"], 41)  # a re-audit keeps the ticket a fingerprint already has
+        imp.apply_record(state, "pt", "audit", "fff", "2026-12-19", None, [{"id": "frontend:F1", "fp": "frontend/pt/a", "sev": "cao"}], {})
+        self.assertEqual(state["ledger"]["frontend/pt/a"]["ticket"], 41)  # a re-audit keeps the ticket a fingerprint already has
 
     def test_verify_keeps_the_audit(self):
         state = imp.parse_state("")
@@ -218,7 +218,7 @@ class State(unittest.TestCase):
 
 
 COVER_RUN = ("## Bản đồ phủ\n\n| Vùng | admin | member | guest |\n|---|---|---|---|\n"
-             "| mobile /pt/bookings | ✓ | ✗ qa:F1 | ⛔ |\n| mobile /pay/transfer | ✓ | · | · |\n| mobile / | · | · | · |\n\n"
+             "| mobile /pt/bookings | ✓ | ✗ frontend:F1 | ⛔ |\n| mobile /pay/transfer | ✓ | · | · |\n| mobile / | · | · | · |\n\n"
              "## Xác minh sửa\n- #12 ✓\n- #13 ✗\n")
 
 
@@ -229,7 +229,7 @@ class Coverage(unittest.TestCase):
         state = imp.parse_state("")
         state["coverage"]["mobile /"] = {"cells": {"admin": "✓"}, "sha": "aaaaaaa", "date": "2026-11-01", "level": "Beta"}
         state["roles"] = ["admin"]
-        tested, ok, bad = imp.merge_coverage(state, COVER_RUN, "b" * 40, "2026-12-18", {"qa:F1": "#45"},
+        tested, ok, bad = imp.merge_coverage(state, COVER_RUN, "b" * 40, "2026-12-18", {"frontend:F1": "#45"},
                                              {"mobile /pt/bookings": "Prototype", "mobile /": "Production"})
         self.assertEqual(sorted(tested), ["mobile /pay/transfer", "mobile /pt/bookings"])
         self.assertEqual((ok, bad), (1, 1))
@@ -265,11 +265,11 @@ class WorkFiles(unittest.TestCase):
         state["roles"] = ["admin", "member"]
         state["coverage"] = {"mobile /pt/bookings": {"cells": {"admin": "✓", "member": "✗ #12"}, "sha": None, "date": "2026-11-01",
                                                      "level": "Beta"}}
-        state["ledger"] = {"qa/pt/booking-list": {"sev": "cao", "feature": "", "ticket": 12, "state": "ticket"},
+        state["ledger"] = {"frontend/pt/booking-list": {"sev": "cao", "feature": "", "ticket": 12, "state": "ticket"},
                            "ux/pay/copy": {"sev": "thấp", "feature": "", "ticket": None, "state": "ghi nhận"},
-                           "qa/pt/slots": {"sev": "vừa", "feature": "pt", "ticket": None, "state": "ghi nhận"}}
+                           "frontend/pt/slots": {"sev": "vừa", "feature": "pt", "ticket": None, "state": "ghi nhận"}}
         feats = imp.group_features(AREAS + [area("mobile /pt/slots")])
-        action = imp.make_action("audit", [f for f in feats if f["feature"] == "pt"], "x", ["qa"], state)
+        action = imp.make_action("audit", [f for f in feats if f["feature"] == "pt"], "x", ["frontend"], state)
         nodes = {12: {"state": "CLOSED", "closed_at": "2026-12-01T00:00:00Z"}}
         amap = {"areas": AREAS + [area("mobile /pt/slots")], "roles": [{"role": "admin"}], "missing_accounts": ["owner"]}
         work = imp.work_files(None, "o/r", ROOT, "HEAD", action, {"state": state, "nodes": nodes, "features": feats}, amap)
@@ -279,50 +279,88 @@ class WorkFiles(unittest.TestCase):
         self.assertEqual((work["plan"]["roles"], work["plan"]["covered_before"], work["plan"]["level"] if "level" in work["plan"] else None),
                          (["admin", "member"], 1, None))
         self.assertEqual(sel[0]["level"], "Beta")
-        self.assertEqual(work["known"], ["qa/pt/booking-list → #12 closed", "qa/pt/slots → ghi nhận"])  # pay is another feature
+        self.assertEqual(work["known"], ["frontend/pt/booking-list → #12 closed", "frontend/pt/slots → ghi nhận"])  # pay is another feature
 
 
-QA = """# audit qa · o/r @abc1234 · 2026-12-19
+FRONTEND = """# audit frontend · o/r @abc1234 · 2026-12-19
 Phạm vi: pt
 
 ## F1. Hiện buổi đã đặt trong Lịch PT
-- fp: qa/pt/booking-list
+- fp: frontend/pt/booking-list
+- check: FE1
 - type: Bug
 - sev: cao
 - effort: S
 - platform: mobile
+- verify: tái hiện
 - evidence: audit-pt-member-list.png
 
+### Phương án
+- A: nạp lại danh sách sau khi đặt xong — lợi: đúng ngay · giá: một lần gọi API · rủi ro: thấp · effort S
+### Khuyến nghị
+A — danh sách là nguồn duy nhất người dùng nhìn
 ### Tiêu chí nghiệm thu
 - [ ] Khi hội viên mở Lịch PT, thì buổi đã đặt hiện trong danh sách
 ### Hành vi không đổi
 - Đặt lịch
 
 ## F2. Giữ buổi đã chọn khi đặt lịch lỗi
-- fp: qa/pt/booking-lost
+- fp: frontend/pt/booking-lost
+- check: FE4
 - type: Bug
 - sev: vừa
 - effort: M
 - platform: mobile
+- verify: tái hiện
 - evidence: audit-pt-member-error.png
 
+### Phương án
+- A: giữ lựa chọn trong state của màn — lợi: không mất thao tác · giá: sửa một màn · rủi ro: thấp · effort M
+- B: lưu nháp ở server — lợi: giữ qua thiết bị · giá: thêm API · rủi ro: dữ liệu rác · effort L
+### Khuyến nghị
+A — đủ cho lỗi này; B khi cần đặt lịch qua nhiều thiết bị
 ### Tiêu chí nghiệm thu
 - [ ] Khi đặt lịch lỗi, thì buổi đã chọn vẫn được chọn
 ### Hành vi không đổi
 - Đặt lịch thành công
 
 ## F3. Đưa flow Lịch PT vào regression
-- fp: qa/pt/flow
+- fp: frontend/pt/flow
+- check: FE11
 - type: Task
 - sev: vừa
 - effort: S
-- evidence: _audit/pt.yaml pass
+- verify: tái hiện
+- evidence: audit-pt-flow.log — _audit/pt.yaml pass
 
+### Phương án
+- A: đưa flow thăm dò vào thư mục regression — lợi: CUJ có lưới · giá: một file · rủi ro: thấp · effort S
+- B: viết lại bằng test api — lợi: nhanh · giá: không kiểm màn · rủi ro: sót lỗi hiển thị · effort S
+### Khuyến nghị
+A — lỗi nằm ở màn, cần flow e2e
 ### Tiêu chí nghiệm thu
 - [ ] Khi chạy flow Lịch PT trên staging, thì flow pass 3 lần
 ### Hành vi không đổi
 - Flow khác
 """
+BROKEN = {"FE1": "F1", "FE4": "F2", "FE11": "F3"}
+
+
+def checklist(lens="frontend", prefix="FE", broken=BROKEN):
+    """`## Checklist` of a run: the criteria of references/audit-<lens>.md, three of them broken by the findings above."""
+    with open(os.path.join(ROOT, "references", "audit-%s.md" % lens), encoding="utf-8") as fh:
+        codes = re.findall(r"^\| *(%s\d+) *\|" % prefix, fh.read(), re.M)
+    rows = []
+    for code in codes:
+        if code in broken:
+            rows.append("| %s | ✗ | %s |" % (code, broken[code]))
+        elif code == codes[-1]:
+            rows.append("| %s | · | không có staging.url |" % code)
+        else:
+            rows.append("| %s | ✓ | audit-pt-member-list.png |" % code)
+    return "\n## Checklist\n| Mã | Kết quả | Bằng chứng |\n|---|---|---|\n%s\n" % "\n".join(rows)
+
+
 TICKETS = """# tickets · pt · o/r @abc1234
 
 ## T1. Cho hội viên thấy và giữ lịch PT đã đặt
@@ -332,13 +370,13 @@ TICKETS = """# tickets · pt · o/r @abc1234
 Hội viên không thấy buổi đã đặt (audit-pt-member-list.png) và mất buổi đã chọn khi đặt lỗi. Mục tiêu: lịch đúng sau mỗi lần đặt.
 
 ## T1.1. Hiện buổi đã đặt trong Lịch PT
-- findings: qa:F1
+- findings: frontend:F1
 
 ## T1.2. Giữ buổi đã chọn khi đặt lịch lỗi
-- findings: qa:F2
+- findings: frontend:F2
 
 ## Không lên ticket
-- qa:F3 — đã có #9
+- frontend:F3 — đã có #9
 """
 FIELDS = {"Status": ["Backlog", "Ready"], "Priority": ["P0", "P1", "P2"], "Size": ["XS", "S", "M", "L", "XL"]}
 
@@ -387,8 +425,8 @@ class Filing(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.dir = self.tmp.name
         os.makedirs(os.path.join(self.dir, "findings"))
-        with open(os.path.join(self.dir, "findings", "qa.md"), "w", encoding="utf-8") as fh:
-            fh.write(QA)
+        with open(os.path.join(self.dir, "findings", "frontend.md"), "w", encoding="utf-8") as fh:
+            fh.write(FRONTEND)
         with open(os.path.join(self.dir, "tickets.md"), "w", encoding="utf-8") as fh:
             fh.write(TICKETS)
 
@@ -398,17 +436,17 @@ class Filing(unittest.TestCase):
     def test_editor_groups_become_parent_and_subs(self):
         plan = self.plan()
         self.assertEqual(plan["errors"], [])
-        self.assertEqual(plan["skipped"], [{"id": "qa:F3", "why": "đã có #9", "dupe": 9}])
+        self.assertEqual(plan["skipped"], [{"id": "frontend:F3", "why": "đã có #9", "dupe": 9}])
         gh = FakeGitHub()
         by_finding, parents, made, error = imp.file_tickets(imp.Filer(gh, CFG_FILE, "o/r"), 3, plan["tickets"], "abc1234def")
         self.assertIsNone(error)
-        self.assertEqual((by_finding, parents, made), ({"qa:F1": 101, "qa:F2": 102}, [100], [{"issue": 100, "subs": [101, 102]}]))
+        self.assertEqual((by_finding, parents, made), ({"frontend:F1": 101, "frontend:F2": 102}, [100], [{"issue": 100, "subs": [101, 102]}]))
         posts = [c for c in gh.calls if c[0] == "POST" and c[1] == "/repos/o/r/issues"]
         parent, sub = posts[0][2], posts[1][2]
         self.assertEqual((parent["title"], parent["labels"]), ("Cho hội viên thấy và giữ lịch PT đã đặt", ["platform:mobile", "Bug"]))
         self.assertTrue(parent["body"].endswith("Nguồn: agentflow-improve · nhóm · cao · M · @abc1234"))
         self.assertIn("Khi hội viên mở Lịch PT", sub["body"])
-        self.assertTrue(sub["body"].endswith("Nguồn: agentflow-improve · qa/pt/booking-list · cao · S · @abc1234"))
+        self.assertTrue(sub["body"].endswith("Nguồn: agentflow-improve · frontend/pt/booking-list · cao · S · @abc1234"))
         links = [(c[1], c[2]["sub_issue_id"]) for c in gh.calls if c[1].endswith("/sub_issues")]
         self.assertEqual(links, [("/repos/o/r/issues/3/sub_issues", 9100), ("/repos/o/r/issues/100/sub_issues", 9101),
                                  ("/repos/o/r/issues/100/sub_issues", 9102)])
@@ -423,7 +461,7 @@ class Filing(unittest.TestCase):
         cfg = dict(CFG_FILE, classify="issue-type")
         gh = FakeGitHub()
         gh.proj["fields"]["nodes"][2]["options"] = [{"id": "Size_S", "name": "S"}, {"id": "Size_M", "name": "M"}, {"id": "Size_L", "name": "L"}]
-        ticket = dict(standalone_of(self.plan(), "qa:F2"), effort="L")
+        ticket = dict(standalone_of(self.plan(), "frontend:F2"), effort="L")
         imp.file_tickets(imp.Filer(gh, cfg, "o/r"), 3, [ticket], "abc")
         post = next(c for c in gh.calls if c[0] == "POST" and c[1] == "/repos/o/r/issues")
         self.assertEqual((post[2]["type"], post[2]["labels"]), ("Bug", ["platform:mobile"]))
@@ -443,16 +481,16 @@ class Filing(unittest.TestCase):
         plan = self.plan()
         self.assertTrue(plan["errors"])
         tickets = imp.standalone(plan["findings"])
-        self.assertEqual([t["ids"] for t in tickets], [["qa:F1"], ["qa:F3"], ["qa:F2"]])  # ranked: sev, then cheaper first
+        self.assertEqual([t["ids"] for t in tickets], [["frontend:F1"], ["frontend:F3"], ["frontend:F2"]])  # ranked: sev, then cheaper first
         self.assertTrue(all(not t["subs"] for t in tickets))
 
     def test_record_files_subs_and_parents_under_the_feature(self):
         state = imp.parse_state("")
         plan = self.plan()
-        imp.apply_record(state, "pt", "audit", "c" * 40, "2026-12-19", None, plan["findings"], {"qa:F1": 101, "qa:F2": 102},
-                         {"qa:F3": 9}, [100])
+        imp.apply_record(state, "pt", "audit", "c" * 40, "2026-12-19", None, plan["findings"], {"frontend:F1": 101, "frontend:F2": 102},
+                         {"frontend:F3": 9}, [100])
         self.assertEqual(state["features"]["pt"]["tickets"], [100, 101, 102])
-        self.assertEqual(state["ledger"]["qa/pt/flow"], {"sev": "vừa", "feature": "pt", "ticket": 9, "state": "ticket"})
+        self.assertEqual(state["ledger"]["frontend/pt/flow"], {"sev": "vừa", "feature": "pt", "ticket": 9, "state": "ticket"})
         self.assertNotIn(9, state["features"]["pt"]["tickets"])  # a duplicate of an open issue is not campaign work
 
 
@@ -514,20 +552,33 @@ class Run(unittest.TestCase):
         d = res["action"]["dir"]
         self.assertEqual((res["action"]["max"], res["action"]["area_count"]), (8, 1))
         self.assertEqual(sorted(os.listdir(d)), ["action.json", "evidence", "findings", "known.md", "plan.json"])
-        for name, text in (("findings/qa.md", QA), ("tickets.md", TICKETS),
-                           ("coverage.md", "## Bản đồ phủ\n\n| Vùng | member |\n|---|---|\n| mobile /pt/bookings | ✗ qa:F1 |\n")):
+        for name, text in (("findings/frontend.md", FRONTEND + checklist()), ("tickets.md", TICKETS),
+                           ("decisions.md", "- frontend:F2: B — đặt lịch qua nhiều thiết bị là hướng sản phẩm quý này\n"),
+                           ("evidence/audit-pt-member-list.png", ""), ("evidence/audit-pt-member-error.png", ""),
+                           ("evidence/audit-pt-flow.log", ""),
+                           ("coverage.md", "## Bản đồ phủ\n\n| Vùng | member |\n|---|---|\n| mobile /pt/bookings | ✗ frontend:F1 |\n")):
             with open(os.path.join(d, name), "w", encoding="utf-8") as fh:
                 fh.write(text)
         code, res = self.call("file", "o/r", "--dir", d)
         self.assertEqual(code, 0, res)
         self.assertEqual((res["tickets"], res["dupes"], res["fallback"], res["status"]), (["#101 (#102 #103)"], ["#9"], None, "đang sửa"))
         self.assertEqual((res["high"], res["noted"], res["covered"]), (1, 0, [0, 1, 12]))
+        self.assertEqual((res["checks"], res["decided"]), ({"frontend": "10/14 ✗ FE1 FE4 FE11 ⋯ FE14"}, 1))
         body = self.gh.campaign["body"]
         self.assertIn("| mobile /pt/bookings | ✗ #102 |", body)
         self.assertIn("#101 · #102 · #103", body)
+        self.assertIn("## Checklist chuyên gia", body)
+        self.assertIn("| pt | 10/14 ✗ FE1 FE4 FE11 ⋯ FE14 | — | — |", body)
+        comment = next(c[2]["body"] for c in self.gh.calls if c[0] == "POST" and c[1].endswith("/issues/100/comments"))
+        self.assertIn("### Checklist `pt` · @abc1234", comment)
+        self.assertIn("| FE1 | Chức năng theo role | ✗ | #102 |", comment)  # a broken criterion names the ticket filed for it
+        self.assertIn("| FE11 | Automation: độ phủ | ✗ | #9 |", comment)
+        self.assertIn("| FE14 | Quan sát được | · | không có staging.url |", comment)
+        sub = next(c[2]["body"] for c in self.gh.calls if c[0] == "POST" and c[1].endswith("/issues") and "Giữ buổi" in c[2]["title"])
+        self.assertIn("### Hướng đã chốt\nB — đặt lịch qua nhiều thiết bị là hướng sản phẩm quý này (chuyên gia khuyến nghị A)", sub)
         self.assertEqual(self.next()[1]["action"], {"kind": "done", "why": "xong `pt`"})
 
-    def test_a_verify_without_qa_records_nothing(self):
+    def test_a_verify_without_the_frontend_records_nothing(self):
         d = self.next()[1]["action"]["dir"]
         with open(os.path.join(d, "action.json"), encoding="utf-8") as fh:
             act = json.load(fh)
@@ -547,7 +598,7 @@ class Config(unittest.TestCase):
         sys.path.insert(0, os.path.join(ROOT, "scripts"))
         import afconfig
         problems = []
-        afconfig._check_improve({"wip": 0, "lenses": ["qa", "seo"], "auto_ready": {"enabled": "on", "sev": ["gấp"], "exclude": "("}},
+        afconfig._check_improve({"wip": 0, "experts": ["frontend", "seo"], "auto_ready": {"enabled": "on", "sev": ["gấp"], "exclude": "("}},
                                 lambda m: problems.append(m), lambda m: None)
         text = " ".join(problems)
         for part in ("improve.wip", "seo", "enabled", "gấp", "exclude"):

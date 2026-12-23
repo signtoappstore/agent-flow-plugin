@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """AgentFlow audit-improve campaign (stdlib only): the state /agentflow:audit-improve keeps across runs.
 
-The campaign lives in one GitHub issue (label `audit-improve`): a table of features, the coverage map (area × role), the
-findings ledger and a hidden JSON block. It is the only state of the audit: a run reads it here and writes each feature
+The campaign lives in one GitHub issue (label `audit-improve`): a table of features, the experts' checklist of each
+feature, the coverage map (area × role), the findings ledger and a hidden JSON block. It is the only state of the audit: a run reads it here and writes each feature
 back as soon as that feature is done, so nothing is audited twice or filed twice, and a run killed at any point goes on
 from there the next time the person types the command. No database outside GitHub (DESIGN-NOTES §Non-goals).
 
@@ -20,7 +20,9 @@ from there the next time the person types the command. No database outside GitHu
                                             with sub-issues, standalone tickets), or each cao/vừa finding on its own when
                                             tickets.md is missing or wrong; each issue under its parent (top level: the
                                             campaign issue), on the board at Backlog with Priority and Size. Then the feature's
-                                            coverage, findings and tickets go into the campaign issue; one JSON line
+                                            coverage, checklist scores, findings and tickets go into the campaign issue,
+                                            and each expert's checklist (criterion, result, evidence) into a comment on
+                                            it; one JSON line
 """
 
 import argparse
@@ -55,6 +57,12 @@ RISKY = r"auth|login|register|password|oauth|token|session|permission|role|admin
 STAGES_ACTIVE = ("ready", "in_progress", "in_review", "in_qc", "ready_to_merge")
 SEV_ORDER = {"cao": 0, "vừa": 1, "thấp": 2}
 BODY_LIMIT = 60000  # GitHub caps an issue body at 65 536 characters
+EXPERTS = ("frontend", "design", "backend")  # frontend drives the app first; design and backend read its evidence
+DRIVER = "frontend"  # the expert that runs the flows, drives the app and writes the coverage table
+NO_SCREEN = ("frontend", "backend")  # a feature without a screen has nothing for the design expert
+EXPERT_HEAD = {"frontend": "Frontend · automation (FE)", "design": "Product · design · motion (PD)",
+               "backend": "SA · backend (BE)"}
+CHECKS_HEAD = "Checklist chuyên gia"
 STORED = ("created", "features", "ledger")  # the hidden JSON block
 
 
@@ -77,7 +85,7 @@ def board():
 
 
 def audit():
-    """agentflow-audit as a module: the findings and the editor's tickets, read and checked as the auditors check them."""
+    """agentflow-audit as a module: the findings and the editor's tickets, read and checked as the experts check them."""
     return _module("agentflow_audit", "agentflow-audit")
 
 
@@ -91,7 +99,7 @@ def improve_cfg(cfg):
     auto = imp.get("auto_ready") or {}
     return {
         "wip": int(imp.get("wip") or 3),
-        "lenses": afconfig.as_list(imp.get("lenses")) or ["qa", "ux", "product", "arch"],
+        "lenses": afconfig.as_list(imp.get("experts")) or list(EXPERTS),
         "max_findings": int(imp.get("max_findings") or 8),
         "features": imp.get("features") or {},
         "max_areas": int(imp.get("max_areas") or 25),
@@ -201,12 +209,12 @@ def cmd_features(a):
 COVER_HEAD = "Bản đồ phủ"
 VERIFY_HEAD = "Xác minh sửa"
 LAST = "Lần cuối"
-LEVEL_HEAD = "Mức"  # readiness ux graded the last time the area was tested
+LEVEL_HEAD = "Mức"  # readiness the design expert graded the last time the area was tested
 LEVEL_NAMES = ("Prototype", "Beta", "Production")
 TESTED = ("✓", "✗", "⛔")  # pass · bug · denied as it must be; `·` not yet, `—` not for this role
 LAST_RX = re.compile(r"@([0-9a-f]{7,40})\s+(\d{4}-\d{2}-\d{2})")
 TICKET = re.compile(r"#(\d+)")
-FINDING_ID = re.compile(r"\b(?:qa|ux|arch|product):F\d+\b")
+FINDING_ID = re.compile(r"\b(?:%s):F\d+\b" % "|".join(EXPERTS))
 
 
 def section(text, head):
@@ -236,7 +244,7 @@ def parse_table(block):
 
 def coverage_of(text):
     """{area: {"cells": {role: cell}, "sha": .., "date": .., "level": ..}}, roles in table order: the campaign issue's map,
-    or qa's COVER file of a run."""
+    or the frontend expert's COVER file of a run."""
     header, rows = parse_table(section(text, COVER_HEAD))
     if not header:
         return {}, []
@@ -264,7 +272,7 @@ def render_coverage(coverage, roles, total=None):
     head = ["Vùng"] + list(roles) + [LEVEL_HEAD, LAST]
     lines = ["## %s (%d%s vùng đã test)" % (COVER_HEAD, len(rows), "/%d" % total if total else ""), "",
              "`✓` đạt · `✗ #n` lỗi · `⛔` bị chặn đúng quyền · `·` chưa test · `—` không áp dụng · Mức: Prototype · Beta · "
-             "Production (ux chấm lần test đó)", "",
+             "Production (design chấm lần test đó)", "",
              "| %s |" % " | ".join(head), "|%s" % ("---|" * len(head))]
     for area, row in rows:
         last = "@%s %s" % (row["sha"][:7], row["date"]) if row.get("sha") else "—"
@@ -274,13 +282,14 @@ def render_coverage(coverage, roles, total=None):
 
 
 def cell_ticket(cell, tickets):
-    """`✗ qa:F3` → `✗ #45` once the finding has its ticket."""
+    """`✗ frontend:F3` → `✗ #45` once the finding has its ticket."""
     return FINDING_ID.sub(lambda m: tickets.get(m.group(0), m.group(0)), cell)
 
 
 def merge_coverage(state, run_text, sha, today, tickets=None, grades=None):
-    """qa's COVER table of this run into the campaign's map: a cell tested now replaces the old one, an untested cell keeps
-    it; the area's grade is the one ux gave this run, else the last. Returns (areas tested now, fixes ✓, fixes ✗)."""
+    """The frontend expert's COVER table of this run into the campaign's map: a cell tested now replaces the old one, an
+    untested cell keeps it; the area's grade is the one the design expert gave this run, else the last. Returns (areas
+    tested now, fixes ✓, fixes ✗)."""
     run, run_roles = coverage_of(run_text)
     roles = list(state.get("roles") or [])
     roles += [r for r in run_roles if r not in roles]
@@ -334,8 +343,9 @@ def render(slug, state, features, statuses, tickets, total=None):
 
     audited = [f for f in features if (state["features"].get(f["feature"]) or {}).get("sha")]
     done = sum(1 for f in features if statuses.get(f["feature"]) == "đạt")
-    lines = ["Chiến dịch audit-improve của `%s`: đi qua từng tính năng — qa test theo role trên staging, ux · product · arch "
-             "hội chẩn, biên tập thành ticket (cha + sub-issue), SA/DEV làm, xác minh lại. Lệnh: `/agentflow:audit-improve` "
+    lines = ["Chiến dịch audit-improve của `%s`: đi qua từng tính năng — chuyên gia frontend chạy flow và lái app theo role "
+             "trên staging, chuyên gia design và backend hội chẩn, mỗi người chấm checklist của mình và đưa phương án kèm "
+             "khuyến nghị; biên tập thành ticket (cha + sub-issue), SA/DEV làm, xác minh lại. Lệnh: `/agentflow:audit-improve` "
              "(mọi tính năng còn việc) · `--feature <tên>`. Agentflow-improve ghi issue này." % slug, "",
              "## Tính năng (%d/%d đã audit · %d đạt)" % (len(audited), len(features), done), "",
              "| Tính năng | Vùng | Trạng thái | Audit | Mức | Ticket |", "|---|---|---|---|---|---|"]
@@ -344,6 +354,13 @@ def render(slug, state, features, statuses, tickets, total=None):
         when = "%s @%s" % (e.get("date", ""), e["sha"][:7]) if e.get("sha") else "—"
         lines.append("| %s | %d | %s | %s | %s | %s |" % (f["feature"], len(f["areas"]), statuses.get(f["feature"], "chờ"), when,
                                                          e.get("ready") or "—", ticket_cell(e.get("tickets") or [])))
+    scored = [f["feature"] for f in features if (state["features"].get(f["feature"]) or {}).get("checks")]
+    if scored:
+        lines += ["", "## %s" % CHECKS_HEAD, "", "`đạt/kiểm được` · `✗` tiêu chí chưa đạt · `⋯` chưa kiểm được. Từng tiêu chí kèm "
+                  "bằng chứng: comment `Checklist <tính năng>` của issue này.", "",
+                  "| Tính năng | %s |" % " | ".join(EXPERT_HEAD[x] for x in EXPERTS), "|---|%s" % ("---|" * len(EXPERTS))]
+        lines += ["| %s | %s |" % (name, " | ".join(state["features"][name]["checks"].get(x) or "—" for x in EXPERTS))
+                  for name in scored]
     ledger = sorted(state["ledger"].items(), key=lambda kv: (SEV_ORDER.get(kv[1].get("sev"), 9), kv[0]))
     lines += ["", "## Sổ phát hiện", "", "| fp | sev | ticket |", "|---|---|---|"]
     lines += ["| `%s` | %s | %s |" % (fp, v.get("sev", ""), ("#%d" % v["ticket"]) if v.get("ticket") else v.get("state", "ghi nhận"))
@@ -534,8 +551,8 @@ def plan(bd, cfg, root, slug, issue, features, base_ref, feature=None, skip=()):
 
 
 def lenses_for(feats, imp):
-    wanted = imp["lenses"] if any(f["ui"] for f in feats) else [x for x in imp["lenses"] if x in ("qa", "arch")]
-    return wanted or ["qa"]
+    wanted = imp["lenses"] if any(f["ui"] for f in feats) else [x for x in imp["lenses"] if x in NO_SCREEN]
+    return wanted or [DRIVER]
 
 
 def make_action(kind, feats, why, lenses, state, areas=None):
@@ -557,7 +574,7 @@ def queue(features, statuses, changes, state, imp, churned):
     def action(kind, name, why, lenses):
         return make_action(kind, [by_name[name]], why, lenses, state)
 
-    out = [action("verify", n, "mọi ticket đã đóng — test lại vùng đã sửa", ["qa"])
+    out = [action("verify", n, "mọi ticket đã đóng — test lại vùng đã sửa", [DRIVER])
            for n in sorted(n for n, s in statuses.items() if s == "xác minh")]
     fresh = [n for n, s in statuses.items() if s == "chờ"]
     if fresh:
@@ -620,7 +637,7 @@ def cmd_next(a):
         write_json(os.path.join(d, "action.json"), {"kind": action["kind"], "feature": action["feature"], "sha": a.sha,
                                                     "lenses": action["lenses"], "map": os.path.abspath(a.map), "base": base})
         write_json(os.path.join(a.out, "run.json"), {"handed": handed + [action["feature"]]})
-        action["area_count"] = len(action.pop("areas"))  # the auditors read them in plan.json
+        action["area_count"] = len(action.pop("areas"))  # the experts read them in plan.json
         action.update(dir=d, max=imp["max_findings"])
         res.update(known_count=len(work["known"]), roles=work["plan"]["roles"], covered=work["plan"]["covered_before"],
                    total=work["plan"]["total"], missing_accounts=work["plan"]["missing_accounts"])
@@ -628,7 +645,7 @@ def cmd_next(a):
 
 
 def work_files(bd, slug, root, base_ref, action, ctx, amap):
-    """What the auditors read: plan.json (areas of this run in test order, why, their last cells per role and grade) and
+    """What the experts read: plan.json (areas of this run in test order, why, their last cells per role and grade) and
     known.md (fingerprints the campaign already filed or noted, of this run's features)."""
     state, nodes, features = ctx["state"], dict(ctx["nodes"]), ctx["features"]
     cover = state["coverage"]
@@ -687,7 +704,7 @@ LEVELS = ("prototype", "beta", "production")
 
 
 def worst_level(grades):
-    """The feature is as ready as its least ready area that ux graded (`agentflow-audit findings` → `ready`)."""
+    """The feature is as ready as its least ready area the design expert graded (`agentflow-audit findings` → `ready`)."""
     levels = [str(g.get("level") or "").lower() for g in grades or []]
     levels = [lv for lv in levels if lv in LEVELS]
     return min(levels, key=LEVELS.index) if levels else None
@@ -697,8 +714,8 @@ POINTS = {"S": 1, "M": 2, "L": 4}
 
 
 def standalone(findings):
-    """Each cao/vừa finding its own ticket, its body as the auditor wrote it: the editor did not run, or its tickets.md
-    did not pass `agentflow-audit tickets`."""
+    """Each cao/vừa finding its own ticket, its body as the expert wrote it (options, recommendation, the choice made):
+    the editor did not run, or its tickets.md did not pass `agentflow-audit tickets`."""
     return [{"key": f["id"], "title": f["title"], "type": f["type"], "sev": f["sev"], "effort": f["effort"],
              "platform": f["platform"], "roles": f["roles"], "fp": f["fp"], "ids": [f["id"]], "body": f["body"], "subs": []}
             for f in findings if SEV_ORDER.get(f["sev"], 9) <= 1]
@@ -797,9 +814,10 @@ def file_tickets(filer, campaign, tickets, sha):
     return by_finding, parents, out, None
 
 
-def apply_record(state, feature, kind, sha, today, ready=None, findings=(), tickets=None, dupes=None, parents=()):
+def apply_record(state, feature, kind, sha, today, ready=None, findings=(), tickets=None, dupes=None, parents=(), checks=None):
     """audit: the feature's audit is now; verify: its fixes were re-tested now. A finding's ticket (a sub-issue or a
-    standalone ticket) and each parent join the feature; a duplicate of an open issue (`dupes`) only goes into the ledger."""
+    standalone ticket) and each parent join the feature; a duplicate of an open issue (`dupes`) only goes into the ledger.
+    `checks` is each expert's checklist of this audit in one line (`agentflow-audit findings` → `checks`)."""
     tickets, dupes = tickets or {}, dupes or {}
     e = state["features"].setdefault(feature, {})
     if kind == "audit":
@@ -812,6 +830,8 @@ def apply_record(state, feature, kind, sha, today, ready=None, findings=(), tick
         e.setdefault("date", today)
     if ready:
         e["ready"] = ready
+    if checks:
+        e["checks"] = dict(e.get("checks") or {}, **checks)
     for number in parents:
         if number not in (e.get("tickets") or []):
             e.setdefault("tickets", []).append(number)
@@ -850,7 +870,21 @@ def read_text(path):
         with open(path, encoding="utf-8") as fh:
             return fh.read()
     except OSError:
-        return ""  # qa failed or ran static only: no coverage table this run
+        return ""  # the frontend expert failed or ran static only: no coverage table this run
+
+
+def checklist_comment(feature, sha, today, checks, score, cells):
+    """Every criterion of each expert with its result and what shows it; a broken one names the tickets filed for it."""
+    lines = ["### Checklist `%s` · @%s · %s" % (feature, (sha or "")[:7], today)]
+    for lens in EXPERTS:
+        rows = checks.get(lens)
+        if not rows:
+            continue
+        lines += ["", "**%s** — %s" % (EXPERT_HEAD[lens], score(rows)), "", "| Mã | Tiêu chí | Kết quả | Bằng chứng |", "|---|---|---|---|"]
+        for row in rows:
+            note = " ".join(cells.get(c, "`%s` (Sổ phát hiện)" % c) for c in row["cites"]) if row["mark"] == "✗" else row["note"]
+            lines.append("| %s | %s | %s | %s |" % (row["code"], row["name"], row["mark"], note.replace("|", "/")))
+    return "\n".join(lines)
 
 
 def cmd_file(a):
@@ -868,8 +902,9 @@ def cmd_file(a):
     kind = "verify" if act["kind"] == "verify" else "audit"
     if not cover and (kind == "verify" or not lens_files):
         emit({"campaign": issue["number"], "feature": act["feature"], "recorded": False,
-              "why": "qa không xong — lần chạy sau xác minh lại" if kind == "verify" else "không lăng kính nào xong"})
-    plan = audit().plan_tickets(a.dir, cfg)
+              "why": "frontend không xong — lần chạy sau xác minh lại" if kind == "verify" else "không chuyên gia nào xong"})
+    au = audit()
+    plan = au.plan_tickets(a.dir, cfg)
     findings, tickets, skipped, fallback = plan["findings"], plan["tickets"], plan["skipped"], None
     if plan["errors"] or not tickets:
         tickets, skipped = standalone(findings), []
@@ -878,7 +913,7 @@ def cmd_file(a):
     filer = Filer(bd, cfg, a.slug)
     by_finding, parents, made, error = file_tickets(filer, issue["number"], tickets, act["sha"]) if tickets else ({}, [], [], None)
     dupes = {s["id"]: s["dupe"] for s in skipped if s.get("dupe")}
-    cells = {}  # every id a ticket answers for, merged duplicates (`also`) included: `✗ qa:F2` in qa's table → `✗ #45`
+    cells = {}  # every id a ticket answers for, merged duplicates (`also`) included: `✗ frontend:F2` in the table → `✗ #45`
     for f in findings:
         number = by_finding.get(f["id"]) or dupes.get(f["id"])
         for fid in [f["id"]] + list(f.get("also") or []):
@@ -891,13 +926,22 @@ def cmd_file(a):
     before = sum(1 for r in state["coverage"].values() if tested(r))
     run_areas, ok, bad = merge_coverage(state, cover, act["sha"], today, cells,
                                         {g["area"]: g["level"] for g in plan.get("ready") or []}) if cover else ([], 0, 0)
+    checks = plan.get("checks") if kind == "audit" else None
+    scores = {lens: au.check_score(rows) for lens, rows in (checks or {}).items()}
     apply_record(state, act["feature"], kind, act["sha"], today, worst_level(plan.get("ready")), findings, by_finding, dupes,
-                 parents)
+                 parents, scores)
     statuses = write(bd, cfg, root, a.slug, issue, state, areas, act.get("base") or "origin/%s" % afconfig.base_branch(cfg))
+    if checks:
+        try:
+            bd.http("POST", "/repos/%s/issues/%d/comments" % (a.slug, issue["number"]),
+                    {"body": checklist_comment(act["feature"], act["sha"], today, checks, au.check_score, cells)})
+        except RuntimeError as err:
+            error = error or "comment checklist: %s" % str(err)[:200]
     after = sum(1 for r in state["coverage"].values() if tested(r))
     emit({"campaign": issue["number"], "feature": act["feature"], "recorded": True, "status": statuses.get(act["feature"]),
           "tickets": ["#%d%s" % (m["issue"], " (%s)" % " ".join("#%d" % n for n in m["subs"]) if m["subs"] else "") for m in made],
           "high": sum(1 for f in findings if f["sev"] == "cao" and f["id"] in by_finding), "fallback": fallback,
+          "checks": scores, "decided": sum(1 for f in findings if f.get("decision")),
           "dupes": ["#%d" % n for n in sorted(set(dupes.values()))],
           "noted": sum(1 for f in findings if f["id"] not in by_finding and f["id"] not in dupes), "tested": len(run_areas),
           "covered": [before, after, len(areas) or None], "verified": [ok, bad], "error": error,

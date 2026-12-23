@@ -9,7 +9,7 @@
   "plugins": [
     {
       "name": "agentflow",
-      "description": "Team agent PO · SA · DEV (kiêm automation test trên staging) chạy ticket trên GitHub Projects board tới cổng của người (chốt việc, QC tay, merge); /agentflow:audit-improve kiểm thử theo role cùng hội đồng UX, sản phẩm, kiến trúc qua từng tính năng, lên ticket cải tiến có bằng chứng và xác minh lại. Chạy nền không /loop, code từ origin trong worktree riêng, tối ưu token, tự học.",
+      "description": "Team agent PO · SA · DEV (kiêm automation test trên staging) chạy ticket trên GitHub Projects board tới cổng của người (chốt việc, QC tay, merge); /agentflow:audit-improve kiểm thử từng tính năng bằng ba chuyên gia (frontend + automation, product + design + motion, SA + backend) trên staging, lên ticket cải tiến có bằng chứng, phương án, khuyến nghị và xác minh lại. Chạy nền không /loop, code từ origin trong worktree riêng, tối ưu token, tự học.",
       "author": {
         "name": "Wem"
       },

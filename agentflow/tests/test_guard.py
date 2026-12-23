@@ -106,6 +106,24 @@ DISPATCH = [
     ("BLOCK", "python3 -c \"import os; os.system('gh workflow run release.yml')\""), ("BLOCK", "gh run rerun 9"), ("BLOCK", "gh run cancel 9"),
     ("BLOCK", "python3 -c \"import os; os.system('gh run cancel 9')\""),
 ]
+# The main session merges a PR and re-runs or cancels a run; a subagent, whatever its type, does not. No session merges a
+# branch without a PR, deletes the remote branch on the way, approves, force-pushes or pushes a protected branch.
+MAIN_SESSION = [
+    ("ALLOW", "gh pr merge 12 --merge"), ("ALLOW", "gh pr merge 12 --squash --delete-branch=false"), ("ALLOW", "bash -c 'gh pr merge 12'"), ("ALLOW", "gh pr merge --auto 12"),
+    ("ALLOW", "gh api -X PUT repos/o/r/pulls/12/merge"), ("ALLOW", "gh api graphql -f query='mutation{mergePullRequest(input:{}){clientMutationId}}'"),
+    ("ALLOW", "gh run rerun 9 --failed"), ("ALLOW", "gh run cancel 9"), ("ALLOW", "gh api -X POST repos/o/r/actions/runs/9/rerun"),
+    ("BLOCK", "gh pr merge 12 --delete-branch"), ("BLOCK", "gh pr merge 12 -d"), ("BLOCK", "gh pr merge 12 -sd"), ("BLOCK", "gh api repos/o/r/merges -f base=master -f head=x"),
+    ("BLOCK", "gh api graphql -f query='mutation{mergeBranch(input:{}){clientMutationId}}'"), ("BLOCK", "gh pr review 12 --approve"),
+    ("BLOCK", "git push origin HEAD:master"), ("BLOCK", "git push --force origin feat/1-x"), ("BLOCK", "gh repo delete o/r --yes"),
+    ("BLOCK", "gh workflow run staging.yml"), ("BLOCK", "gh pr merge 12; cat .env"),
+]
+MAIN_SESSION_MCP = [
+    ("ALLOW", "merge_pull_request", {"pullNumber": 3}), ("ALLOW", "enable_pr_auto_merge", {}),
+    ("ALLOW", "actions_run_trigger", {"method": "rerun_failed_jobs", "run_id": 9}), ("ALLOW", "actions_run_trigger", {"method": "cancel_workflow_run", "run_id": 9}),
+    ("BLOCK", "actions_run_trigger", {"method": "delete_workflow_run_logs", "run_id": 9}),
+    ("BLOCK", "actions_run_trigger", {"method": "run_workflow", "workflow_id": "staging.yml", "ref": "staging"}),
+    ("BLOCK", "pull_request_review_write", {"event": "APPROVE"}),
+]
 PUSH_TRICKS = [
     "git push origin :staging", "git push origin :feat/1", "git push --prune origin", "git push --mirror origin", "git push --all origin",
     "git push origin HEAD:heads/master", "B=master; git push origin $B", 'git push origin "$BRANCH"', "git push origin $(git rev-parse --abbrev-ref HEAD):master",
@@ -401,7 +419,18 @@ ROLES = [  # role, want, tool, input
     ("audit", "ALLOW", "Bash", {"command": "echo x > /tmp/af-audit-r.log"}),
     ("audit", "ALLOW", "Bash", {"command": "cp /tmp/af-0-e2e/web/out/audit-cart-admin-empty.png /tmp/af-audit-r-202611271200/evidence/"}),
     ("audit", "BLOCK", "Bash", {"command": "cp /tmp/af-0-e2e/web/out/a.png web/src/assets/"}),
-    ("audit", "ALLOW", "Bash", {"command": "cd .claude/worktrees/af-audit && agentflow-audit findings /tmp/af-audit-r/qa.md /tmp/af-audit-r/ux.md"}),
+    ("audit", "ALLOW", "Bash", {"command": "cd .claude/worktrees/af-audit && agentflow-audit findings /tmp/af-audit-r/pay/findings/frontend.md /tmp/af-audit-r/pay/findings/backend.md"}),
+    # an expert of the audit holds a device, runs a flow on it with a role's accounts, records it, calls the staging API
+    ("audit", "ALLOW", "Bash", {"command": "agentflow-e2e drive --issue 0 --name frontend --dir .claude/worktrees/af-audit/web --open"}),
+    ("audit", "ALLOW", "Bash", {"command": "agentflow-e2e drive --issue 0 --name design --dir .claude/worktrees/af-audit/web --out /tmp/af-audit-r-202612231100/pay/evidence "
+                                           "--env-file secret/app.env --record audit-pay-open .maestro/_audit/pay.yaml"}),
+    ("audit", "ALLOW", "Bash", {"command": "agentflow-e2e drive --issue 0 --name design --close"}),
+    ("audit", "ALLOW", "Bash", {"command": "( set -a; . secret/app.env; set +a; curl -sS -o /tmp/af-audit-backend.json -w '%{http_code} %{time_total}\\n' "
+                                           "-H \"Authorization: Bearer $E2E_MEMBER_TOKEN\" https://staging.example.com/api/orders ) "
+                                           ">> /tmp/af-audit-r-202612231100/pay/evidence/api-pay-member.log 2>&1"}),
+    ("audit", "ALLOW", "Bash", {"command": "curl -sS -X POST -H 'Idempotency-Key: af-audit-1' -d '{\"note\":\"af-audit-x\"}' https://staging.example.com/api/orders"}),
+    ("audit", "BLOCK", "Bash", {"command": "( set -a; . secret/app.env; set +a; echo $E2E_MEMBER_PASSWORD )"}),
+    ("audit", "BLOCK", "Bash", {"command": "cat secret/app.env >> /tmp/af-audit-r-202612231100/pay/evidence/api-pay-member.log"}),
     ("audit", "ALLOW", "Bash", {"command": "cd .claude/worktrees/af-audit && agentflow-audit tickets /tmp/af-audit-r-202612191100/auth"}),
     ("audit", "ALLOW", "Write", {"file_path": "/tmp/af-audit-r-202612191100/auth/tickets.md"}),
     ("audit", "BLOCK", "Bash", {"command": "git commit -m x"}),
@@ -459,8 +488,10 @@ SECRETS_ONLY_BLOCK = [
 ]
 
 
-def run(tool, tool_input, cwd, agent_type=None):
+def run(tool, tool_input, cwd, agent_type=None, agent_id=None):
     payload = {"tool_name": tool, "tool_input": tool_input, "cwd": cwd}
+    if agent_id:
+        payload["agent_id"] = agent_id
     if agent_type:
         payload["agent_type"] = agent_type
     return subprocess.run([sys.executable, "-I", GUARD], input=json.dumps(payload), capture_output=True, text=True, timeout=15)
@@ -496,14 +527,27 @@ class GuardCase(unittest.TestCase):
     def tearDownClass(cls):
         cls.tmp.cleanup()
 
-    def want(self, want, tool, ti, cwd=None, agent_type=None):
-        res = run(tool, ti, cwd or self.repo, agent_type)
+    def want(self, want, tool, ti, cwd=None, agent_type=None, agent_id=None):
+        res = run(tool, ti, cwd or self.repo, agent_type, agent_id)
         self.assertEqual(res.returncode, 2 if want == "BLOCK" else 0, "%s %s %s: %s" % (want, tool, json.dumps(ti, ensure_ascii=False), res.stderr))
 
-    def table(self, rows):
+    def table(self, rows, agent_id="helper"):
+        """Rows run as a subagent without a role: every rule but those of a role applies to it."""
         for want, cmd in rows:
             with self.subTest(cmd):
-                self.want(want, "Bash", {"command": cmd})
+                self.want(want, "Bash", {"command": cmd}, agent_id=agent_id)
+
+    def test_main_session_merges_and_reruns(self):
+        self.table(MAIN_SESSION, agent_id=None)
+        for want, tool, ti in MAIN_SESSION_MCP:
+            with self.subTest("%s %s" % (tool, ti)):
+                self.want(want, "mcp__plugin_agentflow_github__" + tool, ti)
+
+    def test_agents_of_the_flow_neither_merge_nor_rerun(self):
+        for role in ("sa", "dev", "audit"):
+            for cmd in ("gh pr merge 12", "gh run rerun 9", "gh run cancel 9"):
+                with self.subTest("%s %s" % (role, cmd)):
+                    self.want("BLOCK", "Bash", {"command": cmd}, agent_type="agentflow:" + role)
 
     def test_direct_commands(self):
         self.table(DIRECT)
@@ -573,12 +617,48 @@ class GuardCase(unittest.TestCase):
     def test_mcp(self):
         for want, tool, ti in MCP:
             with self.subTest("%s %s" % (tool, ti)):
-                self.want(want, tool, ti)
+                self.want(want, tool, ti, agent_id="helper")
 
     def test_secret_value_in_write(self):
         self.want("BLOCK", "Write", {"file_path": "src/a.ts", "content": "const t = '%s'" % FAKE_PAT})
         self.want("BLOCK", "Edit", {"file_path": "src/a.ts", "new_string": "-----BEGIN RSA PRIVATE KEY-----"})
         self.want("ALLOW", "Write", {"file_path": "src/a.ts", "content": "const t = process.env.GITHUB_TOKEN"})
+
+    def test_maestro_mcp_drives_only_a_held_device(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        folder = os.path.join(tmp.name, "af-0-drive", "frontend")
+        os.makedirs(folder)
+
+        def hold(**state):
+            with open(os.path.join(folder, "drive.json"), "w", encoding="utf-8") as fh:
+                json.dump(dict({"device": "SIM-1", "held": True, "until": time.time() + 60, "pid": os.getpid()}, **state), fh)
+
+        def call(name, ti, agent_type="agentflow:audit"):
+            payload = {"tool_name": "mcp__plugin_agentflow_maestro__" + name, "tool_input": ti, "cwd": self.repo}
+            if agent_type:
+                payload["agent_type"] = agent_type
+            res = subprocess.run([sys.executable, "-I", GUARD], input=json.dumps(payload), capture_output=True, text=True, timeout=15,
+                                 env=dict(os.environ, AGENTFLOW_E2E_TMP=tmp.name))
+            return "BLOCK" if res.returncode == 2 else "ALLOW", res.stderr
+
+        verdict, why = call("run", {"device_id": "SIM-1", "yaml": "- back"})
+        self.assertEqual(verdict, "BLOCK")  # nothing holds the device: a run of another ticket may be on it
+        self.assertIn("drive --issue", why)
+        hold()
+        for name, ti, want in (("run", {"device_id": "SIM-1", "yaml": "- back"}, "ALLOW"), ("inspect_screen", {"device_id": "SIM-1"}, "ALLOW"),
+                               ("take_screenshot", {"device_id": "SIM-2"}, "BLOCK"), ("run", {"yaml": "- back"}, "BLOCK"),
+                               ("list_devices", {}, "ALLOW"), ("cheat_sheet", {}, "ALLOW")):
+            with self.subTest(name=name, ti=ti):
+                self.assertEqual(call(name, ti)[0], want)
+        self.assertEqual(call("run", {"device_id": "SIM-1", "yaml": "- back"}, agent_type="agentflow:dev")[0], "ALLOW")
+        self.assertEqual(call("take_screenshot", {"device_id": "SIM-2"}, agent_type=None)[0], "ALLOW")  # the person's own session
+        hold(until=time.time() - 1)
+        self.assertEqual(call("inspect_screen", {"device_id": "SIM-1"})[0], "BLOCK")  # the session ran out
+        hold(pid=2 ** 22 + 7)
+        self.assertEqual(call("inspect_screen", {"device_id": "SIM-1"})[0], "BLOCK")  # its holder is gone
+        hold(held=False)
+        self.assertEqual(call("inspect_screen", {"device_id": "SIM-1"})[0], "BLOCK")  # a run had the device: never held
 
     def test_roles(self):
         for role, want, tool, ti in ROLES:
@@ -902,14 +982,14 @@ class GuardCase(unittest.TestCase):
         return isinstance(value, str) and ("secret/" in value or "settings.local" in value)
 
     def test_secrets_only_mode_comes_from_the_environment(self):
-        payload = json.dumps({"tool_name": "Bash", "tool_input": {"command": "gh pr merge 1"}, "cwd": self.repo})
+        payload = json.dumps({"tool_name": "Bash", "tool_input": {"command": "git push --force origin feat/1"}, "cwd": self.repo})
         for value, code in (("secrets", 0), ("", 2), ("off", 2)):
             with self.subTest(value):
                 res = subprocess.run([sys.executable, "-I", GUARD], input=payload, capture_output=True, text=True, timeout=15, env=dict(os.environ, AGENTFLOW_GUARD=value))
                 self.assertEqual(res.returncode, code, res.stderr)
 
     def test_block_message_reaches_claude(self):
-        res = run("Bash", {"command": "gh pr merge 1"}, self.repo)
+        res = run("Bash", {"command": "git push --force origin feat/1"}, self.repo)
         self.assertIn("AgentFlow guard", res.stderr)
 
     def test_broken_stdin_does_not_crash(self):

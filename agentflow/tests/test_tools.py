@@ -11,6 +11,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import urllib.request
 
@@ -1049,6 +1050,267 @@ class E2E(RepoCase):
         self.assertIn("error: x", out["tail"])
 
 
+DRIVE_MAESTRO = """#!/usr/bin/env python3
+# `maestro --device D test … FLOW` (a flow named *bad* fails) and `maestro --device D hierarchy`.
+import json, os, sys
+args = sys.argv[1:]
+with open(os.environ["FAKE_DRIVE_LOG"], "a") as fh:
+    fh.write(json.dumps({"maestro": args, "password": os.environ.get("MAESTRO_PASSWORD")}) + "\\n")
+if "hierarchy" in args:
+    print("Running on device")
+    print(json.dumps({"attributes": {}, "children": [
+        {"attributes": {"resource-id": "pay_submit", "text": "Thanh toán", "bounds": "[0,900][390,960]", "clickable": "true"}, "children": []},
+        {"attributes": {"resource-id": "", "text": "", "bounds": "[0,0][390,844]"}, "children": [
+            {"attributes": {"accessibilityText": "Đóng", "bounds": "[340,50][380,90]", "enabled": "false"}, "children": []}]}]}))
+    sys.exit(0)
+flow = args[-1]
+if "bad" in flow:
+    print('Assert that id: pay_done is visible... FAILED')
+    sys.exit(1)
+print("[Passed] " + flow)
+"""
+DRIVE_XCRUN = """#!/usr/bin/env python3
+# `xcrun simctl`: two booted simulators; screenshot writes a file; recordVideo writes one when interrupted.
+import json, os, signal, sys, time
+args = sys.argv[2:]
+if args[0] == "list":
+    print(json.dumps({"devices": {"com.apple.CoreSimulator.SimRuntime.iOS-27-2": [
+        {"udid": "SIM-1", "name": "iPhone 18", "state": "Booted"}, {"udid": "SIM-2", "name": "agentflow-2", "state": "Booted"}]}}))
+elif args[0] == "io" and args[2] == "screenshot":
+    open(args[3], "wb").write(b"png")
+elif args[0] == "io" and args[2] == "recordVideo":
+    def done(*_):
+        open(args[-1], "wb").write(b"mp4")
+        sys.exit(0)
+    signal.signal(signal.SIGINT, done)
+    time.sleep(60)
+"""
+DRIVE_FFMPEG = """#!/usr/bin/env python3
+# ffmpeg as video_report calls it: freezedetect lines on stderr, or one sheet per `-frames:v`.
+import sys
+args = sys.argv[1:]
+if "null" in args:
+    sys.stderr.write("  Duration: 00:00:02.60, start: 0.000000\\n[freezedetect @ 0x1] lavfi.freezedetect.freeze_start: 0\\n"
+                     "[freezedetect @ 0x1] lavfi.freezedetect.freeze_duration: 1\\n[freezedetect @ 0x1] lavfi.freezedetect.freeze_end: 1\\n"
+                     "[freezedetect @ 0x1] lavfi.freezedetect.freeze_start: 1.4\\n")
+else:
+    open(args[-1] % 1, "wb").write(b"png")
+"""
+
+
+class Drive(RepoCase):
+    """agentflow-e2e drive: an expert of the audit holds one device, runs a flow on it, looks and records."""
+
+    write = Style.write
+
+    def setUp(self):
+        super().setUp()
+        self.out = tempfile.TemporaryDirectory()
+        self.addCleanup(self.out.cleanup)
+        fake = os.path.join(self.out.name, "bin")
+        os.makedirs(fake)
+        for name, text in (("maestro", DRIVE_MAESTRO), ("xcrun", DRIVE_XCRUN), ("ffmpeg", DRIVE_FFMPEG)):
+            with open(os.path.join(fake, name), "w", encoding="utf-8") as fh:
+                fh.write(text)
+            os.chmod(os.path.join(fake, name), 0o755)
+        self.log = os.path.join(self.out.name, "calls.log")
+        self.env = {"AGENTFLOW_E2E_TMP": self.out.name, "PATH": fake + ":/usr/bin:/bin", "FAKE_DRIVE_LOG": self.log}
+        self.write("agentflow.yaml", E2E_CONFIG)
+        self.write("mobile/.maestro/_audit/pay.yaml", "appId: x\n---\n- tapOn:\n    id: pay_submit\n")
+        self.write("mobile/.maestro/_audit/bad.yaml", "appId: x\n---\n- assertVisible:\n    id: pay_done\n")
+        self.write("secret/mobile.env", "E2E_MEMBER_EMAIL=m@x\nMAESTRO_PASSWORD=hunter2\n")
+        self.addCleanup(self.drive, "--name", "frontend", "--close")
+
+    def drive(self, *args, code=0):
+        res = tool("agentflow-e2e", "drive", "--issue", "0", *args, cwd=self.repo, env=self.env)
+        self.assertEqual(res.returncode, code, res.stdout + res.stderr)
+        return json.loads(res.stdout)
+
+    def calls(self):
+        with open(self.log, encoding="utf-8") as fh:
+            return [json.loads(line) for line in fh]
+
+    def test_a_flow_needs_the_device_held_first(self):
+        out = self.drive("--name", "frontend", "--dir", "mobile", ".maestro/_audit/pay.yaml", code=3)
+        self.assertIn("--open", out["error"])
+        self.write("web/.maestro/home.yaml", "url: x\n---\n- launchApp\n")
+        self.assertIn("Chrome", self.drive("--name", "design", "--dir", "web", "--open", code=3)["error"])  # a web surface has no device
+
+    def test_open_holds_the_device_against_runs_and_other_sessions(self):
+        held = self.drive("--name", "frontend", "--dir", "mobile", "--open")
+        self.assertEqual((held["device"], held["platform"], held["minutes"]), ("SIM-1", "ios", 15))
+        with open(os.path.join(self.out.name, "af-device-SIM-1.lock"), encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "#0 drive frontend")
+        again = self.drive("--name", "frontend", "--dir", "mobile", "--open")
+        self.assertEqual((again["device"], again["held"]), ("SIM-1", "đang giữ từ trước"))
+        busy = self.drive("--name", "design", "--dir", "mobile", "--open", code=4)
+        self.assertEqual(busy["busy"], "#0 drive frontend")
+        other = self.drive("--name", "design", "--dir", "mobile", "--device", "SIM-2", "--open")  # another device is free
+        self.assertEqual(other["device"], "SIM-2")
+        self.drive("--name", "design", "--close")
+        self.assertEqual(self.drive("--name", "frontend", "--close")["closed"], "frontend")
+        deadline = time.time() + 5
+        while time.time() < deadline:  # the holder ends within a second of its state going away
+            res = tool("agentflow-e2e", "drive", "--issue", "0", "--name", "design", "--dir", "mobile", "--open", cwd=self.repo, env=self.env)
+            if res.returncode == 0:
+                break
+            time.sleep(0.3)
+        self.assertEqual(json.loads(res.stdout)["device"], "SIM-1")
+        self.drive("--name", "design", "--close")
+
+    def test_run_a_flow_then_look_at_the_screen(self):
+        self.drive("--name", "frontend", "--dir", "mobile", "--open")
+        proof = os.path.join(self.out.name, "evidence")
+        out = self.drive("--name", "frontend", "--dir", "mobile", "--out", proof, "--env-file", "secret/mobile.env", "--shot",
+                         "audit-pay-member-default", "--tree", ".maestro/_audit/pay.yaml")
+        self.assertEqual((out["flow"]["exit"], out["shot"]), (0, os.path.join(os.path.realpath(proof), "audit-pay-member-default.png")))
+        self.assertEqual(out["tree"]["elements"], [
+            {"id": "pay_submit", "text": "Thanh toán", "bounds": "[0,900][390,960]", "clickable": True},
+            {"label": "Đóng", "bounds": "[340,50][380,90]", "disabled": True}])
+        test = next(c for c in self.calls() if "test" in c["maestro"])
+        self.assertEqual(test["maestro"][:3], ["--device", "SIM-1", "test"])
+        self.assertIn("E2E_MEMBER_EMAIL=m@x", test["maestro"])
+        self.assertEqual(test["password"], "hunter2")  # a MAESTRO_* value goes by the environment, not by -e
+        self.assertNotIn("hunter2", json.dumps(test["maestro"]) + json.dumps(out))
+        failed = self.drive("--name", "frontend", "--dir", "mobile", ".maestro/_audit/bad.yaml", code=1)
+        self.assertIn("pay_done is visible... FAILED", failed["flow"]["failed"])
+        self.assertEqual(self.drive("--name", "frontend", "--dir", "mobile", "nope.yaml", code=3)["missing"], ["nope.yaml"])
+
+    def test_record_gives_the_video_its_frames_and_where_it_moves(self):
+        self.drive("--name", "frontend", "--dir", "mobile", "--open")
+        proof = os.path.realpath(os.path.join(self.out.name, "evidence"))
+        out = self.drive("--name", "frontend", "--dir", "mobile", "--out", proof, "--record", "audit-pay-open", ".maestro/_audit/pay.yaml")
+        self.assertEqual(out["video"], os.path.join(proof, "audit-pay-open.mp4"))
+        self.assertEqual(out["sheets"], [os.path.join(proof, "audit-pay-open-sheet-1.png")])
+        self.assertEqual([out["seconds"], out["step_ms"], out["cols"]], [2.6, 100, 8])
+        self.assertEqual(out["moves"], [{"at": 1.0, "ms": 400}])  # still, 400 ms of movement, still to the end
+        self.assertIn("thêm flow", self.drive("--name", "frontend", "--dir", "mobile", "--record", "x", code=3)["error"])
+
+    def test_without_ffmpeg_the_video_is_all_there_is(self):
+        os.remove(os.path.join(self.out.name, "bin", "ffmpeg"))
+        self.drive("--name", "frontend", "--dir", "mobile", "--open")
+        out = self.drive("--name", "frontend", "--dir", "mobile", "--record", "clip", ".maestro/_audit/pay.yaml")
+        self.assertTrue(out["video"].endswith("clip.mp4"))
+        self.assertIn("thiếu ffmpeg", out["frames"])
+        self.assertNotIn("sheets", out)
+
+
+MCP_MAESTRO = """#!/usr/bin/env python3
+# `maestro mcp --no-viewer`: an MCP server over stdio. Every start is one line in $FAKE_MCP_STARTS.
+import json, os, sys
+assert sys.argv[1:] == ["mcp", "--no-viewer"], sys.argv
+with open(os.environ["FAKE_MCP_STARTS"], "a") as fh:
+    fh.write("start\\n")
+print("Maestro MCP starting", flush=True)  # not JSON: the launcher skips it
+for line in sys.stdin:
+    msg = json.loads(line)
+    method, ident = msg.get("method"), msg.get("id")
+    if method == "initialize":
+        result = {"protocolVersion": msg["params"]["protocolVersion"], "capabilities": {"tools": {"listChanged": True}},
+                  "serverInfo": {"name": "maestro", "version": "1.0.0"}, "instructions": "long text for every session"}
+    elif method == "tools/list":
+        result = {"tools": [{"name": n, "inputSchema": {"type": "object"}} for n in ("list_devices", "run", "inspect_screen", "run_on_cloud",
+                                                                                   "open_maestro_viewer", "take_screenshot", "cheat_sheet")]}
+    elif method == "tools/call":
+        if msg["params"]["name"] == "run" and msg["params"]["arguments"].get("yaml") == "die":
+            sys.exit(1)
+        result = {"content": [{"type": "text", "text": "ran %s on %s" % (msg["params"]["name"], msg["params"]["arguments"].get("device_id"))}]}
+    else:
+        continue
+    print(json.dumps({"jsonrpc": "2.0", "id": ident, "result": result}), flush=True)
+"""
+
+
+class MaestroMcp(unittest.TestCase):
+    """scripts/maestro-mcp.py: Maestro's MCP server, started at the first tool call, local tools only."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.fake = os.path.join(self.tmp.name, "bin")
+        os.makedirs(self.fake)
+        self.starts = os.path.join(self.tmp.name, "starts")
+        self.env = {"AGENTFLOW_E2E_TMP": self.tmp.name, "FAKE_MCP_STARTS": self.starts, "HOME": self.tmp.name,
+                    "PATH": self.fake + ":/usr/bin:/bin"}
+
+    def install(self):
+        with open(os.path.join(self.fake, "maestro"), "w", encoding="utf-8") as fh:
+            fh.write(MCP_MAESTRO)
+        os.chmod(os.path.join(self.fake, "maestro"), 0o755)
+
+    def started(self):
+        if not os.path.exists(self.starts):
+            return 0
+        with open(self.starts, encoding="utf-8") as fh:
+            return len(fh.read().split())
+
+    def session(self, *calls):
+        """One Claude Code session: the handshake, the tool list, then `calls` → the answers by id."""
+        messages = [{"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                     "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}}},
+                    {"jsonrpc": "2.0", "method": "notifications/initialized"}, {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}]
+        for n, (name, arguments) in enumerate(calls):
+            messages.append({"jsonrpc": "2.0", "id": 10 + n, "method": "tools/call", "params": {"name": name, "arguments": arguments}})
+        proc = subprocess.Popen([sys.executable, "-I", os.path.join(ROOT, "scripts", "maestro-mcp.py")], stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=self.env)
+        self.addCleanup(proc.wait)
+        self.addCleanup(proc.stdout.close)
+        self.addCleanup(proc.stderr.close)
+        answers = {}
+        wanted = {m["id"] for m in messages if "id" in m}
+        for message in messages:
+            proc.stdin.write(json.dumps(message) + "\n")
+        proc.stdin.flush()
+        while wanted - set(answers):  # stdin stays open while calls are out, as a client's does
+            line = proc.stdout.readline()
+            if not line:
+                break
+            answer = json.loads(line)
+            answers[answer["id"]] = answer
+        proc.stdin.close()
+        self.assertEqual(proc.wait(timeout=20), 0, proc.stderr.read())
+        self.assertEqual(set(answers), wanted)
+        return answers
+
+    def test_without_maestro_the_server_has_no_tools(self):
+        out = self.session(("inspect_screen", {"device_id": "SIM-1"}))
+        self.assertEqual(out[1]["result"]["protocolVersion"], "2025-06-18")
+        self.assertEqual(out[2]["result"], {"tools": []})
+        self.assertIn("thiếu Maestro CLI", out[10]["error"]["message"])
+
+    def test_maestro_starts_at_the_first_call_and_only_local_tools_pass(self):
+        self.install()
+        first = self.session()
+        names = [t["name"] for t in first[2]["result"]["tools"]]
+        self.assertEqual(names, ["list_devices", "run", "inspect_screen", "take_screenshot", "cheat_sheet"])  # no cloud upload, no viewer
+        self.assertEqual(first[1]["result"]["serverInfo"]["name"], "maestro")
+        self.assertNotIn("instructions", first[1]["result"])  # nothing for the context of every session
+        self.assertEqual(self.started(), 1)  # the one time this machine asks Maestro what it offers
+        again = self.session()
+        self.assertEqual((again[1], again[2]), (first[1], first[2]))
+        self.assertEqual(self.started(), 1)  # a session that calls no tool starts no JVM
+        out = self.session(("inspect_screen", {"device_id": "SIM-1"}), ("run_on_cloud", {"app_file": "a.apk", "flows": "f"}),
+                           ("take_screenshot", {"device_id": "SIM-1"}))
+        self.assertEqual(out[10]["result"]["content"][0]["text"], "ran inspect_screen on SIM-1")
+        self.assertIn("không mở cho agent", out[11]["error"]["message"])
+        self.assertEqual(out[12]["result"]["content"][0]["text"], "ran take_screenshot on SIM-1")
+        self.assertEqual(self.started(), 2)
+
+    def test_a_new_maestro_binary_is_asked_again(self):
+        self.install()
+        self.session()
+        with open(os.path.join(self.fake, "maestro"), "a", encoding="utf-8") as fh:
+            fh.write("# upgraded\n")
+        self.session()
+        self.assertEqual(self.started(), 2)
+
+    def test_a_call_maestro_died_on_is_answered(self):
+        self.install()
+        self.session()
+        out = self.session(("run", {"device_id": "SIM-1", "yaml": "die"}))
+        self.assertIn("đã thoát", out[10]["error"]["message"])
+
+
 AUDIT_CONFIG = """schema: 5
 labels:
   platform: {web: "platform:web", mobile: "platform:mobile"}
@@ -1076,60 +1338,86 @@ AUDIT_FILES = {
     "web/.maestro/profile.yaml": "url: ${STAGING_URL}\n---\n- tapOn: \"Profile\"\n- tapOn:\n    point: \"50%,50%\"\n    optional: true\n",
     "web/.maestro/config.yaml": "flows:\n  - \"*.yaml\"\n",
 }
-QA_FINDINGS = """# audit qa · o/r @abc1234 · 2026-11-24
+FE_FINDINGS = """# audit frontend · o/r @abc1234 · 2026-11-24
 Phạm vi: web · Đã chạy: 2 flow · Không chạy được: mobile (không có thiết bị)
 
 ## F1. Báo lỗi khi bấm thanh toán lúc mất mạng
-- fp: qa/checkout/offline-no-feedback
+- fp: frontend/checkout/offline-no-feedback
+- check: FE3
 - type: Bug
 - sev: cao
 - effort: S
 - platform: web
+- verify: tái hiện
 - evidence: audit-checkout-offline.png (state: bấm Thanh toán, mất mạng)
 
 ### Các bước tái hiện
 1. Đăng nhập, thêm hàng, tắt mạng, bấm Thanh toán
+### Phương án
+- A: Bắt lỗi mạng ở `pay()` rồi hiện banner thử lại — lợi: sửa đúng gốc · giá: 1 file · effort S
+### Khuyến nghị
+A — lỗi bị nuốt ở đúng một chỗ
 ### Tiêu chí nghiệm thu
 - [ ] Khi mất mạng và bấm Thanh toán, thì người dùng thấy thông báo thử lại trong 1 giây
 
 ## F2. Phủ automation cho luồng hồ sơ
-- fp: qa/profile/no-flow
+- fp: frontend/profile/no-flow
+- check: FE11
 - type: Task
 - sev: thấp
 - effort: M
-- evidence: profile.yaml: no_assert, optional, point
+- verify: code
+- evidence: web/.maestro/profile.yaml:3 — no_assert, optional, point
 
+### Phương án
+- A: Viết lại flow hồ sơ bằng id và assert — lợi: bắt được lỗi lưu · giá: gắn id ở màn hồ sơ · effort M
+- B: Chỉ thêm assert vào flow đang có — lợi: nhanh · rủi ro: vẫn chọn bằng toạ độ · effort S
+### Khuyến nghị
+A — flow chọn bằng toạ độ gãy mỗi lần đổi bố cục
 ### Tiêu chí nghiệm thu
 - [ ] Flow hồ sơ assert tên người dùng sau khi lưu
 
 ## F3. Báo lỗi khi bấm thanh toán lúc mất mạng (lặp)
-- fp: qa/checkout/offline-no-feedback
+- fp: frontend/checkout/offline-no-feedback
+- check: FE3
 - type: Bug
 - sev: vừa
 - effort: S
-- evidence: lần chạy thứ hai
+- verify: tái hiện
+- evidence: audit-checkout-offline-2.png — lần chạy thứ hai
 
+### Phương án
+- A: như F1
+### Khuyến nghị
+A — như F1
 ### Tiêu chí nghiệm thu
 - [ ] như F1
 
 ## Ngoài danh sách
 - 4 mục thấp về khoảng cách chữ
 """
-ARCH_FINDINGS = """# audit arch · o/r @abc1234 · 2026-11-24
+BE_FINDINGS = """# audit backend · o/r @abc1234 · 2026-11-24
 
 ## F1. Cắt vòng phụ thuộc giữa giỏ hàng và thanh toán
-- fp: arch/features-cart-pay/cycle
+- fp: backend/features-cart-pay/cycle
+- check: BE13
 - type: Task
 - sev: vừa
 - effort: M
-- evidence: scan cycles: web/src/features/cart ↔ web/src/features/pay
+- verify: code
+- evidence: web/src/features/cart/cart.ts:1 — scan cycles: cart ↔ pay
 - regressed: #12
 
+### Phương án
+- A: Tách phần dùng chung sang module `order` — lợi: hết vòng · giá: 4 file · effort M
+- B: Đảo chiều import bằng callback — lợi: 1 file · rủi ro: khó đọc · effort S
+### Khuyến nghị
+A — vòng nằm ở hotspot, callback chỉ giấu phụ thuộc
 ### Tiêu chí nghiệm thu
 - [ ] `agentflow-audit scan web` không còn cycle cart ↔ pay
 
 ## F2. Mục viết sai
-- fp: Arch/Bad Line 12
+- fp: Backend/Bad Line 12
 - type: Chore
 - sev: urgent
 - effort: XL
@@ -1226,70 +1514,150 @@ class Audit(RepoCase):
         self.assertEqual(sorted(spec["issues"]), ["hard_wait", "no_assert", "only", "xpath_or_nth"])
 
     def test_findings_merge_rank_and_report_errors(self):
-        self.write("out/qa.md", QA_FINDINGS)
-        self.write("out/arch.md", ARCH_FINDINGS)
-        out = json.loads(self.audit("findings", "out/qa.md", "out/arch.md", code=1))
-        self.assertEqual([f["id"] for f in out["findings"]], ["qa:F1", "arch:F1", "qa:F2"])
-        self.assertEqual(out["findings"][0]["also"], ["qa:F3"])  # same fp twice: the higher sev stays
+        self.write("out/frontend.md", FE_FINDINGS)
+        self.write("out/backend.md", BE_FINDINGS)
+        out = json.loads(self.audit("findings", "out/frontend.md", "out/backend.md", code=1))
+        self.assertEqual([f["id"] for f in out["findings"]], ["frontend:F1", "backend:F1", "frontend:F2"])
+        self.assertEqual(out["findings"][0]["also"], ["frontend:F3"])  # same fp twice: the higher sev stays
         self.assertEqual(out["findings"][0]["platform"], ["web"])
         self.assertEqual(out["findings"][1]["regressed"], "#12")
         self.assertEqual(out["by_sev"], {"cao": 1, "vừa": 1, "thấp": 1})
+        self.assertEqual(out["by_verify"], {"tái hiện": 1, "code": 2})
         self.assertNotIn("body", out["findings"][0])
         [error] = out["errors"]
-        self.assertEqual(error["id"], "arch:F2")
-        for part in ("type phải", "sev phải", "effort phải", "fp `Arch/Bad Line 12`", "platform desktop", "thiếu tiêu chí"):
+        self.assertEqual(error["id"], "backend:F2")
+        for part in ("type phải", "sev phải", "effort phải", "fp `Backend/Bad Line 12`", "platform desktop", "thiếu tiêu chí",
+                     "thiếu `- check:`", "thiếu `- verify:`", "### Phương án", "### Khuyến nghị"):
             self.assertIn(part, error["error"])
 
     def test_findings_body_is_the_ticket_only(self):
-        self.write("out/qa.md", QA_FINDINGS)
-        body = self.audit("findings", "out/qa.md", "--body", "qa:F2")
-        self.assertTrue(body.startswith("### Tiêu chí nghiệm thu"))
+        self.write("out/frontend.md", FE_FINDINGS)
+        body = self.audit("findings", "out/frontend.md", "--body", "frontend:F2")
+        self.assertTrue(body.startswith("### Phương án"))
         self.assertNotIn("Ngoài danh sách", body)
         self.assertNotIn("- fp:", body)
-        self.assertEqual(json.loads(self.audit("findings", "out/qa.md", "--body", "qa:F9", code=3))["error"][:9], "không có ")
+        self.assertEqual(json.loads(self.audit("findings", "out/frontend.md", "--body", "frontend:F9", code=3))["error"][:9], "không có ")
 
     def test_findings_need_the_lens_line(self):
-        self.write("out/x.md", QA_FINDINGS.split("\n", 1)[1])
+        self.write("out/x.md", FE_FINDINGS.split("\n", 1)[1])
         out = json.loads(self.audit("findings", "out/x.md", code=1))
         self.assertIn("thiếu dòng đầu", out["errors"][0]["error"])
 
+    def errors_of(self, text):
+        self.write("out/frontend.md", text)
+        out = json.loads(self.audit("findings", "out/frontend.md", code=1))
+        return " | ".join("%s: %s" % (e.get("id"), e["error"]) for e in out["errors"])
 
-UX_FINDINGS = """# audit ux · o/r @abc1234 · 2026-11-24
+    def test_a_finding_says_how_it_was_verified_and_its_evidence_exists(self):
+        guess = FE_FINDINGS.replace("- verify: tái hiện\n- evidence: audit-checkout-offline.png", "- verify: suy luận\n- evidence: có vẻ thiếu")
+        self.assertIn("frontend:F1: mục cao không dựa trên suy luận", self.errors_of(guess))
+        self.assertIn("frontend:F1: verify tái hiện cần file trong EVIDENCE",
+                      self.errors_of(FE_FINDINGS.replace("audit-checkout-offline.png (state", "màn thanh toán (state")))
+        gone = FE_FINDINGS.replace("web/.maestro/profile.yaml:3", "web/.maestro/gone.yaml:3")
+        self.assertIn("frontend:F2: không thấy `web/.maestro/gone.yaml`", self.errors_of(gone))
+        self.assertIn("frontend:F2: `web/.maestro/profile.yaml:300` vượt số dòng",
+                      self.errors_of(FE_FINDINGS.replace("profile.yaml:3", "profile.yaml:300")))
+        self.assertIn("frontend:F2: verify code cần `path:line`", self.errors_of(FE_FINDINGS.replace("profile.yaml:3 —", "profile.yaml —")))
+        self.assertIn("frontend:F2: verify phải là", self.errors_of(FE_FINDINGS.replace("- verify: code", "- verify: chắc chắn")))
+
+    def test_evidence_of_a_run_is_a_file_of_its_evidence_folder(self):
+        self.write("run/pay/findings/frontend.md", FE_FINDINGS)
+        self.write("run/pay/evidence/audit-checkout-offline.png", "png")
+        res = json.loads(self.audit("findings", "run/pay/findings/frontend.md", code=1))
+        [error] = res["errors"]  # the first picture is there, the second one is not
+        self.assertEqual((error["id"], "không thấy `audit-checkout-offline-2.png` trong EVIDENCE" in error["error"]), ("frontend:F3", True))
+
+    def test_a_finding_lists_its_options_and_recommends_one(self):
+        one = FE_FINDINGS.replace("- B: Chỉ thêm assert vào flow đang có — lợi: nhanh · rủi ro: vẫn chọn bằng toạ độ · effort S\n", "")
+        self.assertIn("frontend:F2: body cần `### Phương án` với ≥ 2 dòng", self.errors_of(one))  # only a small Bug has one way
+        other = FE_FINDINGS.replace("A — flow chọn bằng toạ độ", "C — flow chọn bằng toạ độ")
+        self.assertIn("frontend:F2: `### Khuyến nghị` phải mở đầu bằng chữ của một phương án", self.errors_of(other))
+        self.write("out/frontend.md", FE_FINDINGS)
+        out = json.loads(self.audit("findings", "out/frontend.md"))
+        task = next(f for f in out["findings"] if f["id"] == "frontend:F2")
+        self.assertEqual(([o["key"] for o in task["options"]], task["recommend"]), (["A", "B"], "A"))
+        self.assertTrue(task["recommend_why"].startswith("flow chọn bằng toạ độ"))
+
+    def test_the_checklist_gives_every_criterion_its_result(self):
+        codes = list(self.checks("frontend"))
+        rows = {c: "| %s | ✓ | checkout.yaml pass 2/2 |" % c for c in codes}
+        rows.update(FE3="| FE3 | ✗ | F1, F3 |", FE11="| FE11 | ✗ | frontend:F2 |", FE7="| FE7 | · | không có thiết bị |",
+                    FE14="| FE14 | — | tính năng không gửi sự kiện |")
+        table = "\n## Checklist\n| Mã | Kết quả | Bằng chứng |\n|---|---|---|\n%s\n"
+        self.write("out/frontend.md", FE_FINDINGS + table % "\n".join(rows.values()))
+        out = json.loads(self.audit("findings", "out/frontend.md"))
+        self.assertEqual(out["checks"], {"frontend": "%d/%d ✗ FE3 FE11 ⋯ FE7" % (len(codes) - 4, len(codes) - 1)})
+        self.assertEqual(out["checklists"]["frontend"][2], {"code": "FE3", "name": self.checks("frontend")["FE3"], "mark": "✗",
+                                                           "note": "F1, F3", "cites": ["frontend:F1", "frontend:F3"]})
+        broken = dict(rows, FE3="| FE3 | ✓ | ổn |", FE11="| FE11 | ✗ | lỗi |", FE2="| FE2 | ✓ | — |", FE5="| FE5 | ✗ | F2 |")
+        del broken["FE9"]
+        errors = self.errors_of(FE_FINDINGS + table % "\n".join(list(broken.values()) + ["| FE99 | ✓ | x |", "| FE1 | ? | x |"]))
+        for part in ("FE11 ✗ phải dẫn mục", "FE2 ✓ cần bằng chứng", "FE5 ✗ dẫn F2: không phải mục `- check: FE5`", "thiếu dòng FE9",
+                     "`FE99` không phải tiêu chí", "FE1 có hai dòng", "F1 khai check FE3 nhưng bảng ghi FE3 ✓"):
+            self.assertIn(part, errors)
+
+    def test_an_audit_run_needs_the_checklist(self):
+        self.write("run/pay/findings/frontend.md", FE_FINDINGS.replace("audit-checkout-offline-2.png", "audit-checkout-offline.png"))
+        self.write("run/pay/evidence/audit-checkout-offline.png", "png")
+        self.write("run/pay/action.json", json.dumps({"kind": "audit"}))
+        out = json.loads(self.audit("findings", "run/pay/findings/frontend.md", code=1))
+        self.assertEqual([e["id"] for e in out["errors"]], ["checklist"])
+        self.assertIn("thiếu `## Checklist`: mỗi tiêu chí FE1–FE14 một dòng", out["errors"][0]["error"])
+        self.write("run/pay/action.json", json.dumps({"kind": "verify"}))  # a verify run re-tests fixes: no checklist
+        self.write("run/pay/findings/frontend.md", "# audit frontend · o/r\nPhạm vi: xác minh #12\n")
+        self.assertEqual(json.loads(self.audit("findings", "run/pay/findings/frontend.md"))["count"], 0)
+
+    def checks(self, lens):
+        with open(os.path.join(ROOT, "references", "audit-%s.md" % lens), encoding="utf-8") as fh:
+            text = fh.read()
+        prefix = {"frontend": "FE", "design": "PD", "backend": "BE"}[lens]
+        return dict(re.findall(r"^\| *(%s\d+) *\| *\**(.+?)\** *\|" % prefix, text, re.M))
+
+
+PD_FINDINGS = """# audit design · o/r @abc1234 · 2026-11-24
 
 ## F1. Góc nhìn thiết kế cho lỗi thanh toán mất mạng
-- extends: qa:F1
+- extends: frontend:F1
 - evidence: audit-checkout-offline.png — banner lỗi đỏ chữ 11px, tương phản 2.8:1
 - platform: web
 - role: member
 
-### Góc nhìn UI/UX
+### Góc nhìn Product & Design
 Banner lỗi dùng màu và cỡ chữ lệch token `danger`.
 
 ## F2. Thống nhất bo góc nút theo token radius
-- fp: ux/buttons/radius-mismatch
+- fp: design/buttons/radius-mismatch
+- check: PD8
 - type: Improvement
 - sev: thấp
 - effort: S
+- verify: tái hiện
 - evidence: audit-home-default.png, audit-pay-default.png — 4px và 12px
 
+### Phương án
+- A: Đưa mọi nút chính về `radius.md` — lợi: một giá trị · giá: 6 màn · effort S
+- B: Thêm token `radius.button` — lợi: tách khỏi card · giá: thêm một token · effort S
+### Khuyến nghị
+A — hệ thiết kế đã có `radius.md`, không cần token mới
 ### Tiêu chí nghiệm thu
 - [ ] Mọi nút chính dùng `radius.md`
 
 ## F3. Trỏ vào mục không có
-- extends: qa:F9
+- extends: frontend:F9
 - evidence: x
 
 ### Góc nhìn
 không có đích
 """
-ARCH_VIEW = """# audit arch · o/r @abc1234 · 2026-11-24
+BE_VIEW = """# audit backend · o/r @abc1234 · 2026-11-24
 
 ## F1. Nguyên nhân gốc lỗi thanh toán mất mạng
-- extends: qa:F2
+- extends: frontend:F2
 - sev: cao
+- prefer: B
 - evidence: web/src/features/pay/pay.ts:3 — catch rỗng
 
-### Nguyên nhân gốc (Engineering)
+### Góc nhìn SA & Backend
 `pay()` nuốt lỗi mạng.
 """
 MAP_FILES = {
@@ -1310,72 +1678,106 @@ MAP_FILES = {
 }
 
 
-PAY_QA = """# audit qa · o/r @abc1234 · 2026-12-19
+PAY_FE = """# audit frontend · o/r @abc1234 · 2026-12-19
 Phạm vi: payment
 
 ## F1. Báo lỗi khi bấm Thanh toán lúc mất mạng
-- fp: qa/checkout/offline
+- fp: frontend/checkout/offline
+- check: FE3
 - type: Bug
 - sev: cao
 - effort: S
 - platform: web
+- verify: tái hiện
 - evidence: audit-checkout-offline.png
 
 ### Các bước tái hiện
 1. Tắt mạng, bấm Thanh toán
+### Phương án
+- A: Bắt lỗi mạng ở lớp gọi API rồi hiện banner — lợi: một chỗ · effort S
+- B: Kiểm mạng trước khi cho bấm — lợi: chặn sớm · rủi ro: mạng rớt giữa chừng vẫn lọt · effort S
+### Khuyến nghị
+A — lỗi bị nuốt ở lớp gọi API
 ### Tiêu chí nghiệm thu
 - [ ] Khi mất mạng và bấm "Thanh toán", thì màn hiện "Mất kết nối, thử lại"
 ### Hành vi không đổi
 - Thanh toán khi có mạng
 
 ## F2. Giữ giỏ hàng sau khi thanh toán lỗi
-- fp: qa/checkout/cart-lost
+- fp: frontend/checkout/cart-lost
+- check: FE4
 - type: Bug
 - sev: vừa
 - effort: M
 - platform: web
+- verify: tái hiện
 - evidence: audit-checkout-error.png
 
+### Phương án
+- A: Chỉ xoá giỏ khi server xác nhận đơn — lợi: đúng gốc · giá: đổi thứ tự gọi · effort M
+- B: Lưu giỏ vào bộ nhớ máy rồi khôi phục — lợi: không đụng server · rủi ro: lệch giá · effort L
+### Khuyến nghị
+A — giỏ bị xoá trước khi biết kết quả thanh toán
 ### Tiêu chí nghiệm thu
 - [ ] Khi thanh toán lỗi, thì giỏ hàng còn đủ món đã chọn
 ### Hành vi không đổi
 - Giỏ hàng khi thanh toán thành công
 
 ## F3. Ghi flow thanh toán vào regression
-- fp: qa/checkout/flow
+- fp: frontend/checkout/flow
+- check: FE11
 - type: Task
 - sev: thấp
 - effort: S
-- evidence: _audit/checkout.yaml pass
+- verify: tái hiện
+- evidence: audit-checkout-pass.log — _audit/checkout.yaml pass
 
+### Phương án
+- A: Đưa flow thăm dò vào `e2e_dir` với tag `pay` — lợi: có regression · effort S
+- B: Viết lại bằng test API — lợi: nhanh hơn · rủi ro: không thấy UI · effort M
+### Khuyến nghị
+A — flow đã pass, chỉ cần chuyển chỗ
 ### Tiêu chí nghiệm thu
 - [ ] Khi chạy flow checkout trên staging, thì flow pass 3 lần
 ### Hành vi không đổi
 - Flow khác
 """
-PAY_UX = """# audit ux · o/r @abc1234 · 2026-12-19
+PAY_PD = """# audit design · o/r @abc1234 · 2026-12-19
 
 ## F1. Tăng tương phản nút Thanh toán ở dark mode
-- fp: ux/checkout/contrast
+- fp: design/checkout/contrast
+- check: PD10
 - type: Improvement
 - sev: vừa
 - effort: S
 - platform: web
+- verify: tái hiện
 - evidence: audit-checkout-dark.png
 
+### Phương án
+- A: Dùng token `primary.onDark` cho nút — lợi: đạt 4.5:1 · effort S
+- B: Thêm viền sáng quanh nút — lợi: giữ màu · rủi ro: lệch hệ thiết kế · effort S
+### Khuyến nghị
+A — token đã có, chỉ chưa dùng ở màn này
 ### Tiêu chí nghiệm thu
 - [ ] Khi mở màn Thanh toán ở dark mode, thì nút "Thanh toán" có tương phản 4.5:1
 ### Hành vi không đổi
 - Light mode
 
 ## F2. Thanh toán lỗi hiện mã kỹ thuật
-- fp: ux/checkout/error-copy
+- fp: design/checkout/error-copy
+- check: PD11
 - type: Bug
 - sev: vừa
 - effort: S
 - platform: web
+- verify: tái hiện
 - evidence: audit-checkout-error.png
 
+### Phương án
+- A: Ánh xạ mã lỗi sang câu của l10n — lợi: một bảng · effort S
+### Khuyến nghị
+A — mã lỗi đang đi thẳng ra màn
 ### Tiêu chí nghiệm thu
 - [ ] Khi thanh toán lỗi, thì màn hiện "Thanh toán chưa xong, thử lại"
 ### Hành vi không đổi
@@ -1392,10 +1794,10 @@ Khách mất giỏ hàng và không biết vì sao khi thanh toán lỗi (audit-
 - Đổi cổng thanh toán
 
 ## T1.1. Báo lỗi khi bấm Thanh toán lúc mất mạng
-- findings: qa:F1
+- findings: frontend:F1
 
 ## T1.2. Báo lỗi dễ hiểu và giữ giỏ khi thanh toán lỗi
-- findings: qa:F2, ux:F2
+- findings: frontend:F2, design:F2
 
 ### Các bước tái hiện
 1. Thanh toán bằng thẻ bị từ chối
@@ -1406,7 +1808,7 @@ Khách mất giỏ hàng và không biết vì sao khi thanh toán lỗi (audit-
 - Thanh toán thành công
 
 ## T2. Tăng tương phản nút Thanh toán ở dark mode
-- findings: ux:F1
+- findings: design:F1
 
 ## Không lên ticket
 """
@@ -1420,8 +1822,8 @@ class AuditTickets(RepoCase):
     def setUp(self):
         super().setUp()
         self.write("agentflow.yaml", AUDIT_CONFIG)
-        self.write("f/findings/qa.md", PAY_QA)
-        self.write("f/findings/ux.md", PAY_UX)
+        self.write("f/findings/frontend.md", PAY_FE)
+        self.write("f/findings/design.md", PAY_PD)
 
     def tickets(self, text, code=0, *args):
         self.write("f/tickets.md", text)
@@ -1437,30 +1839,30 @@ class AuditTickets(RepoCase):
         parent, single = out["tickets"]
         self.assertEqual((parent["type"], parent["sev"], parent["effort"], parent["ids"]), ("Bug", "cao", "M", []))
         self.assertEqual([(s["key"], s["sev"], s["effort"], sorted(s["ids"]), s["ac"]) for s in parent["subs"]],
-                         [("T1.1", "cao", "S", ["qa:F1"], 1), ("T1.2", "vừa", "M", ["qa:F2", "ux:F2"], 2)])
-        self.assertEqual((single["type"], single["ids"], single["subs"]), ("Improvement", ["ux:F1"], []))
-        self.assertEqual(out["noted"], ["qa:F3"])  # thấp: only the ledger
+                         [("T1.1", "cao", "S", ["frontend:F1"], 1), ("T1.2", "vừa", "M", ["design:F2", "frontend:F2"], 2)])
+        self.assertEqual((single["type"], single["ids"], single["subs"]), ("Improvement", ["design:F1"], []))
+        self.assertEqual(out["noted"], ["frontend:F3"])  # thấp: only the ledger
         self.assertEqual({w["id"] for w in out["warnings"]}, {"T2"})  # ac-lint warnings: states an Improvement leaves out
         body = self.tickets(PAY_TICKETS, 0, "--body", "T1.1")
         self.assertTrue(body.startswith("### Các bước tái hiện"))  # one finding, no body: the auditor's body
 
     def test_every_high_or_medium_finding_has_one_place(self):
-        text = PAY_TICKETS.replace("## T2. Tăng tương phản nút Thanh toán ở dark mode\n- findings: ux:F1\n", "")
-        self.assertIn("ux:F1: mục vừa chưa có chỗ", self.errors(text))
-        out = self.tickets(text.replace("## Không lên ticket\n", "## Không lên ticket\n- ux:F1 — đã có #45\n"))
-        self.assertEqual(out["skipped"], [{"id": "ux:F1", "why": "đã có #45", "dupe": 45}])
-        twice = PAY_TICKETS.replace("- findings: ux:F1", "- findings: ux:F1, qa:F1")
-        self.assertIn("qa:F1: mục nằm ở 2 ticket", self.errors(twice))
+        text = PAY_TICKETS.replace("## T2. Tăng tương phản nút Thanh toán ở dark mode\n- findings: design:F1\n", "")
+        self.assertIn("design:F1: mục vừa chưa có chỗ", self.errors(text))
+        out = self.tickets(text.replace("## Không lên ticket\n", "## Không lên ticket\n- design:F1 — đã có #45\n"))
+        self.assertEqual(out["skipped"], [{"id": "design:F1", "why": "đã có #45", "dupe": 45}])
+        twice = PAY_TICKETS.replace("- findings: design:F1", "- findings: design:F1, frontend:F1")
+        self.assertIn("frontend:F1: mục nằm ở 2 ticket", self.errors(twice))
 
     def test_group_shape(self):
-        one_sub = PAY_TICKETS.replace("## T1.2. Báo lỗi dễ hiểu và giữ giỏ khi thanh toán lỗi\n- findings: qa:F2, ux:F2",
-                                      "## T3. Báo lỗi dễ hiểu và giữ giỏ khi thanh toán lỗi\n- findings: qa:F2, ux:F2")
+        one_sub = PAY_TICKETS.replace("## T1.2. Báo lỗi dễ hiểu và giữ giỏ khi thanh toán lỗi\n- findings: frontend:F2, design:F2",
+                                      "## T3. Báo lỗi dễ hiểu và giữ giỏ khi thanh toán lỗi\n- findings: frontend:F2, design:F2")
         self.assertIn("T1: 1 sub", self.errors(one_sub))
         self.assertIn("T1: cha không có AC", self.errors(PAY_TICKETS.replace("- Đổi cổng thanh toán", "- [ ] Khi x, thì y")))
         self.assertIn("T1: body cha thiếu `### Vấn đề và mục tiêu`", self.errors(PAY_TICKETS.replace("### Vấn đề và mục tiêu", "### Bối cảnh")))
-        self.assertIn("T1: cha không mang `- findings:`", self.errors(PAY_TICKETS.replace("- type: Bug\n", "- findings: qa:F3\n")))
-        self.write("f/findings/qa.md", PAY_QA.replace("effort: S\n- platform: web\n- evidence: audit-checkout-offline",
-                                                      "effort: L\n- platform: web\n- evidence: audit-checkout-offline")
+        self.assertIn("T1: cha không mang `- findings:`", self.errors(PAY_TICKETS.replace("- type: Bug\n", "- findings: frontend:F3\n")))
+        self.write("f/findings/frontend.md", PAY_FE.replace("effort: S\n- platform: web\n- verify: tái hiện\n- evidence: audit-checkout-offline",
+                                                            "effort: L\n- platform: web\n- verify: tái hiện\n- evidence: audit-checkout-offline")
                    .replace("effort: M", "effort: L"))
         self.assertIn("T1: nhóm 8 điểm effort", self.errors(PAY_TICKETS))
 
@@ -1469,8 +1871,8 @@ class AuditTickets(RepoCase):
         self.assertIn("T1.2: gộp 2 mục ⇒ viết body chung", self.errors(merged))
         vague = PAY_TICKETS.replace("thì giỏ hàng còn đủ món đã chọn", "thì giỏ hàng hiển thị đúng")
         self.assertIn("T1.2: ac-lint: AC1 có từ mơ hồ", self.errors(vague))
-        self.assertIn("T1.1: findings: không có mục qa:F9", self.errors(PAY_TICKETS.replace("- findings: qa:F1", "- findings: qa:F9")))
-        self.assertIn("T2: type phải là", self.errors(PAY_TICKETS.replace("- findings: ux:F1", "- findings: ux:F1\n- type: Epic")))
+        self.assertIn("T1.1: findings: không có mục frontend:F9", self.errors(PAY_TICKETS.replace("- findings: frontend:F1", "- findings: frontend:F9")))
+        self.assertIn("T2: type phải là", self.errors(PAY_TICKETS.replace("- findings: design:F1", "- findings: design:F1\n- type: Epic")))
 
 
 class AuditMap(RepoCase):
@@ -1530,17 +1932,19 @@ class AuditMap(RepoCase):
 
 
 class AuditPanel(RepoCase):
-    """findings: the UI/UX, Product and Engineering experts add their view to a finding the tester found."""
+    """findings: an expert adds its view to a finding another expert found, and may prefer another way to solve it."""
 
     git = Style.git
     write = Style.write
 
     def setUp(self):
         super().setUp()
-        self.write("agentflow.yaml", AUDIT_CONFIG)
-        self.write("out/qa.md", QA_FINDINGS)
-        self.write("out/ux.md", UX_FINDINGS)
-        self.write("out/arch.md", ARCH_VIEW)
+        for rel, text in AUDIT_FILES.items():
+            self.write(rel, text)
+        self.write("f/findings/frontend.md", FE_FINDINGS)
+        self.write("f/findings/design.md", PD_FINDINGS)
+        self.write("f/findings/backend.md", BE_VIEW)
+        self.files = ["f/findings/%s.md" % lens for lens in ("frontend", "design", "backend")]
 
     def audit(self, *args, code=0):
         res = tool("agentflow-audit", *args, cwd=self.repo)
@@ -1548,25 +1952,65 @@ class AuditPanel(RepoCase):
         return res.stdout
 
     def test_views_join_the_finding_they_extend(self):
-        out = json.loads(self.audit("findings", "out/qa.md", "out/ux.md", "out/arch.md", code=1))
+        out = json.loads(self.audit("findings", *self.files, code=1))
         by_id = {f["id"]: f for f in out["findings"]}
-        self.assertEqual(by_id["qa:F1"]["panel"], ["qa", "ux"])
-        self.assertEqual(by_id["qa:F1"]["roles"], ["member"])
-        self.assertEqual(by_id["qa:F2"]["sev"], "cao")  # Engineering showed a lost payment error: raised
-        self.assertEqual(by_id["qa:F2"]["sev_from"], "thấp → cao (arch:F1)")
-        self.assertNotIn("ux:F1", by_id)
-        self.assertIn("ux:F2", by_id)
+        self.assertEqual(by_id["frontend:F1"]["panel"], ["frontend", "design"])
+        self.assertEqual(by_id["frontend:F1"]["roles"], ["member"])
+        self.assertEqual(by_id["frontend:F2"]["sev"], "cao")  # the backend expert showed a lost payment error: raised
+        self.assertEqual(by_id["frontend:F2"]["sev_from"], "thấp → cao (backend:F1)")
+        self.assertNotIn("design:F1", by_id)
+        self.assertIn("design:F2", by_id)
         self.assertEqual(out["panel"], 2)
-        self.assertEqual(out["by_lens"], {"qa": 2, "ux": 1})
+        self.assertEqual(out["by_lens"], {"frontend": 2, "design": 1})
         [error] = out["errors"]
-        self.assertEqual(error["id"], "ux:F3")
-        body = self.audit("findings", "out/qa.md", "out/ux.md", "out/arch.md", "--body", "qa:F1")
-        self.assertLess(body.index("### Tiêu chí nghiệm thu"), body.index("### Góc nhìn UI/UX"))
+        self.assertEqual(error["id"], "design:F3")
+        body = self.audit("findings", *self.files, "--body", "frontend:F1")
+        self.assertLess(body.index("### Tiêu chí nghiệm thu"), body.index("### Góc nhìn Product & Design"))
 
     def test_a_view_cannot_extend_its_own_lens(self):
-        self.write("out/qa2.md", "# audit qa · o/r\n\n## F1. x\n- extends: qa:F2\n- evidence: y\n\n### Góc nhìn\nz\n")
-        out = json.loads(self.audit("findings", "out/qa2.md", code=1))
-        self.assertIn("lăng kính khác", out["errors"][0]["error"])
+        self.write("out/fe2.md", "# audit frontend · o/r\n\n## F1. x\n- extends: frontend:F2\n- evidence: y\n\n### Góc nhìn\nz\n")
+        out = json.loads(self.audit("findings", "out/fe2.md", code=1))
+        self.assertIn("chuyên gia khác", out["errors"][0]["error"])
+
+    def test_an_expert_who_prefers_another_option_makes_the_finding_contested(self):
+        out = json.loads(self.audit("findings", *self.files, code=1))
+        task = next(f for f in out["findings"] if f["id"] == "frontend:F2")
+        self.assertEqual(task["stances"], [{"lens": "backend", "id": "backend:F1", "prefer": "B"}])
+        self.assertEqual(out["contested"], ["frontend:F2"])
+        self.write("f/findings/backend.md", BE_VIEW.replace("- prefer: B", "- prefer: D"))
+        errors = json.loads(self.audit("findings", *self.files, code=1))["errors"]
+        self.assertIn("backend:F1", [e["id"] for e in errors])
+        self.assertIn("không có phương án đó", " ".join(e["error"] for e in errors))
+
+    def test_the_digest_is_what_the_orchestrator_decides_on(self):
+        self.audit("findings", *self.files, "--out", "f/index.json", "--digest", "f/digest.md", code=1)
+        with open(os.path.join(self.repo, "f/digest.md"), encoding="utf-8") as fh:
+            text = fh.read()
+        self.assertTrue(text.startswith("# digest · 3 mục (2 cao · 0 vừa · 1 thấp) · 1 tranh luận chờ chốt"))
+        block = text[text.index("## frontend:F2 · cao · Task · M · code · FE11"):]
+        for line in ("- A: Viết lại flow hồ sơ", "- B: Chỉ thêm assert", "khuyến nghị: A — flow chọn bằng toạ độ",
+                     "tranh luận: backend (backend:F1) chọn B", "hội đồng: frontend · backend"):
+            self.assertIn(line, block)
+        self.assertIn("## Thấp (chỉ ghi Sổ)\n- design:F2 · thấp", text)
+        self.assertIn("## Lỗi dạng (mục bị loại)\n- design:F3", text)
+        stdout = json.loads(self.audit("findings", *self.files, "--out", "f/index.json", code=1))
+        self.assertEqual((stdout["contested"], stdout["errors"]), (["frontend:F2"], ["design:F3"]))
+
+    def test_the_orchestrator_s_choice_joins_the_ticket(self):
+        self.write("f/decisions.md", "- frontend:F2: B — backend chỉ ra lỗi nằm ở `pay()`, flow cũ chỉ thiếu assert\n")
+        out = json.loads(self.audit("findings", *self.files, code=1))
+        task = next(f for f in out["findings"] if f["id"] == "frontend:F2")
+        self.assertEqual(task["decision"]["option"], "B")
+        self.assertEqual(task["effort"], "S")  # the effort of the option chosen, not of the one recommended
+        self.assertEqual(out["contested"], [])
+        body = self.audit("findings", *self.files, "--body", "frontend:F2")
+        self.assertTrue(body.rstrip().endswith("### Hướng đã chốt\nB — backend chỉ ra lỗi nằm ở `pay()`, flow cũ chỉ thiếu assert "
+                                               "(chuyên gia khuyến nghị A)"))
+        self.write("f/decisions.md", "- frontend:F2: D — x\n- frontend:F8: A — y\n- frontend:F1: A\n")
+        errors = {e["id"]: e["error"] for e in json.loads(self.audit("findings", *self.files, code=1))["errors"]}
+        self.assertIn("mục không có phương án D", errors["frontend:F2"])
+        self.assertIn("không có mục đó", errors["frontend:F8"])
+        self.assertIn("thiếu lý do", errors["frontend:F1"])
 
 
 def png(width, height, pad=0):
@@ -1717,71 +2161,90 @@ class AuditReady(RepoCase):
         self.assertEqual(home["files"], 3)  # main.tsx → pages/home.tsx → components/card.tsx
 
 
-READY_QA = """# audit qa · o/r @abc1234 · 2026-11-28
+READY_FE = """# audit frontend · o/r @abc1234 · 2026-11-28
 
 ## F1. Nút Xuất báo cáo không làm gì
-- fp: qa/reports/export-dead
+- fp: frontend/reports/export-dead
+- check: FE1
 - type: Bug
 - sev: vừa
 - effort: S
+- verify: tái hiện
 - evidence: audit-reports-admin-default.png
 
+### Phương án
+- A: Nối nút với endpoint xuất CSV đã có — lợi: xong việc chính · effort S
+### Khuyến nghị
+A — endpoint đã có, nút chưa gọi
 ### Tiêu chí nghiệm thu
 - [ ] Bấm Xuất tải về file CSV
 """
-READY_UX = """# audit ux · o/r @abc1234 · 2026-11-28
+READY_PD = """# audit design · o/r @abc1234 · 2026-11-28
 
 ## F1. Góc nhìn: nút chết là dấu vết prototype
-- extends: qa:F1
+- extends: frontend:F1
 - ready: prototype
 - evidence: ready.json prototype.dead_handler
 
-### Góc nhìn UI/UX
+### Góc nhìn Product & Design
 Nút chính của màn không làm gì: chưa đạt production.
 
 ## F2. Thay emoji bằng icon của bộ đang dùng ở 3 màn
-- fp: ux/profile/emoji-icons
+- fp: design/profile/emoji-icons
+- check: PD12
 - type: Improvement
 - sev: thấp
 - effort: S
+- verify: tái hiện
 - evidence: audit-profile-member-default.png
 
+### Phương án
+- A: Thay bằng icon cùng bộ đang dùng — lợi: đồng bộ · effort S
+- B: Vẽ bộ icon riêng — lợi: nhận diện · giá: cần designer · effort L
+### Khuyến nghị
+A — bộ icon đang dùng đã có đủ hình
 ### Tiêu chí nghiệm thu
 - [ ] Không còn emoji làm icon
 
 ## F3. Ảnh hero mờ trên màn chủ
-- fp: ux/home/hero-blurry
+- fp: design/home/hero-blurry
+- check: PD12
 - type: Bug
 - sev: vừa
 - ready: beta
 - effort: S
+- verify: tái hiện
 - evidence: audit-home-guest-default.png
 
+### Phương án
+- A: Xuất lại ảnh hero bản @2x, @3x — lợi: nét trên mọi máy · effort S
+### Khuyến nghị
+A — chỉ thiếu bản mật độ cao
 ### Tiêu chí nghiệm thu
 - [ ] Ảnh hero có bản @2x, @3x
 
 ## Mức sẵn sàng
 | Vùng | Mức | Lý do |
 |---|---|---|
-| web /reports | Prototype | ux:F1 — nút Xuất chưa nối |
-| web /home | Beta | ux:F3 |
-| web /profile | Production | ux:F2 chỉ đánh bóng |
+| web /reports | Prototype | design:F1 — nút Xuất chưa nối |
+| web /home | Beta | design:F3 |
+| web /profile | Production | design:F2 chỉ đánh bóng |
 | web /orders | Production | — |
 | web /settings | Beta | không dẫn mục |
-| web /cart | Production | ux:F3 |
+| web /cart | Production | design:F3 |
 """
 
 
 class AuditReadiness(RepoCase):
-    """findings: ux grades each tested area Prototype · Beta · Production, and the grade follows its findings."""
+    """findings: the design expert grades each tested area Prototype · Beta · Production, and the grade follows its findings."""
 
     write = Style.write
 
     def setUp(self):
         super().setUp()
         self.write("agentflow.yaml", AUDIT_CONFIG)
-        self.write("out/qa.md", READY_QA)
-        self.write("out/ux.md", READY_UX)
+        self.write("out/frontend.md", READY_FE)
+        self.write("out/design.md", READY_PD)
 
     def audit(self, *args, code=0):
         res = tool("agentflow-audit", *args, cwd=self.repo)
@@ -1789,21 +2252,21 @@ class AuditReadiness(RepoCase):
         return res
 
     def test_grades_must_match_the_findings_they_cite(self):
-        out = json.loads(self.audit("findings", "out/qa.md", "out/ux.md", code=1).stdout)
-        self.assertEqual(next(f for f in out["findings"] if f["id"] == "qa:F1")["ready"], "prototype")  # the view marked it
+        out = json.loads(self.audit("findings", "out/frontend.md", "out/design.md", code=1).stdout)
+        self.assertEqual(next(f for f in out["findings"] if f["id"] == "frontend:F1")["ready"], "prototype")  # the view marked it
         self.assertEqual({g["area"]: g["level"] for g in out["ready"]},
                          {"web /reports": "Prototype", "web /home": "Beta", "web /profile": "Production", "web /orders": "Production"})
-        self.assertEqual(out["ready"][0]["cites"], ["qa:F1"])  # a view stands for the finding it extends
+        self.assertEqual(out["ready"][0]["cites"], ["frontend:F1"])  # a view stands for the finding it extends
         self.assertEqual(out["by_level"], {"Prototype": 1, "Beta": 1, "Production": 2})
         errors = {e["id"]: e["error"] for e in out["errors"]}
         self.assertIn("phải dẫn ít nhất một mục", errors["ready:web /settings"])
         self.assertIn("mức Production nhưng mục dẫn ra cho Beta", errors["ready:web /cart"])
 
-    def test_only_ux_grades(self):
-        self.write("out/arch.md", "# audit arch · o/r\n\n## F1. x\n- extends: qa:F1\n- evidence: y\n\n### Góc nhìn\nz\n\n"
-                                  "## Mức sẵn sàng\n| Vùng | Mức | Lý do |\n|---|---|---|\n| web /a | Beta | qa:F1 |\n")
-        out = json.loads(self.audit("findings", "out/qa.md", "out/arch.md", code=1).stdout)
-        self.assertIn("chỉ ux chấm", out["errors"][0]["error"])
+    def test_only_the_design_expert_grades(self):
+        self.write("out/backend.md", "# audit backend · o/r\n\n## F1. x\n- extends: frontend:F1\n- evidence: y\n\n### Góc nhìn\nz\n\n"
+                                  "## Mức sẵn sàng\n| Vùng | Mức | Lý do |\n|---|---|---|\n| web /a | Beta | frontend:F1 |\n")
+        out = json.loads(self.audit("findings", "out/frontend.md", "out/backend.md", code=1).stdout)
+        self.assertIn("chỉ design chấm", out["errors"][0]["error"])
         self.assertEqual(out["ready"], [])
 
 

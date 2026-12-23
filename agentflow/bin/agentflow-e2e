@@ -23,6 +23,16 @@ every poll after that is a turn that re-reads the whole context — so runs are 
   here                                      is a browser on this computer? serves a page on 127.0.0.1 for HERE_SEC seconds and
                                             prints its url + code: only a browser of this machine shows the code
   devices                                   booted simulators/emulators (udid for --device)
+  drive --issue N --dir DIR [--name X] [--device UDID] [--minutes M] --open
+                                            hold one device for step-by-step work (the audit's experts): no run of another
+                                            ticket lands on it meanwhile; exit 4 + `busy` when a run has it. The session frees
+                                            the device by itself after M minutes
+  drive --issue N --dir DIR [--name X] [--out DIR] [--env-file F]... [-e K=V]... [--shot NAME] [--tree] [--record NAME]
+        [--fps N] [--max SEC] [FLOW]        on the held device: run FLOW (its sign-in reads the --env-file accounts), then a
+                                            screenshot (--shot), the elements on screen (--tree), a video of the flow with
+                                            contact sheets and the spans where the picture moves (--record, needs ffmpeg
+                                            for the sheets); one JSON line, exit 1 when the flow fails
+  drive --issue N [--name X] --close        free the device
 
 select: the ticket's flows (tag af-<n>), then existing flows ranked by evidence — flow file changed, `e2e_map` (glob of a
 changed path → flow tag), API path of a flow script whose first segment names a changed folder, element id of a flow
@@ -1358,8 +1368,8 @@ def cmd_stop(a):
     return emit({"issue": a.issue, "stopped": stopped})
 
 
-def cmd_devices(_):
-    """Booted simulators/emulators: udid + name, to pass as --device (one account set each: --shard-env)."""
+def booted_devices():
+    """Booted simulators/emulators: udid, platform (and name, runtime for iOS), simulators first."""
     found = []
     try:
         res = subprocess.run(["xcrun", "simctl", "list", "devices", "booted", "-j"], capture_output=True, text=True, timeout=20)
@@ -1374,7 +1384,334 @@ def cmd_devices(_):
                   if line.strip().endswith("device")]
     except (OSError, subprocess.SubprocessError):
         pass
-    return emit({"devices": found})
+    return found
+
+
+def cmd_devices(_):
+    """udid + name, to pass as --device (one account set each: --shard-env)."""
+    return emit({"devices": booted_devices()})
+
+
+# ── drive: one device held for step-by-step work ─────────────────────────────
+
+DRIVE_STATE = "drive.json"
+DRIVE_MINUTES, DRIVE_MAX_MINUTES = 15, 30
+DRIVE_FLOW_SEC = 150  # under the 180 s after which the harness moves a foreground command to the background
+SHEET_COLS, SHEET_ROWS, SHEET_WIDTH, SHEET_MAX = 8, 3, 240, 5
+FREEZE = re.compile(r"freezedetect\.freeze_(start|end): ([\d.]+)")
+VIDEO_LENGTH = re.compile(r"Duration: (\d+):(\d+):([\d.]+)")
+STILL = 0.15  # seconds without a change that end one movement
+TREE_MAX = 120
+
+
+def drive_dir(issue, name):
+    return os.path.join(TMP, "af-%s-drive" % issue, re.sub(r"[^\w.-]+", "_", name))
+
+
+def drive_state(folder):
+    try:
+        with open(os.path.join(folder, DRIVE_STATE), encoding="utf-8") as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return None
+
+
+def drive_save(folder, state):
+    tmp = os.path.join(folder, DRIVE_STATE + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(state, fh, ensure_ascii=False)
+    os.replace(tmp, os.path.join(folder, DRIVE_STATE))
+
+
+def drive_alive(folder, state):
+    if not state or not state.get("held") or time.time() >= state.get("until", 0):
+        return False
+    try:
+        os.kill(int(state["pid"]), 0)
+        cmd = subprocess.run(["ps", "-ww", "-o", "command=", "-p", str(int(state["pid"]))], capture_output=True, text=True, timeout=5).stdout
+    except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
+        return False
+    return "_hold" in cmd and folder in cmd
+
+
+def cmd_hold(a):
+    """The process that holds a drive session's devices: an flock on each, freed when it ends (closed, expired, killed)."""
+    state = drive_state(a.folder) or {}
+    held = []
+    for key in state.get("locks") or []:
+        fh = open(os.path.join(TMP, "af-device-%s.lock" % key), "a+")
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            fh.seek(0)
+            state["busy"] = fh.read().strip() or "?"
+            drive_save(a.folder, state)
+            return 1
+        fh.seek(0)
+        fh.truncate()
+        fh.write("#%s drive %s" % (state.get("issue"), state.get("name")))
+        fh.flush()
+        held.append(fh)
+    state.update(held=True, pid=os.getpid())
+    drive_save(a.folder, state)
+    while time.time() < state["until"]:
+        now = drive_state(a.folder)
+        if not now or now.get("pid") != os.getpid():
+            break  # closed, or another session took the folder
+        time.sleep(1)
+    return 0
+
+
+def surface_at(cfg, workdir):
+    """Key of the surface whose folder this is, in the main checkout or a worktree; None when it is none of them."""
+    root = afconfig.repo_root(workdir)
+    for key, surface in ((cfg or {}).get("surfaces") or {}).items():
+        if root and isinstance(surface, dict) and os.path.realpath(os.path.join(root, str(surface.get("path") or ""))) == workdir:
+            return key
+    return None
+
+
+def drive_open(a, folder, name):
+    state = drive_state(folder)
+    if drive_alive(folder, state):
+        return emit({"device": state["device"], "platform": state["platform"], "out": folder,
+                     "minutes_left": int((state["until"] - time.time()) / 60), "held": "đang giữ từ trước"})
+    booted = booted_devices()
+    wanted = [d for d in booted if not a.device or d["udid"] == a.device]
+    if not wanted:
+        return emit({"error": "không thấy thiết bị đang boot %s— `agentflow-e2e devices`" % (a.device + " " if a.device else "")}, 3)
+    pick = wanted[0]
+    locks = [re.sub(r"[^\w.-]+", "_", pick["udid"])]
+    if booted and booted[0]["udid"] == pick["udid"]:
+        locks.append("default")  # the device a run without --device lands on
+    os.makedirs(folder, exist_ok=True)
+    minutes = max(1, min(a.minutes or DRIVE_MINUTES, DRIVE_MAX_MINUTES))
+    state = {"issue": a.issue, "name": name, "device": pick["udid"], "platform": pick["platform"], "locks": locks,
+             "until": time.time() + minutes * 60, "dir": os.path.realpath(a.dir), "held": False}
+    drive_save(folder, state)
+    with open(os.path.join(folder, "hold.log"), "w") as log:  # the holder alone writes the state from here on
+        proc = subprocess.Popen([sys.executable, "-I", os.path.realpath(__file__), "_hold", folder], stdin=subprocess.DEVNULL,
+                                stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+    deadline = time.time() + 5
+    while time.time() < deadline:
+        now = drive_state(folder) or {}
+        if now.get("held") or now.get("busy") or proc.poll() is not None:
+            break
+        time.sleep(0.1)
+    now = drive_state(folder) or {}
+    if not now.get("held"):
+        os.remove(os.path.join(folder, DRIVE_STATE))
+        return emit({"busy": now.get("busy") or "?", "device": pick["udid"], "hint": "máy đang chạy lượt khác: làm phần khác rồi thử lại"}, 4)
+    return emit({"device": pick["udid"], "platform": pick["platform"], "out": folder, "minutes": minutes})
+
+
+def drive_close(folder, name):
+    state = drive_state(folder)
+    if not state:
+        return emit({"closed": None, "why": "không có phiên lái `%s`" % name})
+    try:
+        os.remove(os.path.join(folder, DRIVE_STATE))  # the holder sees its state gone and ends
+    except OSError:
+        pass
+    if drive_alive(folder, dict(state, until=time.time() + 60)):
+        try:
+            os.kill(int(state["pid"]), signal.SIGTERM)
+        except (OSError, ValueError):
+            pass
+    return emit({"closed": name, "device": state.get("device")})
+
+
+def screenshot(device, platform, path):
+    try:
+        if platform == "ios":
+            res = subprocess.run(["xcrun", "simctl", "io", device, "screenshot", path], capture_output=True, text=True, timeout=30)
+            return res.returncode == 0 and os.path.isfile(path)
+        with open(path, "wb") as fh:
+            res = subprocess.run(["adb", "-s", device, "exec-out", "screencap", "-p"], stdout=fh, stderr=subprocess.DEVNULL, timeout=30)
+        return res.returncode == 0 and os.path.getsize(path) > 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def tree_elements(node, out=None):
+    """The elements of a `maestro hierarchy` tree a person can see or act on: id, text, label, bounds, what it accepts."""
+    out = [] if out is None else out
+    attrs = node.get("attributes") or {}
+    ident = attrs.get("resource-id") or ""
+    text = attrs.get("text") or attrs.get("hintText") or ""
+    label = attrs.get("accessibilityText") or ""
+    if ident or text or label:
+        row = {"id": ident, "text": text[:80], "label": label[:80], "bounds": attrs.get("bounds") or ""}
+        row.update({k: True for k in ("clickable", "focused", "checked", "selected") if str(attrs.get(k)).lower() == "true"})
+        if str(attrs.get("enabled", "true")).lower() == "false":
+            row["disabled"] = True
+        out.append({k: v for k, v in row.items() if v})
+    for child in node.get("children") or []:
+        tree_elements(child, out)
+    return out
+
+
+def hierarchy(device, path):
+    """→ (elements, error). The whole tree goes to `path`; the answer keeps what the agent picks from."""
+    try:
+        res = subprocess.run(["maestro", "--device", device, "hierarchy"], capture_output=True, text=True, timeout=90)
+    except (OSError, subprocess.SubprocessError) as err:
+        return None, str(err)[:200]
+    start = res.stdout.find("{")
+    try:
+        tree = json.loads(res.stdout[start:]) if start >= 0 else None
+    except ValueError:
+        tree = None
+    if tree is None:
+        return None, (res.stderr or res.stdout).strip()[-200:] or "maestro hierarchy không trả cây màn hình"
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(tree, fh, ensure_ascii=False)
+    return tree_elements(tree), None
+
+
+class Recorder:
+    """Video of the device while a flow runs: simctl (iOS) or screenrecord (Android), stopped with an interrupt."""
+
+    def __init__(self, device, platform, path, seconds):
+        self.device, self.platform, self.path = device, platform, path
+        self.remote = "/sdcard/af-drive-%d.mp4" % os.getpid()
+        if platform == "ios":
+            cmd = ["xcrun", "simctl", "io", device, "recordVideo", "--codec", "h264", "--force", path]
+        else:
+            cmd = ["adb", "-s", device, "shell", "screenrecord", "--time-limit", str(min(180, int(seconds) + 5)), self.remote]
+        try:
+            self.proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            time.sleep(1.0)  # the recorder needs a moment before its first frame
+        except OSError:
+            self.proc = None
+
+    def stop(self):
+        if not self.proc:
+            return False
+        self.proc.send_signal(signal.SIGINT)
+        try:
+            self.proc.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+        if self.platform != "ios":
+            try:
+                time.sleep(1.0)  # screenrecord closes the file after the interrupt
+                subprocess.run(["adb", "-s", self.device, "pull", self.remote, self.path], capture_output=True, timeout=60)
+                subprocess.run(["adb", "-s", self.device, "shell", "rm", "-f", self.remote], capture_output=True, timeout=20)
+            except (OSError, subprocess.SubprocessError):
+                return False
+        return os.path.isfile(self.path) and os.path.getsize(self.path) > 0
+
+
+def movements(log, length):
+    """ffmpeg's freezedetect lines → the spans where the picture changes: [{"at": seconds, "ms": length}]."""
+    spans, cursor = [], 0.0
+    for kind, value in FREEZE.findall(log):
+        if kind == "start":
+            still_from = float(value)
+            if still_from - cursor > 0.02:
+                spans.append({"at": round(cursor, 2), "ms": int(round((still_from - cursor) * 1000))})
+            cursor = length  # still to the end unless a freeze_end follows
+        else:
+            cursor = float(value)
+    if length - cursor > 0.02:
+        spans.append({"at": round(cursor, 2), "ms": int(round((length - cursor) * 1000))})
+    return spans
+
+
+def video_report(video, base, fps):
+    """Contact sheets (frames left to right, top to bottom, one every 1000/fps ms) and the movement spans of a video;
+    {"frames": why} when ffmpeg is missing or fails."""
+    if not shutil.which("ffmpeg"):
+        return {"frames": "thiếu ffmpeg: chỉ có video"}
+    try:
+        probe = subprocess.run(["ffmpeg", "-hide_banner", "-i", video, "-vf", "fps=30,freezedetect=n=0.003:d=%s" % STILL,
+                                "-map", "0:v:0", "-f", "null", "-"], capture_output=True, text=True, timeout=120)
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", video, "-vf",
+                        "fps=%d,scale=%d:-2,tile=%dx%d" % (fps, SHEET_WIDTH, SHEET_COLS, SHEET_ROWS),
+                        "-frames:v", str(SHEET_MAX), base + "-sheet-%d.png"], capture_output=True, text=True, timeout=120)
+    except (OSError, subprocess.SubprocessError) as err:
+        return {"frames": "ffmpeg lỗi: %s" % str(err)[:160]}
+    length = 0.0
+    match = VIDEO_LENGTH.search(probe.stderr)
+    if match:
+        length = int(match.group(1)) * 3600 + int(match.group(2)) * 60 + float(match.group(3))
+    sheets = sorted(p for p in (base + "-sheet-%d.png" % k for k in range(1, SHEET_MAX + 1)) if os.path.isfile(p))
+    return {"seconds": round(length, 2), "sheets": sheets, "step_ms": int(1000 / fps), "cols": SHEET_COLS,
+            "moves": movements(probe.stderr, length)[:40]}
+
+
+def cmd_drive(a):
+    name = a.name or (os.path.basename(os.path.realpath(a.dir).rstrip("/")) if a.dir else "")
+    if not name:
+        return emit({"error": "thiếu --name (hoặc --dir)"}, 3)
+    folder = drive_dir(a.issue, name)
+    if a.close:
+        return drive_close(folder, name)
+    if not a.dir:
+        return emit({"error": "thiếu --dir (path của surface trong worktree)"}, 3)
+    workdir = os.path.realpath(a.dir)
+    try:
+        cfg = afconfig.load_config(workdir) or {}
+    except ValueError:
+        cfg = {}
+    if a.open:
+        if device_lock(cfg, surface_at(cfg, workdir) or name, None) is None and not a.device:
+            return emit({"error": "surface web không giữ máy: lái bằng Chrome của máy này (references/browser.md) hoặc flow"}, 3)
+        return drive_open(a, folder, name)
+    state = drive_state(folder)
+    if not drive_alive(folder, state):
+        return emit({"error": "chưa giữ máy (hoặc phiên đã hết giờ): `agentflow-e2e drive --issue %s --name %s --dir … --open` trước" % (a.issue, name)}, 3)
+    if a.flow and not os.path.isfile(os.path.join(workdir, a.flow)):
+        return emit({"error": "không thấy flow (path tính từ --dir)", "missing": [a.flow]}, 3)
+    if a.record and not a.flow:
+        return emit({"error": "--record quay trong lúc một flow chạy: thêm flow"}, 3)
+    for path in a.env_file or []:
+        if not os.path.isfile(path):
+            return emit({"error": "không thấy env file %s" % path}, 3)
+    out = os.path.realpath(a.out) if a.out else folder
+    os.makedirs(out, exist_ok=True)
+    device, platform = state["device"], state["platform"]
+    res = {"device": device}
+    recorder = Recorder(device, platform, os.path.join(out, "%s.mp4" % a.record), a.max) if a.record else None
+    if a.flow:
+        slug = re.sub(r"[^\w-]+", "_", os.path.splitext(os.path.basename(a.flow))[0])
+        log_path, xml_path = os.path.join(folder, "%s.log" % slug), os.path.join(folder, "%s.xml" % slug)
+        own = read_env_files(a.env_file)
+        own.update(kv.split("=", 1) for kv in a.env or () if "=" in kv)
+        env = dict(os.environ, **{k: v for k, v in own.items() if k.startswith("MAESTRO_")})
+        cmd = ["maestro", "--device", device, "test", "--format", "junit", "--output", xml_path, "--test-output-dir",
+               os.path.join(folder, "out")]
+        cmd += [x for k, v in own.items() if not k.startswith("MAESTRO_") for x in ("-e", "%s=%s" % (k, v))]
+        started = time.time()
+        with open(log_path, "w") as log:
+            try:
+                code = subprocess.call(cmd + [a.flow], cwd=workdir, stdout=log, stderr=subprocess.STDOUT, env=env, timeout=a.max)
+            except subprocess.TimeoutExpired:
+                code = 124
+            except OSError as err:
+                log.write("%s\n" % err)
+                code = 127
+        res["flow"] = {"file": a.flow, "exit": code, "seconds": round(time.time() - started, 1), "log": log_path}
+        if code == 124:
+            res["flow"]["failed"] = "quá %d giây: cắt flow ngắn hơn" % a.max
+        elif code != 0:
+            res["flow"]["failed"] = failing_step(log_path, xml_path)
+    if recorder:
+        if recorder.stop():
+            res["video"] = recorder.path
+            res.update(video_report(recorder.path, os.path.join(out, a.record), max(1, min(a.fps, 30))))
+        else:
+            res["video"] = None
+            res["frames"] = "không quay được màn hình của %s" % device
+    if a.shot:
+        path = os.path.join(out, "%s.png" % a.shot)
+        res["shot"] = path if screenshot(device, platform, path) else None
+    if a.tree:
+        path = os.path.join(out, "%s-tree.json" % (a.shot or a.record or "screen"))
+        elements, error = hierarchy(device, path)
+        res["tree"] = {"error": error} if error else {"file": path, "count": len(elements), "elements": elements[:TREE_MAX]}
+    return emit(res, 1 if (res.get("flow") or {}).get("exit") else 0)
 
 
 def cmd_here(_):
@@ -1484,6 +1821,25 @@ def main(argv=None):
     s.add_argument("--issue", type=int, required=True)
     s.add_argument("--name")
     sub.add_parser("devices", help="simulator/emulator đang boot: udid cho --device")
+    s = sub.add_parser("drive", help="giữ một thiết bị để lái từng bước: chạy flow, chụp ảnh, đọc cây màn hình, quay video")
+    s.add_argument("--issue", type=int, required=True)
+    s.add_argument("--dir", help="path của surface trong worktree; flow tính từ đây")
+    s.add_argument("--name", help="tên phiên lái (mặc định tên thư mục của --dir)")
+    s.add_argument("--open", action="store_true", help="giữ máy cho phiên này; exit 4 + `busy` khi lượt khác đang dùng")
+    s.add_argument("--close", action="store_true", help="nhả máy")
+    s.add_argument("--device", help="udid (mặc định: máy đang boot đầu tiên)")
+    s.add_argument("--minutes", type=int, help="phiên tự nhả sau số phút này (mặc định %d, tối đa %d)" % (DRIVE_MINUTES, DRIVE_MAX_MINUTES))
+    s.add_argument("--out", help="thư mục nhận ảnh, video, tấm khung hình, cây màn hình (mặc định thư mục của phiên)")
+    s.add_argument("--env-file", action="append", help="file KEY=VALUE (secret folder của staging.notes) → -e cho maestro")
+    s.add_argument("-e", "--env", action="append", help="K=V thêm cho maestro")
+    s.add_argument("--shot", metavar="NAME", help="chụp màn hình sau flow → <out>/NAME.png")
+    s.add_argument("--tree", action="store_true", help="cây màn hình sau flow: phần tử có id, chữ, nhãn")
+    s.add_argument("--record", metavar="NAME", help="quay video lúc flow chạy → NAME.mp4, tấm khung hình, quãng chuyển động")
+    s.add_argument("--fps", type=int, default=10, help="số khung mỗi giây trên tấm khung hình (mặc định 10)")
+    s.add_argument("--max", type=int, default=DRIVE_FLOW_SEC, help="giây tối đa cho flow (mặc định %d)" % DRIVE_FLOW_SEC)
+    s.add_argument("flow", nargs="?", help="flow chạy trên máy đang giữ (path tính từ --dir)")
+    s = sub.add_parser("_hold")
+    s.add_argument("folder")
     sub.add_parser("here", help="trang 127.0.0.1 kèm mã: Chrome hiện đúng mã là Chrome của máy này")
     s = sub.add_parser("_here")
     s.add_argument("code")
@@ -1491,7 +1847,7 @@ def main(argv=None):
     s.add_argument("folder")
     a = p.parse_args(argv)
     return {"select": cmd_select, "run": cmd_run, "wait": cmd_wait, "stop": cmd_stop, "devices": cmd_devices, "here": cmd_here,
-            "_here": cmd_here_server, "_runner": cmd_runner}[a.cmd](a)
+            "drive": cmd_drive, "_hold": cmd_hold, "_here": cmd_here_server, "_runner": cmd_runner}[a.cmd](a)
 
 
 if __name__ == "__main__":

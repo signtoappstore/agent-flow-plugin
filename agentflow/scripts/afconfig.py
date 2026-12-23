@@ -262,7 +262,7 @@ def settings_path(cwd=None):
 # 2.1.317 ignores `defaultMode: "bypassPermissions"` in project and local settings (falls back to default),
 # so allow rules are the only file-based way; the guard hook stays the blocking layer.
 AGENT_ALLOW = ("Bash", "Read", "Edit", "Write", "WebFetch", "WebSearch", "Skill",
-               "mcp__plugin_agentflow_github", "mcp__plugin_agentflow_figma", "mcp__claude-in-chrome")
+               "mcp__plugin_agentflow_github", "mcp__plugin_agentflow_figma", "mcp__plugin_agentflow_maestro", "mcp__claude-in-chrome")
 
 
 def user_settings_path():
@@ -325,7 +325,8 @@ def _check_audit(audit, fail, warn):
         fail("audit.benchmarks phải là danh sách tên app hoặc URL, vd [\"Tên app\", \"https://example.com\"]")
 
 
-IMPROVE_KEYS = ("wip", "lenses", "max_findings", "max_areas", "features", "auto_ready")
+IMPROVE_KEYS = ("wip", "experts", "max_findings", "max_areas", "features", "auto_ready")
+IMPROVE_EXPERTS = ("frontend", "design", "backend")
 AUTO_READY_KEYS = ("enabled", "types", "sev", "effort", "exclude")
 
 
@@ -344,9 +345,9 @@ def _check_improve(imp, fail, warn):
         value = imp.get(key)
         if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value < 1):
             fail("improve.%s phải là số nguyên ≥ 1 (đang là %r)" % (key, value))
-    for lens in as_list(imp.get("lenses")):
-        if lens not in ("qa", "ux", "product", "arch"):
-            fail("improve.lenses có %r — chỉ nhận qa, ux, product, arch" % lens)
+    for expert in as_list(imp.get("experts")):
+        if expert not in IMPROVE_EXPERTS:
+            fail("improve.experts có %r — chỉ nhận %s" % (expert, ", ".join(IMPROVE_EXPERTS)))
     features = imp.get("features")
     if features is not None and not (isinstance(features, dict) and all(as_list(v) for v in features.values())):
         fail("improve.features phải là map tính năng → các đoạn route/nhóm API, vd {payment: [pay, checkout]}")

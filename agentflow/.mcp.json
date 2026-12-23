@@ -8,6 +8,13 @@
     "figma": {
       "type": "http",
       "url": "https://mcp.figma.com/mcp"
+    },
+    "maestro": {
+      "command": "python3",
+      "args": [
+        "-I",
+        "${CLAUDE_PLUGIN_ROOT}/scripts/maestro-mcp.py"
+      ]
     }
   }
 }
