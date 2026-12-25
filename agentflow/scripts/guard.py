@@ -1193,6 +1193,9 @@ def run_argv(argv, cmd, session):
         if inner:
             run_argv(inner, cmd, session)
         return
+    if exe == "agentflow-e2e" and args[:1] == ["lend"] and "--" in args:  # runs a command on a borrowed simulator
+        run_argv(args[args.index("--") + 1 :], cmd, session)
+        return
     if exe in SHELLS:
         check_shell(args, cmd, session)
         return

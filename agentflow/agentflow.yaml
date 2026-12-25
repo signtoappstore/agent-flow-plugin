@@ -63,7 +63,7 @@ git:
 #     e2e: ""                  # tuỳ chọn — lệnh chạy cả suite e2e nhắm vào staging, có env STAGING_URL, vd "BASE_URL=$STAGING_URL pnpm e2e"
 #     e2e_dir: ""              # tuỳ chọn — thư mục test e2e trong surface, vd ".maestro" (Maestro, ưu tiên cho UI) hoặc "e2e": DEV commit flow vào đây
 #     e2e_lanes: 2             # tuỳ chọn — số Chrome / simulator chạy flow cùng lúc. Bỏ trống: web tự tính theo CPU (tối đa 4),
-#                              # mobile dùng máy đang chạy. Mobile ≥ 2: plugin tự tạo, bật, tắt simulator `agentflow-<k>` (iOS)
+#                              # mobile dùng máy đang chạy. Mobile ≥ 2 (tối đa 5): simulator iOS `<repo>-1…5`, bật khi chạy, giữ lại
 #     install: ""              # mobile, tuỳ chọn — build + cài bản trỏ server staging lên emulator/simulator $AF_DEVICE
 #                              # (udid; rỗng = máy đang chạy); AF_BUILT=1 khi lượt này đã build, chỉ còn cài. Surface có install
 #                              # không cần deploy staging để chạy flow, vd 'tool/e2e-install.sh "$AF_DEVICE"'

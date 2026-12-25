@@ -5,14 +5,14 @@ every poll after that is a turn that re-reads the whole context — so runs are 
 
   select (--diff RANGE | --paths P...) [--ref REF] [--issue N] [--max N]   flows to re-run + why; one JSON line
   run --issue N --dir DIR [--name X] [--reset] [--install] [--repeat K] [--repeat-own K] [--lanes N] [--device UDID]...
-      [--shard-env F]... [--after-deploy SHA --deploy-at ISO] [--maestro=ARGS] [--env-file F]... [-e K=V]... FLOW...
+      [--model NAME] [--shard-env F]... [--after-deploy SHA --deploy-at ISO] [--maestro=ARGS] [--env-file F]... [-e K=V]... FLOW...
                                             start detached, return at once; --reset (first run of a turn) drops the issue's
                                             earlier runs; --install builds + installs surfaces.<name>.install on each device
                                             that does not hold this build yet ($AF_DEVICE = its udid); --repeat-own repeats
                                             only the ticket's flows; --after-deploy waits for the staging pipeline of that
                                             push before the flows (builds go first); --lanes caps the browsers or
                                             simulators used at once (default: as many as shorten the run); --device names
-                                            the devices; --shard-env (repeat it) = one account set per lane or --device
+                                            the devices; --model takes a simulator of that screen size; --shard-env (repeat it) = one account set per lane or --device
   run --baseline --issue N --dir DIR [--name X] FLOW...
                                             red before green: the same run on a build without the ticket's change (staging
                                             head for web/API, the build the device holds); `baseline: skipped` + why when
@@ -23,6 +23,10 @@ every poll after that is a turn that re-reads the whole context — so runs are 
   here                                      is a browser on this computer? serves a page on 127.0.0.1 for HERE_SEC seconds and
                                             prints its url + code: only a browser of this machine shows the code
   devices                                   booted simulators/emulators (udid for --device)
+  lend [--model NAME] [-- CMD...]           one simulator of the pool for a script that drives simulators itself, instead of
+                                            `simctl create` (from a folder of the project): boots it, runs CMD with $AF_DEVICE = its udid, exits with CMD's code.
+                                            Without CMD: prints {"device": udid} and keeps it until stdin (a pipe) closes. Off
+                                            again after, never deleted. Exit 4 + `busy` when every one is in use
   drive --issue N --dir DIR [--name X] [--device UDID] [--minutes M] --open
                                             hold one device for step-by-step work (the audit's experts): no run of another
                                             ticket lands on it meanwhile; exit 4 + `busy` when a run has it. The session frees
@@ -41,8 +45,7 @@ web surface. More than `run.max_regression` (default 6) → `over`, for the SA t
 
 wait exit code: 0 done and green · 1 done with a failure · 2 still running (call again) · 3 nothing to wait for.
 
-Lanes: a run uses several browsers (web) or simulators (`surfaces.<name>.e2e_lanes` ≥ 2: the machine's own `agentflow-<k>`
-simulators, created and booted when needed, shut down after) at once. The flows that sign in with one account (read from the
+Lanes: a run uses several browsers (web) or simulators (`surfaces.<name>.e2e_lanes` ≥ 2: simulators of the pool) at once. The flows that sign in with one account (read from the
 flow, scripts/flowsessions.py) go to Maestro in one call, so the account signs in once and the session stays open for the next
 flow; two lanes, runs or tickets never use one account at the same time, their flows would change each other's data. With
 several account sets (--shard-env) each lane signs in with its own, so the flows of one role are shared among them. Flows
@@ -50,6 +53,12 @@ that share something else than an account carry a tag: `serial-<name>` (same tag
 flips a switch everybody uses: no other flow of the repo beside it). `staging.lanes` caps the browsers and simulators that use
 staging at once over every surface and ticket of this machine (a gateway that limits requests per IP). `sessions` in the answer
 of `run` names the flows and sign-in files that sign in or out more than they need to.
+
+Pool: each project has its own simulators, named after its repo: `<repo>-1` … `<repo>-5` (`shop-1`), the same in every worktree
+and clone, shared by its tickets, runs and `lend`. They are created only while fewer exist than a run needs, booted for the run,
+shut down after and kept: a new simulator writes 1-3 GB to the disk before its first flow. `<repo>-<model>` are the two sizes
+`--model` used last. One that somebody booted without the pool is
+left alone.
 
 A device (emulator, simulator, phone) runs one ticket at a time: parallel DEVs on one device would install over each
 other's build and break each other's flows. A run of a surface that is not web holds a lock on each device it uses (--device,
@@ -59,7 +68,9 @@ start-up instead of one per flow); a flow its report misses runs again alone.
 """
 
 import argparse
+import contextlib
 import fcntl
+import glob
 import hashlib
 import http.server
 import json
@@ -71,6 +82,7 @@ import shlex
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import threading
@@ -87,7 +99,8 @@ WAIT_DEFAULT = 160
 FLOW_SEC = 60  # a flow never measured on this machine
 BROWSERS = 4
 HERE_SEC = 120
-POOL = "agentflow-%d"  # simulators this tool creates: a person's own simulator is never taken by a pool run
+SHUTDOWN_SEC = 60
+POOL_MAX, SIZED_MAX = 5, 2  # per project: <repo>-<k> for lanes, <repo>-<model> for the screen size a case names
 PORTS = range(22100, 22200)
 EXCLUSIVE_TAG, SERIAL_TAG = "exclusive", "serial-"
 SCORE = {"changed": 4, "map": 3, "api": 2, "id": 1}
@@ -423,20 +436,34 @@ def _simulators():
         return {}
 
 
-def _new_simulator(listing, name):
-    """Create one like the iPhone the person has booted, else the newest iPhone Pro of the newest iOS. → udid or None."""
-    booted = [(d.get("deviceTypeIdentifier"), runtime) for runtime, devs in (listing.get("devices") or {}).items()
-              for d in devs if d.get("state") == "Booted" and "iPhone" in str(d.get("deviceTypeIdentifier"))]
-    if not booted:
+def _slug(text):
+    return re.sub(r"[^a-z0-9]+", "-", str(text or "").lower()).strip("-")
+
+
+def device_kind(listing, model):
+    """Device type `model` names ("iPhone SE (3rd generation)") → its identifier, or None when no installed iOS has it."""
+    for r in listing.get("runtimes") or []:
+        for t in r.get("supportedDeviceTypes") or [] if r.get("isAvailable") else []:
+            if _slug(model) in (_slug(t.get("name")), _slug(str(t.get("identifier")).rsplit(".", 1)[-1])):
+                return t["identifier"]
+    return None
+
+
+def _new_simulator(listing, name, kind=None):
+    """Create one of `kind`, else like the iPhone the person has booted, else the newest iPhone Pro; on the newest iOS that
+    has it. → udid or None."""
+    like = [] if kind else [(d.get("deviceTypeIdentifier"), runtime) for runtime, devs in (listing.get("devices") or {}).items()
+                            for d in devs if d.get("state") == "Booted" and "iPhone" in str(d.get("deviceTypeIdentifier"))]
+    if not like:
         runtimes = [r for r in listing.get("runtimes") or [] if r.get("isAvailable") and r.get("platform", "iOS") == "iOS"]
         for r in sorted(runtimes, key=lambda r: [int(x) for x in re.findall(r"\d+", str(r.get("version")))], reverse=True):
-            phones = [t["identifier"] for t in r.get("supportedDeviceTypes") or [] if "iPhone" in str(t.get("identifier"))]
+            types = [str(t.get("identifier")) for t in r.get("supportedDeviceTypes") or []]
+            phones = [t for t in types if t == kind] if kind else [t for t in types if "iPhone" in t]
             phones = [t for t in phones if t.endswith("-Pro")] or phones
             if phones:
-                best = max(phones, key=lambda t: [int(x) for x in re.findall(r"\d+", t)] or [0])
-                booted = [(best, r["identifier"])]
+                like = [(max(phones, key=lambda t: [int(x) for x in re.findall(r"\d+", t)] or [0]), r["identifier"])]
                 break
-    udid = (_simctl("create", name, booted[0][0], booted[0][1]) or "").strip() if booted else ""
+    udid = (_simctl("create", name, *like[0]) or "").strip() if like else ""
     return udid or None
 
 
@@ -462,34 +489,184 @@ def approve_links(udid):
                     "com.apple.CoreSimulator.CoreSimulatorBridge-->" + scheme, "-string", bundle)
 
 
-def pool_devices(count, surface=None):
-    """`count` simulators named agentflow-<k>, created when missing: the ones no run holds first, then the one that already
-    has the surface's app. [] when this machine has no iOS simulator to offer."""
-    listing = _simulators()
-    have = {d["name"]: d["udid"] for devs in (listing.get("devices") or {}).values() for d in devs
-            if d.get("isAvailable", True) and re.fullmatch(POOL.replace("%d", r"\d+"), d.get("name") or "")}
+def _booted_mark(udid):
+    """Exists while a simulator is on because the pool booted it."""
+    return os.path.join(TMP, "af-device-%s.booted" % udid)
 
-    def rank(name):
-        udid = have[name]
+
+def short_of_memory():
+    """macOS itself is under memory pressure: one more simulator would slow the ones already running into false failures."""
+    try:
+        res = subprocess.run(["sysctl", "-n", "kern.memorystatus_vm_pressure_level"], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return res.stdout.strip() not in ("", "1")
+
+
+def _simulator(udid):
+    return next((d for devs in (_simulators().get("devices") or {}).values() for d in devs if d.get("udid") == udid), {})
+
+
+def power_on(udid):
+    """Boot a simulator of the pool. One that is already on without our mark belongs to who booted it: no mark, so
+    power_off leaves it on. → is it ready."""
+    if _simulator(udid).get("state") != "Booted":
+        open(_booted_mark(udid), "w").close()
+    _simctl("boot", udid)  # CoreSimulator rejects one now and then ("Invalid connectionUUID"): bootstatus -b boots what is still off
+    return _simctl("bootstatus", udid, "-b") is not None
+
+
+def power_off(udid):
+    """Shut down what the pool booted and drop its system log, which grows by hundreds of MB per run and is read by nobody.
+    The simulator itself stays for the next run. One that will not go off keeps the mark: the next loan takes it as it is."""
+    if not os.path.exists(_booted_mark(udid)):
+        return
+    deadline = time.time() + SHUTDOWN_SEC
+    while True:
+        _simctl("shutdown", udid)
+        device = _simulator(udid)
+        if device.get("state", "Shutdown") == "Shutdown":
+            break
+        if time.time() >= deadline:
+            return
+        time.sleep(1)  # rejected, or still `Shutting Down`: several at once take longer
+    os.remove(_booted_mark(udid))
+    if device.get("dataPath"):
+        for path in glob.glob(os.path.join(glob.escape(device["dataPath"]), "var/db/diagnostics/*/*.tracev3")):
+            with contextlib.suppress(OSError):
+                os.remove(path)
+
+
+def used_by(device):
+    """Who has this simulator of the pool now: the holder of its lock, OUTSIDE when somebody booted it without the pool
+    (Device Hub, `simctl boot`, a script with --device), None when it is free."""
+    fh = hold("device-%s" % device["udid"])
+    if not fh:
+        return holder("device-%s" % device["udid"])
+    fh.close()
+    return OUTSIDE if device.get("state") == "Booted" and not os.path.exists(_booted_mark(device["udid"])) else None
+
+
+OUTSIDE = "đang bật ngoài pool"
+
+
+@contextlib.contextmanager
+def pool_lock():
+    """One process at a time looks for a simulator, or creates one."""
+    with open(os.path.join(TMP, "af-pool.lock"), "a+") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        yield
+
+
+def project_name(workdir):
+    """Name of the repo on its origin, else of the main checkout's folder: a worktree or a clone has the simulators of its
+    project, not its own. "" outside a repo."""
+    root = afconfig.main_root(workdir)
+    name = re.split(r"[/:]", _origin_slug(workdir))[-1] if root else ""
+    return re.sub(r"[^\w.-]+", "-", name or os.path.basename(root or ""))
+
+
+def _named_after(prefix, project):
+    """Simulators a person named `microservice-1` serve the repo `microservices`: case and a final s do not count."""
+    return prefix.casefold().rstrip("s") == project.casefold().rstrip("s")
+
+
+def _pick(project, count, surface=None, model=None, free_only=False):
+    """(caller holds pool_lock) `count` simulators of this project, of `model` when named: the free ones first, then the one that
+    already has the surface's app, then (not with free_only) those a run holds, to queue for. Never one that is OUTSIDE.
+    Creates only what is missing, up to POOL_MAX; a size kept for `--model` gives way to a new one beyond SIZED_MAX.
+    → (udids, who has the others)."""
+    listing = _simulators()
+    kind = device_kind(listing, model) if model else None
+    if model and not kind:
+        return [], {}
+    pool = [d for devs in (listing.get("devices") or {}).values() for d in devs if d.get("isAvailable", True)]
+    lanes = [d for d in pool if re.search(r"-\d+$", d.get("name") or "") and _named_after(d["name"].rpartition("-")[0], project)]
+    prefix = lanes[0]["name"].rpartition("-")[0] if lanes else project
+    sized = [d for d in pool if d.get("name") == "%s-%s" % (prefix, str(d.get("deviceTypeIdentifier")).rsplit(".", 1)[-1])]
+    mine = [d for d in lanes + sized if d.get("deviceTypeIdentifier") == kind] if kind else lanes
+    users = {d["udid"]: used_by(d) for d in mine}
+
+    def rank(device):
         try:
-            with open(os.path.join(TMP, "af-device-%s.installed" % udid), encoding="utf-8") as fh:
+            with open(os.path.join(TMP, "af-device-%s.installed" % device["udid"]), encoding="utf-8") as fh:
                 ready = fh.read().split(" ")[0] == surface
         except OSError:
             ready = False
-        fh = hold("device-%s" % udid)
-        if fh:
-            fh.close()
-        return (not fh, not ready, int(name.rsplit("-", 1)[1]))
-    picked = [have[n] for n in sorted(have, key=rank)][:count]
-    k = 1
-    while len(picked) < count:
-        if POOL % k not in have:
-            udid = _new_simulator(listing, POOL % k)
-            if not udid:
-                break
-            picked.append(udid)
-        k += 1
-    return picked
+        return (bool(users[device["udid"]]), not ready, [int(x) for x in re.findall(r"\d+$", device["name"])])
+
+    usable = [d["udid"] for d in sorted(mine, key=rank) if not users[d["udid"]] or not free_only and users[d["udid"]] != OUTSIDE]
+    picked = usable[:count]
+    names = {d["name"] for d in lanes}
+    if kind and not mine:
+        idle = sorted((d for d in sized if not used_by(d)), key=lambda d: str(d.get("lastUsedAt") or ""))
+        for old in idle[:max(0, len(sized) + 1 - SIZED_MAX)]:
+            _simctl("delete", old["udid"])
+        udid = _new_simulator(listing, "%s-%s" % (prefix, kind.rsplit(".", 1)[-1]), kind)
+        picked = [udid] if udid else []
+    while not kind and len(picked) < count and len(names) < POOL_MAX:
+        name = next(n for n in ("%s-%d" % (prefix, k) for k in range(1, POOL_MAX + 1)) if n not in names)
+        udid = _new_simulator(listing, name)
+        if not udid:
+            break
+        names.add(name)
+        picked.append(udid)
+    return picked, {d["name"]: users[d["udid"]] for d in mine if users[d["udid"]]}
+
+
+def pool_devices(workdir, count, surface=None, model=None):
+    """Simulators of the project for a run, best first; [] when this machine has none to offer."""
+    project = project_name(workdir)
+    with pool_lock():
+        return _pick(project, count, surface, model)[0] if project else []
+
+
+LEND_BUSY = 4
+
+
+def cmd_lend(a):
+    """One simulator of the pool for a script that drives simulators itself. It is off again, never deleted, when the command
+    ends, or without a command when stdin closes: the borrower keeps a pipe open and even its death gives the simulator back."""
+    if not a.command and not (sys.stdin.isatty() or stat.S_ISFIFO(os.fstat(0).st_mode) or stat.S_ISSOCK(os.fstat(0).st_mode)):
+        return emit({"error": "lend cần lệnh để chạy: `agentflow-e2e lend -- <lệnh>` ($AF_DEVICE = udid)"}, 3)
+    project = project_name(os.getcwd())
+    if not project:
+        return emit({"error": "chạy lend trong thư mục của dự án: simulator mang tên repo"}, 3)
+    with pool_lock():
+        found, users = _pick(project, 1, model=a.model, free_only=True)
+        fh = hold("device-%s" % found[0], "lend %s" % (" ".join(a.command)[:60] or "pid %d" % os.getppid())) if found else None
+    if not fh:
+        if users:
+            return emit({"busy": users, "hint": "simulator của dự án đang bận hết: chờ rồi thử lại, không tạo thêm máy"}, LEND_BUSY)
+        what = "cỡ %s: xem `xcrun simctl list devicetypes`" % a.model if a.model else "iOS nào: cần Xcode có runtime iOS"
+        return emit({"error": "máy này không có simulator %s" % what}, 3)
+    udid = found[0]
+
+    def leave(*_):
+        raise SystemExit(130)
+
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(sig, leave)
+    try:
+        with contextlib.suppress(OSError):  # the borrower may install another build over the one a run recorded
+            os.remove(os.path.join(TMP, "af-device-%s.installed" % udid))
+        if not power_on(udid):
+            return emit({"error": "simulator %s không khởi động xong" % udid}, 1)
+        if a.command:
+            try:
+                return subprocess.call(a.command, env=dict(os.environ, AF_DEVICE=udid))
+            except OSError as err:
+                return emit({"error": "không chạy được lệnh: %s" % err}, 3)
+        emit({"device": udid})
+        sys.stdout.flush()
+        while os.read(0, 4096):
+            pass
+        return 0
+    finally:
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            signal.signal(sig, signal.SIG_IGN)
+        power_off(udid)
+        fh.close()
 
 
 # ── locks ────────────────────────────────────────────────────────────────────
@@ -604,7 +781,7 @@ def lane_plan(cfg, name, workdir, items, wanted, sets=0):
     n = lanes_for(units + list(groups.values()), cap, 25 if web else 75)
     if web or declared < 2:
         return [None] * (n if web else 1), False
-    devices = pool_devices(n, name)
+    devices = pool_devices(workdir, n, name)
     return (devices, True) if devices else ([None], False)
 
 
@@ -744,9 +921,15 @@ def cmd_run(a):
         times = own if own_flow(a.issue, os.path.join(workdir, flow)) else a.repeat
         items += [[flow, rep] for rep in range(1, times + 1)]
     pool = False
+    if a.model and (a.device or a.baseline or device_lock(cfg, name, None) is None):
+        return emit({"error": "--model chỉ cho surface có thiết bị, không đi cùng --device hay --baseline"}, 3)
     if not a.device and len(a.shard_env or ()) > 1 and device_lock(cfg, name, None) and not lanes_declared(surface) > 1:
         return emit({"error": "nhiều --shard-env cần nhiều máy: khai surfaces.%s.e2e_lanes ở agentflow.yaml của checkout chính, hay --device cho từng file" % name}, 3)
-    if devices == [None]:
+    if a.model:
+        devices, pool = pool_devices(workdir, 1, name, a.model), True
+        if not devices:
+            return emit({"error": "không có simulator cỡ %s trên máy này: xem `xcrun simctl list devicetypes`" % a.model}, 3)
+    elif devices == [None]:
         devices, pool = lane_plan(cfg, name, workdir, items, 1 if a.baseline else a.lanes, len(a.shard_env or ()))
     if a.install and (pool or len(devices) > 1) and "AF_DEVICE" not in surface["install"]:
         return emit({"error": "surfaces.%s.install phải cài lên \"$AF_DEVICE\" (udid của từng máy): lệnh hiện tại không dùng biến đó" % name}, 3)
@@ -903,7 +1086,8 @@ class Run:
     def __init__(self, folder, state, envs):
         import threading  # noqa: PLC0415 — only the runner needs threads
         self.folder, self.state, self.envs = folder, state, envs
-        self.mutex, self.build_lock = threading.Lock(), threading.Lock()
+        self.mutex, self.build_lock, self.boot_lock = threading.Lock(), threading.Lock(), threading.Lock()
+        self.booted = False  # a simulator of the pool is on: the next one opens only while memory lasts
         self.deployed = threading.Event()
         self.queue = [tuple(i) for i in state["items"]]
         slots = range(len(state["devices"]))
@@ -1205,8 +1389,17 @@ def _work(run, slot):
             if held is None:
                 return
         if state.get("pool"):
-            _simctl("boot", state["devices"][slot])  # an error when it already is
-            _simctl("bootstatus", state["devices"][slot], "-b")
+            with run.boot_lock:  # one at a time: a boot is the heaviest moment of a simulator
+                with run.mutex:
+                    spare = run.booted and len(run.live) > 1
+                if spare and short_of_memory():
+                    with run.mutex:
+                        run.live.discard(slot)
+                        state.setdefault("lost", []).append("%s: máy sắp hết RAM, không mở thêm" % state["devices"][slot])
+                        save_state(run.folder, state)
+                    return
+                power_on(state["devices"][slot])
+                run.booted = True
         if state.get("install_cmd"):
             with run.build_lock:  # one build at a time in this worktree
                 status, failed = install(run, slot)
@@ -1250,7 +1443,7 @@ def _work(run, slot):
         run.done_with(slot)
         if held:
             if state.get("pool"):
-                _simctl("shutdown", state["devices"][slot])
+                power_off(state["devices"][slot])
             held.close()
 
 
@@ -1359,8 +1552,14 @@ def cmd_stop(a):
         if not state or state.get("done"):
             continue
         stop(folder)
+        deadline = time.time() + 5
+        while alive(state.get("pid"), folder) and time.time() < deadline:
+            time.sleep(0.1)
         for device in state["devices"] if state.get("pool") else ():
-            _simctl("shutdown", device)
+            fh = hold("device-%s" % device)
+            if fh:  # else this run only queued for it: another one uses it
+                power_off(device)
+                fh.close()
         state.update(done=True, stopped=True, ended=time.time())
         state.pop("queued", None)
         save_state(folder, state)
@@ -1805,6 +2004,7 @@ def main(argv=None):
                    "hoặc bản đang cài trên thiết bị); tự bỏ qua khi bản đó đã có commit của ticket")
     s.add_argument("--lanes", type=int, help="trần số Chrome / simulator chạy cùng lúc (mặc định tự tính, xem surfaces.<name>.e2e_lanes)")
     s.add_argument("--device", action="append", help="udid; lặp (hoặc phẩy) để chia flow cho nhiều thiết bị")
+    s.add_argument("--model", help="cỡ máy case layout cần, vd \"iPhone SE (3rd generation)\": simulator cỡ đó của dự án")
     s.add_argument("--shard-env", action="append", help="file KEY=VALUE riêng cho từng --device, cùng thứ tự (mỗi máy một bộ tài khoản)")
     s.add_argument("--maestro", help="cờ thêm cho `maestro test`, vd --maestro=\"--headless --screen-size 1280x860\"")
     s.add_argument("--env-file", action="append", help="file KEY=VALUE (secret folder của staging.notes) → -e cho maestro")
@@ -1821,6 +2021,8 @@ def main(argv=None):
     s.add_argument("--issue", type=int, required=True)
     s.add_argument("--name")
     sub.add_parser("devices", help="simulator/emulator đang boot: udid cho --device")
+    s = sub.add_parser("lend", help="mượn một simulator của dự án cho script tự lái máy: `lend -- <lệnh>`, $AF_DEVICE = udid; xong thì tắt, không xoá")
+    s.add_argument("--model", help="cỡ máy, vd \"iPhone SE (3rd generation)\" (mặc định: máy của làn, <repo>-<k>)")
     s = sub.add_parser("drive", help="giữ một thiết bị để lái từng bước: chạy flow, chụp ảnh, đọc cây màn hình, quay video")
     s.add_argument("--issue", type=int, required=True)
     s.add_argument("--dir", help="path của surface trong worktree; flow tính từ đây")
@@ -1845,8 +2047,14 @@ def main(argv=None):
     s.add_argument("code")
     s = sub.add_parser("_runner")
     s.add_argument("folder")
+    argv = list(sys.argv[1:] if argv is None else argv)
+    command = []
+    if argv[:1] == ["lend"] and "--" in argv:
+        command = argv[argv.index("--") + 1:]
+        argv = argv[:argv.index("--")]
     a = p.parse_args(argv)
-    return {"select": cmd_select, "run": cmd_run, "wait": cmd_wait, "stop": cmd_stop, "devices": cmd_devices, "here": cmd_here,
+    a.command = command
+    return {"select": cmd_select, "run": cmd_run, "wait": cmd_wait, "stop": cmd_stop, "devices": cmd_devices, "here": cmd_here, "lend": cmd_lend,
             "drive": cmd_drive, "_hold": cmd_hold, "_here": cmd_here_server, "_runner": cmd_runner}[a.cmd](a)
 
 

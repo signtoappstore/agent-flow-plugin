@@ -456,28 +456,49 @@ if out:
 log()
 sys.exit(1 if failed else 0)
 """
-# `xcrun simctl` with one iPhone 18 Pro type; the simulators it was asked to create and boot live in $FAKE_SIMS.
+# `xcrun simctl` with three iPhone types; its simulators live in $FAKE_SIMS ({name: device}), their data beside that file.
 FAKE_XCRUN = """#!/usr/bin/env python3
-import json, os, plistlib, sys
+import fcntl, json, os, plistlib, sys
 path, args = os.environ["FAKE_SIMS"], sys.argv[2:]
+lock = open(path + ".lock", "w")
+fcntl.flock(lock, fcntl.LOCK_EX)
 sims = json.load(open(path)) if os.path.exists(path) else {}
 kind, ios = "com.apple.CoreSimulator.SimDeviceType.iPhone-18-Pro", "com.apple.CoreSimulator.SimRuntime.iOS-27-2"
+types = [("iPhone 18 Pro Max", kind + "-Max"), ("iPhone 18 Pro", kind), ("iPhone SE (3rd generation)", kind[:-6] + "SE-3rd-generation"),
+         ("iPhone 13 mini", kind[:-6] + "13-mini")]
+code, sim = 0, next((s for s in sims.values() if len(args) > 1 and s["udid"] == args[1]), None)
 if args[0] == "list":
-    devs = [{"udid": u, "name": n, "state": "Shutdown", "isAvailable": True, "deviceTypeIdentifier": kind} for n, u in sims.items()]
-    print(json.dumps({"devices": {ios: devs}, "runtimes": [{"identifier": ios, "version": "27.2", "isAvailable": True, "platform": "iOS",
-          "supportedDeviceTypes": [{"identifier": kind + "-Max"}, {"identifier": kind}]}]}))
+    print(json.dumps({"devices": {ios: list(sims.values())}, "runtimes": [{"identifier": ios, "version": "27.2", "isAvailable": True,
+          "platform": "iOS", "supportedDeviceTypes": [{"name": n, "identifier": t} for n, t in types]}]}))
 elif args[0] == "create":
-    assert args[2:] == [kind, ios], args
-    sims[args[1]] = "UDID-" + args[1]
-    json.dump(sims, open(path, "w"))
-    print(sims[args[1]])
+    assert args[2] in dict(types).values() and args[3:] == [ios], args
+    udid = "UDID-" + args[1]
+    logs = os.path.join(path + ".data", udid, "var/db/diagnostics/Persist")
+    os.makedirs(logs)
+    open(os.path.join(logs, "1.tracev3"), "w").close()
+    sims[args[1]] = {"udid": udid, "name": args[1], "state": "Shutdown", "isAvailable": True, "deviceTypeIdentifier": args[2],
+                     "dataPath": os.path.join(path + ".data", udid), "lastUsedAt": "2026-12-%02d" % (len(sims) + 1)}
+    print(udid)
+elif args[0] in ("boot", "shutdown") and args[0] in os.environ.get("FAKE_SIM_REJECTS", "") and not os.path.exists(path + args[0]):
+    open(path + args[0], "w").close()  # CoreSimulator rejects the first one
+    code = 22
+elif args[0] == "bootstatus":
+    sim["state"] = "Booted"
+elif args[0] in ("boot", "shutdown"):
+    want = "Booted" if args[0] == "boot" else "Shutdown"
+    code = 149 if sim["state"] == want else 0
+    sim["state"] = want
+elif args[0] == "delete":
+    del sims[sim["name"]]
 elif args[0] == "listapps":  # the app of this simulator, with the link it declares
     app = path + ".app"
     os.makedirs(app, exist_ok=True)
     plistlib.dump({"CFBundleURLTypes": [{"CFBundleURLSchemes": ["shop"]}]}, open(os.path.join(app, "Info.plist"), "wb"))
     print(json.dumps({"x.shop": {"ApplicationType": "User", "Path": app}, "com.apple.Maps": {"ApplicationType": "System", "Path": app}}))
+json.dump(sims, open(path, "w"))
 with open(path + ".log", "a") as fh:
     fh.write(" ".join(args) + "\\n")
+sys.exit(code)
 """
 SIGN_IN = "- runFlow:\n    file: shared/form.yaml\n    env:\n      EMAIL: ${%s}\n- tapOn: Orders\n"
 
@@ -962,6 +983,7 @@ class E2E(RepoCase):
             return [l.strip() for l in fh if not l.startswith("list ")]
 
     def test_a_surface_with_lanes_boots_its_own_simulators_and_builds_once(self):
+        self.git("remote", "add", "origin", "git@github.com:acme/shop.git")
         built = os.path.join(self.out.name, "builds")
         command = "install: '[ -n \"$AF_BUILT\" ] || echo built >> %s; echo \"$AF_DEVICE\" >> %s.on'" % (built, built)
         self.write("agentflow.yaml", E2E_CONFIG.replace('install: "flutter build apk"', command + "\n    e2e_lanes: 2"))
@@ -972,12 +994,12 @@ class E2E(RepoCase):
         env = self.start(42, "mobile", *flows, extra=("--install", "--repeat", "2"))
         code, out = self.wait(env, "--issue", "42", "--max", "40")
         self.assertEqual((code, out["runs"][0]["done"], out["runs"][0]["install"]), (0, 8, "ok"), out)
-        pool = ["UDID-agentflow-1", "UDID-agentflow-2"]
+        pool = ["UDID-shop-1", "UDID-shop-2"]
         self.assertEqual({c["device"] for c in self.calls()}, set(pool))
         with open(built) as fh, open(built + ".on") as on:
             self.assertEqual((fh.read().split(), sorted(on.read().split())), (["built"], pool))
         log = self.sims()
-        self.assertEqual([l.split()[1] for l in log if l.startswith("create")], ["agentflow-1", "agentflow-2"])
+        self.assertEqual([l.split()[1] for l in log if l.startswith("create")], ["shop-1", "shop-2"])
         for udid in pool:  # booted for the run, off after it
             self.assertEqual([l.split()[0] for l in log if udid in l], ["boot", "bootstatus", "listapps", "spawn", "shutdown"])
         links = [l.split("-->")[1] for l in log if l.startswith("spawn")]  # no `Open in "Shop"?` over the flows
@@ -985,6 +1007,161 @@ class E2E(RepoCase):
         env = self.start(43, "mobile", flows[0], extra=("--install",))  # one short flow: one simulator, already holding the build
         code, out = self.wait(env, "--issue", "43", "--max", "30")
         self.assertEqual((code, out["runs"][0]["install"], len([l for l in self.sims() if l.startswith("create")])), (0, "skipped", 2))
+
+    def xcrun(self, env, *args):
+        fake = os.path.join(self.out.name, "bin", "xcrun")
+        return subprocess.run([fake, "simctl", *args], capture_output=True, text=True, env=dict(os.environ, **env)).stdout.strip()
+
+    def simulators(self):
+        with open(os.path.join(self.out.name, "sims.json")) as fh:
+            return {name: sim["state"] for name, sim in json.load(fh).items()}
+
+    def pool(self, env, count):
+        """Simulators the project (acme/shop) already has."""
+        self.git("remote", "add", "origin", "https://github.com/acme/shop.git")
+        kind, ios = "com.apple.CoreSimulator.SimDeviceType.iPhone-18-Pro", "com.apple.CoreSimulator.SimRuntime.iOS-27-2"
+        return [self.xcrun(env, "create", "shop-%d" % k, kind, ios) for k in range(1, count + 1)]
+
+    def lend(self, env, *args, cwd=None):
+        """A loan held by an open pipe → (process, its answer)."""
+        proc = subprocess.Popen([sys.executable, "-I", os.path.join(ROOT, "bin", "agentflow-e2e"), "lend", *args], text=True,
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, cwd=cwd or self.repo, env=dict(os.environ, **env))
+        self.addCleanup(proc.stdout.close)
+        self.addCleanup(proc.wait)
+        self.addCleanup(proc.stdin.close)
+        return proc, json.loads(proc.stdout.readline())
+
+    def test_lend_uses_the_simulators_there_are_and_keeps_them(self):
+        env = self.maestro_env()
+        pool = self.pool(env, 5)
+        loans = [self.lend(env) for _ in pool]
+        self.assertEqual([out["device"] for _, out in loans], pool)  # five scripts at once, five simulators, none twice
+        res = tool("agentflow-e2e", "lend", "--", "true", cwd=self.repo, env=env)
+        self.assertEqual((res.returncode, len(json.loads(res.stdout)["busy"])), (4, 5), res.stdout)  # a sixth waits, creates nothing
+        self.assertEqual(set(self.simulators().values()), {"Booted"})
+        loans[2][0].stdin.close()  # the borrower ended, or died
+        self.assertEqual(loans[2][0].wait(10), 0)
+        self.assertEqual(self.simulators(), {"shop-%d" % k: "Shutdown" if k == 3 else "Booted" for k in range(1, 6)})
+        self.assertFalse(os.listdir(os.path.join(self.out.name, "sims.json.data", pool[2], "var/db/diagnostics/Persist")))
+        loans[4][0].terminate()
+        loans[4][0].wait(10)
+        self.assertEqual(self.simulators()["shop-5"], "Shutdown")
+        res = tool("agentflow-e2e", "lend", "--", "sh", "-c", "echo on $AF_DEVICE; exit 7", cwd=self.repo, env=env)
+        self.assertEqual((res.returncode, res.stdout.strip()), (7, "on " + pool[2]))
+        log = self.sims()
+        self.assertEqual((len([l for l in log if l.startswith("create")]), [l for l in log if l.startswith("delete")]), (5, []))
+
+    def test_a_simulator_goes_off_again_when_simctl_rejects_a_call(self):
+        env = dict(self.maestro_env(), FAKE_SIM_REJECTS="boot shutdown")
+        pool = self.pool(env, 1)
+        res = tool("agentflow-e2e", "lend", "--", "sh", "-c", "echo $AF_DEVICE", cwd=self.repo, env=env)
+        self.assertEqual((res.returncode, res.stdout.strip()), (0, pool[0]), res.stderr)
+        self.assertEqual(self.simulators(), {"shop-1": "Shutdown"})
+        self.assertEqual([l.split()[0] for l in self.sims()], ["create", "boot", "bootstatus", "shutdown", "shutdown"])
+        self.assertEqual([n for n in os.listdir(self.out.name) if n.endswith(".booted")], [])
+
+    def test_a_simulator_somebody_booted_is_neither_lent_nor_shut_down(self):
+        env = self.maestro_env()
+        pool = self.pool(env, 5)
+        self.xcrun(env, "boot", pool[0])  # Device Hub, or a script run with --device
+        res = tool("agentflow-e2e", "lend", "--", "sh", "-c", "echo $AF_DEVICE", cwd=self.repo, env=env)
+        self.assertEqual(res.stdout.strip(), pool[1])
+        self.write("agentflow.yaml", E2E_CONFIG.replace('install: "flutter build apk"', "e2e_lanes: 5"))
+        flows = self.account_flows("mobile", SHOP=2, STAFF=2)
+        env = self.start(42, "mobile", *flows)
+        self.assertEqual(self.wait(env, "--issue", "42", "--max", "40")[0], 0)
+        self.assertNotIn(pool[0], {c["device"] for c in self.calls()})
+        self.assertEqual({n for n, state in self.simulators().items() if state == "Booted"}, {"shop-1"})
+
+    def test_no_more_simulators_open_when_memory_runs_out(self):
+        env = self.maestro_env()
+        pool = self.pool(env, 5)
+        with open(os.path.join(self.out.name, "bin", "sysctl"), "w") as fh:
+            fh.write("#!/bin/sh\necho 2\n")
+        os.chmod(fh.name, 0o755)
+        self.write("agentflow.yaml", E2E_CONFIG.replace('install: "flutter build apk"', "e2e_lanes: 5"))
+        flows = self.account_flows("mobile", SHOP=2, STAFF=2)
+        env = self.start(42, "mobile", *flows)
+        code, out = self.wait(env, "--issue", "42", "--max", "40")
+        self.assertEqual((code, out["runs"][0]["done"], len(out["runs"][0]["lost"])), (0, 4, 1), out)  # one simulator runs them all
+        self.assertEqual(len({c["device"] for c in self.calls()} & set(pool)), 1)
+        self.assertEqual(set(self.simulators().values()), {"Shutdown"})
+
+    def test_stopping_a_queued_run_leaves_the_simulator_to_who_has_it(self):
+        env = self.maestro_env()
+        self.pool(env, 1)
+        self.lend(env)
+        self.write("agentflow.yaml", E2E_CONFIG.replace('install: "flutter build apk"', "e2e_lanes: 2"))
+        env = self.start(42, "mobile", ".maestro/pay.yaml")
+        code, out = self.wait(env, "--issue", "42", "--max", "2")
+        self.assertEqual((code, out["runs"][0]["queued"][:4]), (2, "lend"))
+        tool("agentflow-e2e", "stop", "--issue", "42", cwd=self.repo, env=env)
+        self.assertEqual(self.simulators(), {"shop-1": "Booted"})
+
+    def test_lend_creates_a_missing_simulator_up_to_the_cap(self):
+        env = self.maestro_env()
+        self.pool(env, 0)
+        self.assertEqual(tool("agentflow-e2e", "lend", "--", "true", cwd=self.repo, env=env).returncode, 0)
+        self.assertEqual(tool("agentflow-e2e", "lend", "--", "true", cwd=self.repo, env=env).returncode, 0)
+        self.assertEqual(self.simulators(), {"shop-1": "Shutdown"})
+
+    def test_each_project_has_simulators_of_its_own_name(self):
+        env = self.maestro_env()
+        pool = self.pool(env, 1)
+        self.write("web/src/x.ts", "")
+        self.git("worktree", "add", "-q", os.path.join(self.repo, ".claude", "worktrees", "af-42"))
+        for folder in ("mobile", ".claude/worktrees/af-42"):  # a worktree is the same project
+            res = tool("agentflow-e2e", "lend", "--", "sh", "-c", "echo $AF_DEVICE", cwd=os.path.join(self.repo, folder), env=env)
+            self.assertEqual(res.stdout.strip(), pool[0])
+        other = os.path.join(self.out.name, "booking app")  # no origin: the folder's name
+        subprocess.run(["git", "init", "-q", other], check=True)
+        res = tool("agentflow-e2e", "lend", "--", "sh", "-c", "echo $AF_DEVICE", cwd=other, env=env)
+        self.assertEqual(res.stdout.strip(), "UDID-booking-app-1")
+        self.assertEqual(set(self.simulators()), {"shop-1", "booking-app-1"})
+        res = tool("agentflow-e2e", "lend", "--", "true", cwd=self.out.name, env=env)
+        self.assertEqual((res.returncode, "tên repo" in json.loads(res.stdout)["error"]), (3, True), res.stdout)
+
+    def test_simulators_named_without_the_final_s_belong_to_the_project(self):
+        env = self.maestro_env()
+        self.git("remote", "add", "origin", "git@github.com:acme/microservices.git")
+        kind, ios = "com.apple.CoreSimulator.SimDeviceType.iPhone-18-Pro", "com.apple.CoreSimulator.SimRuntime.iOS-27-2"
+        for name in ("Microservice-1", "microservices-web-1", "service-1"):
+            self.xcrun(env, "create", name, kind, ios)
+        first, second = self.lend(env), self.lend(env)
+        self.assertEqual([loan[1]["device"] for loan in (first, second)], ["UDID-Microservice-1", "UDID-Microservice-2"])
+        self.assertEqual(len(self.simulators()), 4)  # the missing one takes the name the others have
+
+    def test_a_loan_forgets_which_build_the_simulator_held(self):
+        env = self.maestro_env()
+        record = os.path.join(self.out.name, "af-device-%s.installed" % self.pool(env, 1)[0])
+        with open(record, "w") as fh:
+            fh.write("mobile abc")
+        self.assertEqual(tool("agentflow-e2e", "lend", "--", "true", cwd=self.repo, env=env).returncode, 0)
+        self.assertFalse(os.path.exists(record))  # the script may have installed another one over it
+
+    def test_lend_without_a_command_needs_a_pipe(self):
+        res = subprocess.run([sys.executable, "-I", os.path.join(ROOT, "bin", "agentflow-e2e"), "lend"], stdin=subprocess.DEVNULL,
+                             capture_output=True, text=True, cwd=self.repo, env=dict(os.environ, **self.maestro_env()))
+        self.assertEqual(res.returncode, 3)
+        self.assertIn("lend --", json.loads(res.stdout)["error"])
+
+    def test_a_screen_size_has_its_own_simulator_and_two_sizes_are_kept(self):
+        env = self.maestro_env()
+        self.pool(env, 5)
+        res = tool("agentflow-e2e", "run", "--issue", "42", "--dir", os.path.join(self.repo, "mobile"), "--name", "mobile",
+                   "--model", "iPhone SE (3rd generation)", ".maestro/pay.yaml", cwd=self.repo, env=env)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(self.wait(env, "--issue", "42", "--max", "30")[0], 0)
+        self.assertEqual({c["device"] for c in self.calls()}, {"UDID-shop-iPhone-SE-3rd-generation"})
+        for model, device in (("iPhone 18 Pro", "UDID-shop-1"), ("iphone 13 mini", "UDID-shop-iPhone-13-mini"),
+                              ("iPhone SE (3rd generation)", "UDID-shop-iPhone-SE-3rd-generation"),
+                              ("iPhone 18 Pro Max", "UDID-shop-iPhone-18-Pro-Max")):
+            res = tool("agentflow-e2e", "lend", "--model", model, "--", "sh", "-c", "echo $AF_DEVICE", cwd=self.repo, env=env)
+            self.assertEqual(res.stdout.strip(), device)
+        self.assertEqual(sorted(self.simulators())[5:], ["shop-iPhone-13-mini", "shop-iPhone-18-Pro-Max"])
+        self.assertEqual(sorted(self.simulators())[:5], ["shop-%d" % k for k in range(1, 6)])  # lanes never give way
+        res = tool("agentflow-e2e", "lend", "--model", "iPhone 99", "--", "true", cwd=self.repo, env=env)
+        self.assertEqual((res.returncode, "iPhone 99" in json.loads(res.stdout)["error"]), (3, True))
 
     def test_lanes_need_an_install_command_that_knows_its_device(self):
         self.write("agentflow.yaml", E2E_CONFIG.replace('install: "flutter build apk"', 'install: "flutter build apk"\n    e2e_lanes: 2'))

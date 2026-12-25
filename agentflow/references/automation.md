@@ -17,7 +17,7 @@ Viết từ AC, user flow, design và rủi ro — không từ code. Mỗi AC:
 
 ## Phiên đăng nhập
 
-Runner chạy nhiều Chrome/simulator cùng lúc, mỗi tài khoản một làn: flow đầu đăng nhập, flow sau dùng tiếp phiên.
+Runner chạy nhiều máy cùng lúc, mỗi tài khoản một làn: flow đầu đăng nhập, flow sau dùng tiếp phiên.
 - Flow cần đăng nhập ⇒ mở đầu bằng subflow đăng nhập của surface, `env:` là tài khoản của role. Subflow mở màn hiện email, khác email mới `clearState` + gõ (`runFlow` `when: notVisible: ${EMAIL}`); chưa vậy ⇒ sửa subflow.
 - Không đăng xuất cuối flow, không `clearState` trước subflow, trừ khi AC là về phiên hay cần dữ liệu máy sạch. Flow khách mở đầu `launchApp` `clearState: true`.
 - Nhiều role một flow ⇒ xong hết bước role này mới sang role kia; role chỉ để dựng dữ liệu ⇒ gọi API (`runScript`).
@@ -30,18 +30,18 @@ Runner chạy nhiều Chrome/simulator cùng lúc, mỗi tài khoản một làn
 
 - Mỗi case `e2e` ⇒ một flow trong `<surface>/<e2e_dir>`, tên có số issue + TC (vd `af-42-tc2-export-csv.yaml`), `tags: [af-<n>]`. Đi trọn luồng từ điểm vào thật (màn trước, deep link).
 - Case `api` ⇒ test chạy lại được trong `e2e_dir` (Maestro: `runScript` dùng `http`, `assertTrue`): status + body + side effect. Surface không có `e2e_dir` ⇒ `curl` vào `staging.url`, ghi lệnh + kết quả vào PR, thêm vào "Đề xuất kiểm chứng thêm".
-- Assert điều người dùng thấy (nội dung, thông báo, màn kế).
+- Assert điều người dùng thấy.
 - Độc lập, chạy lại được: dữ liệu tự tạo tiền tố `af-<n>-`, tự dọn; không phụ thuộc thứ tự flow, không thao tác hàng loạt.
 - Không chờ cố định: `extendedWaitUntil`, `assertVisible` / `assertNotVisible` sau mỗi hành động có kết quả; danh sách dài ⇒ `scrollUntilVisible`.
 - Dùng lại subflow, script, fixture sẵn có; mới chỉ khi ≥ 2 flow dùng.
-- Nhánh `runFlow when:` ⇒ chạy được cả hai nhánh (đổi điều kiện thì đổi nhánh sau). Case layout ⇒ chạy đúng cỡ thiết bị AC/thiết kế ghi (thiếu thì tạo simulator).
+- Nhánh `runFlow when:` ⇒ chạy được cả hai nhánh (đổi điều kiện thì đổi nhánh sau). Case layout ⇒ cỡ máy AC/thiết kế ghi: `run --model "<tên máy>"`.
 - Không thêm dependency, không sửa config framework hay CI.
 
 ## Chạy
 
 - **Chọn flow liên quan**: flow của ticket (`tags: [af-<n>]`) + đúng mục **Regression** của `[AF:SA] design`. Diff thật chạm vùng thiết kế không nói ⇒ `agentflow-e2e select --diff origin/<base>...origin/<branch> --issue <n>`, thêm flow cần, ghi PR mục "Lệch thiết kế". Không chạy cả suite.
 - Flow mới chạy 1 lần khi viết/sửa. Lượt nền ở head giao đi: flow của ticket `--repeat-own 2`, flow có sẵn 1 lần; pass hết ở đúng head đó mới tính pass.
-- **Mobile**: `run --install` build + cài `surfaces.<key>.install` (bản trỏ server staging; `$AF_DEVICE` = udid) khi thiết bị chưa có đúng bản này. Nhiều bộ tài khoản (`staging.notes`) ⇒ mỗi bộ một `--shard-env <file>`, mỗi làn một bộ. Thiếu key ⇒ dò cách build theo `CLAUDE.md`, journal `slow` đề xuất key. `queued` = DEV khác đang giữ thiết bị; không chờ release mobile. Không có thiết bị, `maestro` hay `staging.url` ⇒ case đó thành QC tay, không phải fail.
+- **Mobile**: `run --install` build + cài `surfaces.<key>.install` (bản trỏ server staging; `$AF_DEVICE` = udid) khi thiết bị chưa có đúng bản này. Nhiều bộ tài khoản (`staging.notes`) ⇒ mỗi bộ một `--shard-env <file>`, mỗi làn một bộ. Thiếu key ⇒ dò cách build theo `CLAUDE.md`, journal `slow` đề xuất key. `queued` = DEV khác đang giữ thiết bị; không chờ release mobile. Script tự lái simulator ⇒ `agentflow-e2e lend -- <lệnh>`, không `simctl create`. Không có thiết bị, `maestro` hay `staging.url` ⇒ case đó thành QC tay, không phải fail.
 - **Đỏ trước**: `agentflow-e2e run --baseline --issue <n> --dir "$WT/<surface path>" --name <key> <flow mới/đổi>` (cờ `--maestro`, `--env-file` như dưới) chạy trên bản chưa có thay đổi (web/API: staging hiện tại; mobile: bản đang cài). Lệnh tự trả `skipped` + lý do khi bản đó đã có commit của ticket hay thiết bị chưa có bản cài. `wait` như dưới; mong đợi mọi flow fail ở bước assert thay đổi.
 - **Chạy**: `agentflow-e2e run --issue <n> --dir "$WT/<surface path>" --name <key> [--install] [--maestro="<cờ của surfaces.<key>.e2e>"] [--env-file <file>] <flows>` (trả ngay; mỗi surface một lượt, song song; lượt đầu thêm `--reset`), rồi `agentflow-e2e wait --issue <n>` (Bash `timeout: 170000`, gọi lại khi exit 2). Chỉ đọc log của flow fail.
 
@@ -65,7 +65,7 @@ Flow `takeScreenshot: af-<n>-tc<j>` ở state cuối mỗi case UI (ảnh ở `o
 
 ## Framework khác của repo
 
-Surface đã dùng Playwright, Cypress, Detox… trong `e2e_dir` ⇒ đúng framework đó, cùng nguyên tắc: test id, không `waitForTimeout`, dữ liệu riêng, nhắm `staging.url`, phiên lưu theo role (`storageState`), lặp như §Chạy, chờ bằng `agentflow-e2e wait --log`; Đỏ trước = chạy test mới trước khi deploy.
+`e2e_dir` dùng Playwright, Cypress, Detox… ⇒ cùng nguyên tắc: test id, không `waitForTimeout`, dữ liệu riêng, nhắm `staging.url`, phiên lưu theo role (`storageState`), lặp như §Chạy, chờ bằng `agentflow-e2e wait --log`; Đỏ trước = chạy test mới trước khi deploy.
 
 ## Kiểm chứng lại (mục của PR)
 
